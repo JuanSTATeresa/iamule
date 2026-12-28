@@ -796,29 +796,30 @@ mod tests {
             pixels: &solid,
         };
 
-        let vision = Vision::open(&libs, &text_gguf, &mmproj, 1024).unwrap();
-        let started = std::time::Instant::now();
-        let a = vision.encode(&img_a).unwrap();
-        let elapsed_a = started.elapsed();
-        assert_eq!(a.width, 1024);
-        assert_eq!(a.positions.len(), 280);
-        assert_eq!(a.rows.len(), 280 * 1024);
-        assert_eq!(a.n_pos, 20);
-        assert_eq!(a.positions[0], [0, 0, 0]);
-        assert_eq!(a.positions[279], [0, 19, 13]);
-        eprintln!(
-            "max_tokens=1024: {}x{} n_pos={} first={:?} last={:?} ({:.2}s)",
-            a.positions.len(),
-            a.width,
-            a.n_pos,
-            a.positions[0],
-            a.positions[279],
-            elapsed_a.as_secs_f32()
-        );
-        let b = vision.encode(&img_b).unwrap();
-        assert_eq!(b.rows.len(), a.rows.len());
-        assert_ne!(a.rows, b.rows);
-        drop(vision);
+        {
+            let vision = Vision::open(&libs, &text_gguf, &mmproj, 1024).unwrap();
+            let started = std::time::Instant::now();
+            let a = vision.encode(&img_a).unwrap();
+            let elapsed_a = started.elapsed();
+            assert_eq!(a.width, 1024);
+            assert_eq!(a.positions.len(), 280);
+            assert_eq!(a.rows.len(), 280 * 1024);
+            assert_eq!(a.n_pos, 20);
+            assert_eq!(a.positions[0], [0, 0, 0]);
+            assert_eq!(a.positions[279], [0, 19, 13]);
+            eprintln!(
+                "max_tokens=1024: {}x{} n_pos={} first={:?} last={:?} ({:.2}s)",
+                a.positions.len(),
+                a.width,
+                a.n_pos,
+                a.positions[0],
+                a.positions[279],
+                elapsed_a.as_secs_f32()
+            );
+            let b = vision.encode(&img_b).unwrap();
+            assert_eq!(b.rows.len(), a.rows.len());
+            assert_ne!(a.rows, b.rows);
+        }
 
         let small = Vision::open(&libs, &text_gguf, &mmproj, 64).unwrap();
         let started = std::time::Instant::now();
