@@ -264,7 +264,7 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
         Qwen3_30bA3b | Qwen3_4b | Qwen3_14b | Qwen3_30bA3b2507 | Qwen3_4b2507 => Dialect::Hermes,
         Qwen35_35bA3b | Qwen36_35bA3b | Qwen35_0_8b | Qwen35_2b | Qwen35_4b | Qwen35_9b
         | Qwen38_27b | Qwen35_122bA10b | Qwen35_397bA17b | SenseNovaLoop9b | MaxwellV1Flash
-        | Raon1Mini => Dialect::QwenXml,
+        | Raon1Mini | SageEvolve35b => Dialect::QwenXml,
         NemotronLightning30bA3b => Dialect::Lightning,
         NemotronCascade3_30bA3b => Dialect::Cascade,
         Qwen4_35bA3b => Dialect::Qwen4,

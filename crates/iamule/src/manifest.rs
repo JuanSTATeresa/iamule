@@ -20,6 +20,10 @@ use crate::models::{ModelId, hex_of, sha256_hex};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub model: String,
+    /// The layers a node may take, in a GGUF that holds MTP blocks after them:
+    /// those blocks have pieces, but no stage runs them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<u32>,
     pub files: Vec<SourceFile>,
     pub pieces: Vec<PieceEntry>,
     #[serde(skip)]
@@ -117,7 +121,7 @@ impl Manifest {
 
     /// The manifest compiled into the binary for `model`; parsed once.
     pub fn builtin(model: ModelId) -> &'static Manifest {
-        static CELLS: [OnceLock<Manifest>; 33] = [const { OnceLock::new() }; 33];
+        static CELLS: [OnceLock<Manifest>; 34] = [const { OnceLock::new() }; 34];
         let json = match model {
             ModelId::Qwen3_30bA3b => include_str!("../manifests/qwen3-30b-a3b-q4_k_m.json"),
             ModelId::Qwen3_4b => include_str!("../manifests/qwen3-4b-q4_k_m.json"),
@@ -131,6 +135,9 @@ impl Manifest {
             ModelId::Qwen35_35bA3b => include_str!("../manifests/qwen3.5-35b-a3b-q4_k_m.json"),
             ModelId::Qwen36_35bA3b => {
                 include_str!("../manifests/qwen3.6-35b-a3b-ud-q4_k_m.json")
+            }
+            ModelId::SageEvolve35b => {
+                include_str!("../manifests/sage-evolve-35b-q4_k_m.json")
             }
             ModelId::Qwen35_0_8b => include_str!("../manifests/qwen3.5-0.8b-q4_k_m.json"),
             ModelId::Qwen35_2b => include_str!("../manifests/qwen3.5-2b-q4_k_m.json"),
@@ -268,11 +275,16 @@ impl Manifest {
     }
 
     /// The pieces a node may serve: all but the ends, the MTP and the per-layer
-    /// token table, which only clients load.
+    /// token table, which only clients load, and the MTP blocks of the GGUF.
     pub fn node_pieces(&self) -> impl Iterator<Item = (PieceId, &PieceEntry)> {
         (self.pieces.iter())
             .filter_map(|p| Some((PieceId::parse(&p.key)?, p)))
-            .filter(|(id, _)| !matches!(id, PieceId::Ends | PieceId::Mtp | PieceId::Ple(_)))
+            .filter(|(id, _)| match id {
+                PieceId::Ends | PieceId::Mtp | PieceId::Ple(_) => false,
+                PieceId::Trunk(layer) | PieceId::Expert { layer, .. } => {
+                    self.layers.is_none_or(|layers| *layer < layers)
+                }
+            })
     }
 
     /// The pieces of the per-layer token table (none in a model without it).
@@ -339,7 +351,12 @@ impl Manifest {
             );
             contents.push(content);
         }
-        let layout = Layout::from_headers(&contents)?;
+        let mut layout = Layout::from_headers(&contents)?;
+        ensure!(
+            self.layers.is_none_or(|layers| layers <= layout.layers),
+            "the manifest has more layers than the header has blocks"
+        );
+        layout.layers = self.layers.unwrap_or(layout.layers);
         let mtp = usize::from(self.piece(&PieceId::Mtp).is_some());
         ensure!(
             layout.pieces.len() + mtp == self.pieces.len(),
@@ -469,6 +486,16 @@ pub struct SourceSpec<'a> {
     pub sha256: String,
 }
 
+/// The blocks at the end of a GGUF that are its MTP (`nextn_predict_layers`): 0
+/// without them.
+fn nextn_layers(metadata: &HashMap<String, gguf_file::Value>) -> Result<u32> {
+    let nextn = (metadata.iter())
+        .find(|(key, _)| key.ends_with(".nextn_predict_layers"))
+        .map(|(_, value)| value.to_u32())
+        .transpose()?;
+    Ok(nextn.unwrap_or(0))
+}
+
 /// Hash `len` bytes at `offset`, streaming.
 fn hash_range(file: &mut File, offset: u64, len: u64, hasher: &mut Sha256) -> Result<()> {
     file.seek(SeekFrom::Start(offset))?;
@@ -552,6 +579,8 @@ pub fn generate(model: &str, specs: &[SourceSpec]) -> Result<Manifest> {
         });
     }
     let layout = Layout::from_headers(&contents)?;
+    let nextn = nextn_layers(&contents[0].metadata)?;
+    ensure!(nextn <= layout.layers, "more MTP layers than blocks");
     let mut handles = specs
         .iter()
         .map(|s| File::open(s.path))
@@ -576,14 +605,6 @@ pub fn generate(model: &str, specs: &[SourceSpec]) -> Result<Manifest> {
             // A GGUF whose `block_count` includes its MTP layer names the block
             // after the trunk: GLM-4.5-Air's last block is 46, but its MTP
             // tensors in the original safetensors are `model.layers.46.*`, not 47.
-            let nextn = contents[0]
-                .metadata
-                .iter()
-                .find(|(key, _)| key.ends_with(".nextn_predict_layers"))
-                .map(|(_, value)| value.to_u32())
-                .transpose()?
-                .unwrap_or(0);
-            ensure!(nextn <= layout.layers, "more MTP layers than blocks");
             format!("model.layers.{}.", layout.layers - nextn)
         };
         let mut ranges: Vec<ByteRange> = Vec::new();
@@ -620,8 +641,11 @@ pub fn generate(model: &str, specs: &[SourceSpec]) -> Result<Manifest> {
             },
         );
     }
+    // A looped model's layout already counts its trunk only.
+    let layers = (nextn > 0 && !layout.is_loop()).then(|| layout.layers - nextn);
     let manifest = Manifest {
         model: model.to_string(),
+        layers,
         files,
         pieces: by_id.into_values().collect(),
         index: OnceLock::new(),
@@ -827,6 +851,63 @@ mod tests {
         assert!(m.layout(&[]).is_err());
     }
 
+    /// An MTP block inside the GGUF has pieces, but it is not a layer to plan:
+    /// no stage runs it.
+    #[test]
+    fn layout_does_not_count_the_mtp_block_as_a_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = iamule_model::testing::tiny_glm5_next_mtp_gguf();
+        let mut m = generated(&file, dir.path());
+        let hl = m.files[0].header_len as usize;
+        let layout = m.layout(&[file[..hl].to_vec()]).unwrap();
+        assert_eq!(layout.layers, 4);
+        assert!(layout.pieces.contains_key(&PieceId::Trunk(4)));
+        // A manifest cannot claim more layers than the header has blocks.
+        m.layers = Some(99);
+        assert!(m.layout(&[file[..hl].to_vec()]).is_err());
+
+        // A GGUF without `nextn_predict_layers` keeps every block as a layer.
+        let file = synthetic_gguf();
+        let m = generated(&file, dir.path());
+        let hl = m.files[0].header_len as usize;
+        assert_eq!(m.layout(&[file[..hl].to_vec()]).unwrap().layers, 2);
+    }
+
+    /// A looped model declares a NextN block too, but its layout already counts
+    /// only the trunk: nothing else is taken off.
+    #[test]
+    fn layout_keeps_every_trunk_layer_of_a_looped_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = iamule_model::testing::tiny_sensenova_gguf();
+        let m = generated(&file, dir.path());
+        let hl = m.files[0].header_len as usize;
+        let layout = m.layout(&[file[..hl].to_vec()]).unwrap();
+        let trunk = (layout.pieces.keys())
+            .filter(|id| matches!(id, PieceId::Trunk(_)))
+            .count();
+        assert_eq!(layout.layers as usize, trunk);
+    }
+
+    /// No node is asked to take, hold or announce the MTP block of a GGUF.
+    #[test]
+    fn builtin_manifests_give_no_node_the_mtp_block() {
+        for (id, layers) in [
+            (ModelId::Glm45Air, 46),
+            (ModelId::Glm53Flash, 45),
+            (ModelId::Qwen38_27b, 64),
+            (ModelId::Hy3, 80),
+            (ModelId::SageEvolve35b, 40),
+        ] {
+            let last = (Manifest::builtin(id).node_pieces())
+                .filter_map(|(piece, _)| match piece {
+                    PieceId::Trunk(layer) | PieceId::Expert { layer, .. } => Some(layer),
+                    _ => None,
+                })
+                .max();
+            assert_eq!(last, Some(layers - 1), "{id:?}");
+        }
+    }
+
     #[test]
     fn json_round_trips_and_validation_catches_bad_manifests() {
         let dir = tempfile::tempdir().unwrap();
@@ -932,6 +1013,7 @@ mod tests {
             (ModelId::Glm45Air, 47, 128, 1),
             (ModelId::Qwen35_35bA3b, 40, 256, 0),
             (ModelId::Qwen36_35bA3b, 40, 256, 0),
+            (ModelId::SageEvolve35b, 41, 256, 0),
             // The small Qwen3.5 GGUFs hold no MTP block: their layouts are
             // exactly the 24 or 32 trunk layers.
             (ModelId::Qwen35_0_8b, 24, 0, 0),
@@ -1263,7 +1345,7 @@ mod tests {
     }
 
     /// Checks the built-in manifest of `id` against the headers of its real GGUF files.
-    fn assert_manifest_matches_real_headers(id: ModelId) {
+    fn assert_manifest_matches_real_headers(id: ModelId) -> Layout {
         use std::io::Read;
         let m = Manifest::builtin(id);
         let heads: Vec<Vec<u8>> = m
@@ -1285,6 +1367,7 @@ mod tests {
             layout.pieces.len() + usize::from(m.piece(&PieceId::Mtp).is_some()),
             m.pieces.len()
         );
+        layout
     }
 
     #[test]
@@ -1300,6 +1383,7 @@ mod tests {
             ModelId::Glm45Air,
             ModelId::Qwen35_35bA3b,
             ModelId::Qwen36_35bA3b,
+            ModelId::SageEvolve35b,
             ModelId::Qwen35_0_8b,
             ModelId::Qwen35_2b,
             ModelId::Qwen35_4b,
@@ -1333,6 +1417,16 @@ mod tests {
     #[ignore = "needs the model files"]
     fn raon1_mini_manifest_matches_the_layout_of_the_real_header() {
         assert_manifest_matches_real_headers(ModelId::Raon1Mini);
+    }
+
+    /// Sage-Evolve-35B's GGUF carries the MTP block as block 40: its 41 blocks
+    /// are all pieces of the manifest, and the layers to plan are the first 40.
+    #[test]
+    #[ignore = "needs the Sage-Evolve-35B model"]
+    fn sage_evolve_manifest_matches_the_layout_of_the_real_header() {
+        let layout = assert_manifest_matches_real_headers(ModelId::SageEvolve35b);
+        assert_eq!((layout.layers, layout.experts), (40, 256));
+        assert!(layout.pieces.contains_key(&PieceId::Trunk(40)));
     }
 
     /// Qwen4's per-layer token table is 153 pieces of its own, served by

@@ -277,3 +277,4 @@ Mejor motor en los demás modelos:
 - Qwen3-14B: llama.cpp con 36 de las capas en GPU, 22; `llama.dll` con todas en GPU desborda y da 15,3 (20,9 con `IAMULE_GPU_LAYERS=36`).
 - Qwen3-30B-A3B y GLM-4.7-Flash: llama.cpp con expertos en RAM, 15 y 22.
 - Qwen3.6-35B-A3B: Strata, 3,2 (llama.cpp 0,8); no cabe en la práctica en 15 GB de RAM.
+- Sage-Evolve-35B (issue #260, 28-dic): 0,21 tok/s con `llama.dll` b12835 Vulkan y 13 capas en GPU, paginando (Qwen3.6-35B-A3B en la misma sesión: 0,13); recorte de 4 bloques, candle CUDA 48,6 y `llama.dll` 16,7 (Qwen3.6: 49,5 y 16,0).

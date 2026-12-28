@@ -2613,8 +2613,9 @@ mod tests {
             tokenizer.sha256,
             "446e0b59cd941637c0ddfd84e12ee1f49480fd12097f86a9d2fec8ebd0c7ff6c"
         );
-        // The node pieces: the manifest's 15 442 minus the header piece.
-        assert_eq!(view.pieces_total, 15_441);
+        // The node pieces: the manifest's 15 442 minus the header piece and the
+        // 193 of the MTP block.
+        assert_eq!(view.pieces_total, 15_248);
     }
 
     /// What the panel downloads for Hy3 is the tokenizer and the piece with the

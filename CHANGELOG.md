@@ -9,6 +9,14 @@ of each tag are its section below.
 
 ## [Unreleased]
 
+### Added
+
+- Models: Sage-Evolve-35B (InternLM, MIT; Qwen3.5-35B-A3B's architecture) is available with `--model-id sage-evolve-35b` (#260).
+
+### Fixed
+
+- An MTP block inside a GGUF (GLM-4.5-Air, GLM-5.3-Flash, Qwen3.8-27B, Hy3) is no longer a layer that a node is asked to take or that a network chain must cover (#260).
+
 ## [0.12.2] - 2026-12-23
 
 ### Changed

@@ -2466,6 +2466,43 @@ mod tests {
         expert: 2,
     };
 
+    /// An MTP block inside the GGUF has pieces that no node ever takes: a store
+    /// without them still has every piece a node may serve.
+    #[test]
+    fn a_store_without_the_mtp_block_has_every_node_piece() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let file = iamule_model::testing::tiny_glm5_next_mtp_gguf();
+        std::fs::write(&path, &file).unwrap();
+        let sha = models::sha256_hex(&path).unwrap();
+        let manifest = generate(
+            "tiny-mtp",
+            &[SourceSpec {
+                path: &path,
+                format: SourceFormat::Gguf,
+                url: String::new(),
+                name: String::new(),
+                sha256: sha,
+            }],
+        )
+        .unwrap();
+        let manifest: &'static Manifest = Box::leak(Box::new(manifest));
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        store.import_file(&path).unwrap();
+        let drop_block = |block: u32| {
+            for (id, _) in manifest.node_pieces() {
+                if matches!(id, PieceId::Trunk(l) | PieceId::Expert { layer: l, .. } if l == block)
+                {
+                    std::fs::remove_file(store.bin(&id)).unwrap();
+                }
+            }
+        };
+        drop_block(4);
+        assert!(store.has_node_pieces());
+        drop_block(3);
+        assert!(!store.has_node_pieces());
+    }
+
     #[test]
     fn imports_the_exact_local_copy_without_the_network() {
         let fx = fixture(0);

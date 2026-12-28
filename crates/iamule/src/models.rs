@@ -179,6 +179,25 @@ pub const QWEN36_35B_A3B_MMPROJ: ModelFile = ModelFile {
     sha256: "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f",
 };
 
+/// Sage-Evolve-35B (InternLM, MIT): Qwen3.5-35B-A3B's architecture,
+/// post-trained from Qwen3.5-35B-Base. bartowski's Q4_K_M GGUF (there is no
+/// official one) carries the MTP block inside (`nextn_predict_layers` 1); the
+/// stages do not run it, so the model has no draft.
+pub const SAGE_EVOLVE_35B: ModelFile = ModelFile {
+    name: "Sage-Evolve-35B-Q4_K_M.gguf",
+    url: "https://huggingface.co/bartowski/Sage-Evolve-35B-GGUF/resolve/main/Sage-Evolve-35B-Q4_K_M.gguf",
+    size: 21_621_065_440,
+    sha256: "b416482542d4f8c6477869e5b9ed2c0647874826a33494481f81ff7cbaf0c974",
+};
+
+/// Sage-Evolve-35B's own `tokenizer.json` (other bytes than Qwen3.5's).
+pub const SAGE_EVOLVE_35B_TOKENIZER: ModelFile = ModelFile {
+    name: "Sage-Evolve-35B-tokenizer.json",
+    url: "https://huggingface.co/internlm/Sage-Evolve-35B/resolve/main/tokenizer.json",
+    size: 19_989_325,
+    sha256: "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+};
+
 /// Qwen3.5-0.8B: a dense model whose blocks are 18 linear attention and 6 full
 /// attention ones (24 in groups of three plus one), with 262,144 tokens of
 /// context and Apache-2.0 (unsloth's GGUF, pinned like every file). At 533 MB
@@ -933,6 +952,8 @@ pub enum ModelId {
     NemotronCascade3_30bA3b,
     #[value(name = "muse-glimmer-1.5-30b")]
     MuseGlimmer15_30b,
+    #[value(name = "sage-evolve-35b")]
+    SageEvolve35b,
 }
 
 impl ModelId {
@@ -965,7 +986,8 @@ impl ModelId {
             | Nanbeige43_33b
             | Qwen4_35bA3b
             | MaxwellV1Flash
-            | Flint1_1 => (0, 0, 0),
+            | Flint1_1
+            | SageEvolve35b => (0, 0, 0),
         };
         let rated = |stars: u8| (stars > 0).then_some(stars);
         Stars {
@@ -1014,6 +1036,7 @@ impl ModelId {
                 | ModelId::Glm45Air
                 | ModelId::Qwen35_35bA3b
                 | ModelId::Qwen36_35bA3b
+                | ModelId::SageEvolve35b
                 | ModelId::MiniCpm5_15bA2_5b
                 | ModelId::Qwen35_122bA10b
                 | ModelId::Qwen35_397bA17b
@@ -1043,6 +1066,7 @@ impl ModelId {
                 | ModelId::Glm45Air
                 | ModelId::Qwen35_35bA3b
                 | ModelId::Qwen36_35bA3b
+                | ModelId::SageEvolve35b
                 | ModelId::Qwen35_0_8b
                 | ModelId::Qwen35_2b
                 | ModelId::Qwen35_4b
@@ -1073,8 +1097,9 @@ impl ModelId {
             ModelId::Glm45Air => 188_416,
             // 10 full-attention blocks × 2 key/value heads × 256 × 2 (keys and values)
             // × 2 bytes. The 30 linear blocks add a fixed 62.8 MiB per conversation
-            // ([`ModelId::fixed_state_bytes`]). Qwen3.6 has the same geometry.
-            ModelId::Qwen35_35bA3b | ModelId::Qwen36_35bA3b => 20_480,
+            // ([`ModelId::fixed_state_bytes`]). Qwen3.6 and Sage-Evolve have the
+            // same geometry.
+            ModelId::Qwen35_35bA3b | ModelId::Qwen36_35bA3b | ModelId::SageEvolve35b => 20_480,
             // 6 full-attention blocks × 2 key/value heads × 256 × 2 (keys and values)
             // × 2 bytes. The 18 linear blocks add a fixed 19.3 MiB per conversation
             // ([`ModelId::fixed_state_bytes`]).
@@ -1153,7 +1178,9 @@ impl ModelId {
     pub fn fixed_state_bytes(self) -> u64 {
         match self {
             // 65_863_680 bytes: 30 linear blocks, each a convolution plus the delta-rule state.
-            ModelId::Qwen35_35bA3b | ModelId::Qwen36_35bA3b => 30 * (3 * 8192 + 32 * 128 * 128) * 4,
+            ModelId::Qwen35_35bA3b | ModelId::Qwen36_35bA3b | ModelId::SageEvolve35b => {
+                30 * (3 * 8192 + 32 * 128 * 128) * 4
+            }
             // 20_201_472 bytes: 18 linear blocks with 16 key and 16 value heads.
             ModelId::Qwen35_0_8b | ModelId::Qwen35_2b => 18 * (3 * 6_144 + 16 * 128 * 128) * 4,
             // 52_690_944 bytes: 24 linear blocks with 16 key and 32 value heads.
@@ -1199,6 +1226,7 @@ impl ModelId {
             // The MTP draft caches one GQA block of 8 heads × 128 × 2 (keys and values) × 2 bytes.
             ModelId::Glm45Air => 4_096,
             ModelId::Qwen35_35bA3b
+            | ModelId::SageEvolve35b
             | ModelId::Qwen35_0_8b
             | ModelId::Qwen35_2b
             | ModelId::Qwen35_4b
@@ -1254,6 +1282,7 @@ impl ModelId {
             ModelId::Glm45Air => &[GLM45_AIR_1, GLM45_AIR_2],
             ModelId::Qwen35_35bA3b => std::slice::from_ref(&QWEN35_35B_A3B),
             ModelId::Qwen36_35bA3b => std::slice::from_ref(&QWEN36_35B_A3B),
+            ModelId::SageEvolve35b => std::slice::from_ref(&SAGE_EVOLVE_35B),
             ModelId::Qwen35_0_8b => std::slice::from_ref(&QWEN35_0_8B),
             ModelId::Qwen35_2b => std::slice::from_ref(&QWEN35_2B),
             ModelId::Qwen35_4b => std::slice::from_ref(&QWEN35_4B),
@@ -1340,6 +1369,7 @@ impl ModelId {
             | ModelId::SenseNovaLoop9b
             | ModelId::Qwen35_122bA10b
             | ModelId::Qwen35_397bA17b => QWEN35_TOKENIZER,
+            ModelId::SageEvolve35b => SAGE_EVOLVE_35B_TOKENIZER,
             ModelId::Qwen38_27b => QWEN38_TOKENIZER,
             ModelId::MiniCpm5_15bA2_5b => MINICPM5_TOKENIZER,
             ModelId::Flint1_1 => FLINT_TOKENIZER,
@@ -1399,6 +1429,7 @@ impl ModelId {
             | ModelId::Glm45Air
             | ModelId::Qwen35_35bA3b
             | ModelId::Qwen36_35bA3b
+            | ModelId::SageEvolve35b
             | ModelId::Qwen35_0_8b
             | ModelId::Qwen35_2b
             | ModelId::Qwen35_4b
@@ -2875,6 +2906,42 @@ mod tests {
         assert_eq!(id.to_string(), "qwen3.6-35b-a3b");
     }
 
+    /// Sage-Evolve-35B is Qwen3.5-35B-A3B's architecture with other weights:
+    /// same cache, fixed state, rollback and tool dialect; its own GGUF (with
+    /// the MTP block inside) and tokenizer. Optional (`--model-id`), unrated,
+    /// text only.
+    #[test]
+    fn sage_evolve_matches_qwen35_except_its_files() {
+        let id = ModelId::SageEvolve35b;
+        let qwen35 = ModelId::Qwen35_35bA3b;
+        assert_eq!(id.to_string(), "sage-evolve-35b");
+        assert_eq!(id.kv_bytes_per_position(), qwen35.kv_bytes_per_position());
+        assert_eq!(id.fixed_state_bytes(), qwen35.fixed_state_bytes());
+        assert_eq!(
+            id.draft_kv_bytes_per_position(),
+            qwen35.draft_kv_bytes_per_position()
+        );
+        assert_eq!(id.head_row_bytes(), qwen35.head_row_bytes());
+        assert_eq!(id.pieces_only(), qwen35.pieces_only());
+        assert!(id.is_moe() && id.thinks() && id.rolls_back());
+        assert!(id.draft().is_none() && id.mmproj().is_none());
+        assert_eq!(id.file().size, 21_621_065_440);
+        assert_eq!(
+            id.file().sha256,
+            "b416482542d4f8c6477869e5b9ed2c0647874826a33494481f81ff7cbaf0c974"
+        );
+        assert_eq!(id.tokenizer().name, "Sage-Evolve-35B-tokenizer.json");
+        assert_ne!(id.tokenizer().sha256, qwen35.tokenizer().sha256);
+        assert!(id.mtp_files().is_empty());
+        assert_eq!(
+            id.stars(),
+            ModelId::Qwen3_4b2507.stars(),
+            "no data until it is rated"
+        );
+        assert_eq!(crate::tools::dialect(id), crate::tools::dialect(qwen35));
+        assert!(!crate::ladder::Ladder::builtin().ids().contains(&id));
+    }
+
     /// Qwen3.6 stays off the built-in ladder: it does not fit in 15 GB of RAM
     /// and has no draft, same as Qwen3.5.
     #[test]
@@ -3013,6 +3080,7 @@ mod tests {
             ModelId::Glm47Flash,
             ModelId::Qwen35_35bA3b,
             ModelId::Qwen36_35bA3b,
+            ModelId::SageEvolve35b,
             ModelId::Qwen35_0_8b,
             ModelId::Qwen35_2b,
             ModelId::Qwen35_4b,
@@ -3062,6 +3130,7 @@ mod tests {
         for id in [
             ModelId::Qwen35_35bA3b,
             ModelId::Qwen36_35bA3b,
+            ModelId::SageEvolve35b,
             ModelId::Qwen35_0_8b,
             ModelId::Qwen35_2b,
             ModelId::Qwen35_4b,
@@ -3140,6 +3209,18 @@ mod tests {
             &[QWEN36_35B_A3B.name],
             "qwen35moe",
             "Qwen3.6-35B-A3B-first4.gguf",
+        );
+    }
+
+    /// Writes `Sage-Evolve-35B-first4.gguf`: the same four-block cut as Qwen3.5
+    /// (`qwen35moe`, three linear blocks and one full-attention block).
+    #[test]
+    #[ignore = "needs the Sage-Evolve-35B model"]
+    fn make_sage_evolve_fixture() {
+        write_first4(
+            &[SAGE_EVOLVE_35B.name],
+            "qwen35moe",
+            "Sage-Evolve-35B-first4.gguf",
         );
     }
 

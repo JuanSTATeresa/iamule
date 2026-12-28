@@ -1637,6 +1637,41 @@ Write one sentence about the sea.<|im_end|>
         );
     }
 
+    /// Sage-Evolve-35B cut to its first four blocks (`make_sage_evolve_fixture`)
+    /// against llama.cpp b12835, with the prompts and bounds of Qwen3.5: the
+    /// GGUF is `qwen35moe` with other weights, so a first token that differs on
+    /// every prompt means the file was misread.
+    #[test]
+    #[ignore = "needs Sage-Evolve-35B-first4.gguf in IAMULE_TEST_MODEL and IAMULE_LLAMA_DLL"]
+    fn sage_evolve_first4_matches_llama_cpp() {
+        agree_with_llama_cpp(
+            "Sage-Evolve-35B-first4.gguf",
+            ModelId::SageEvolve35b,
+            QWEN35_PROMPTS,
+        );
+    }
+
+    /// Sage-Evolve-35B publishes a tokenizer.json of other bytes than
+    /// Qwen3.5's; the ids must be the same on chat, thinking and tool-call text.
+    #[test]
+    #[ignore = "needs the Sage-Evolve-35B and Qwen3.5 tokenizers in IAMULE_TEST_MODEL's folder"]
+    fn sage_evolve_tokenizer_encodes_like_qwen35() {
+        let dir = test_models_dir();
+        let load = |id: ModelId| Tokenizer::from_file(dir.join(id.tokenizer().name)).unwrap();
+        let (sage, qwen) = (load(ModelId::SageEvolve35b), load(ModelId::Qwen35_35bA3b));
+        let tool = "<|im_start|>assistant\n<tool_call>\n<function=read>\n<parameter=path>\na.rs\n\
+                    </parameter>\n</function>\n</tool_call><|im_end|>\n<|endoftext|>";
+        for text in QWEN35_PROMPTS.into_iter().chain([tool]) {
+            assert_eq!(
+                tokenize(&sage, text).unwrap(),
+                tokenize(&qwen, text).unwrap(),
+                "{text}"
+            );
+        }
+        assert_eq!(sage.token_to_id("<|im_end|>"), Some(248_046));
+        assert_eq!(sage.token_to_id("<|endoftext|>"), Some(248_044));
+    }
+
     /// Qwen3.5-122B-A10B cut to its first four blocks (`make_qwen35_122b_fixture`:
     /// three with linear attention, the gated delta net, and one with full attention
     /// and its sigmoid output gate) against llama.cpp b12835 on the same file,
@@ -2564,6 +2599,23 @@ Write one sentence about the sea.<|im_end|>
             ModelId::Qwen35_35bA3b,
             "<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
         );
+    }
+
+    /// Speed of the four-block cuts of Sage-Evolve-35B and Qwen3.6-35B-A3B,
+    /// for the ladder decision of issue #260. Prints tok/s; asserts nothing.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs the Sage-Evolve-35B and Qwen3.6-35B-A3B first4 cuts, IAMULE_LLAMA_DLL and a CUDA build"]
+    fn sage_evolve_and_qwen36_first4_speed_candle_gpu_vs_llama_cpp() {
+        let prompt =
+            "<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        for (file, id) in [
+            ("Sage-Evolve-35B-first4.gguf", ModelId::SageEvolve35b),
+            ("Qwen3.6-35B-A3B-first4.gguf", ModelId::Qwen36_35bA3b),
+        ] {
+            println!("{file}");
+            first4_speed_candle_gpu_vs_llama_cpp(file, id, prompt);
+        }
     }
 
     /// Speed of the Inkling-2-Mini cut (8 visits instead of 48), same setup as

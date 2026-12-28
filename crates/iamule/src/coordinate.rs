@@ -2546,6 +2546,7 @@ pub(crate) mod tests {
         let gpu = GpuSide {
             device: Device::Cpu,
             meter: dial.clone(),
+            dense_only: false,
         };
         let node = whole_node(Asked::Auto, Some(gpu), true).await;
         let messages = vec![says("user", STORY)];

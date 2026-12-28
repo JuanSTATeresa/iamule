@@ -4091,6 +4091,10 @@ mod tests {
             asked(Some("iamule/Qwen3.5-0.8B-Q4_K_M"), &all),
             Some(ModelId::Qwen35_0_8b)
         );
+        assert_eq!(
+            asked(Some("iamule/Sage-Evolve-35B-Q4_K_M"), &all),
+            Some(ModelId::SageEvolve35b)
+        );
         assert_eq!(asked(Some("gpt-4o"), &all), None);
         assert_eq!(asked(Some("auto"), &all), None);
         // What Auto chooses among is still the ladder.

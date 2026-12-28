@@ -2759,6 +2759,22 @@ mod tests {
         }
     }
 
+    /// Sage-Evolve-35B ships Qwen3.5's chat template byte for byte (same git
+    /// oid on Hugging Face) and stops at the same two tokens.
+    #[test]
+    fn sage_evolve_chats_like_qwen35() {
+        let messages = [
+            message("system", "Be brief.", None),
+            message("user", "Hi", None),
+            message("assistant", "Hello.", None),
+            message("user", "Again", None),
+        ];
+        assert_eq!(
+            chat_prompt(&messages, ModelId::SageEvolve35b),
+            chat_prompt(&messages, ModelId::Qwen35_35bA3b)
+        );
+    }
+
     #[test]
     fn chat_prompt_follows_the_qwen4_format() {
         assert_eq!(

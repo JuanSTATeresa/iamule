@@ -35,6 +35,7 @@ El selector de modelo del chat muestra de cada modelo una **valoración orientat
 | `nanbeige4.3-33b` | sin datos | sin datos | sin datos |
 | `qwen3.5-35b-a3b` | ★★★☆ | sin datos | sin datos |
 | `qwen3.6-35b-a3b` | ★★★☆ | ★★★☆ | ★★☆☆ |
+| `sage-evolve-35b` | sin datos | sin datos | sin datos |
 | `qwen4-35b-a3b` | sin datos | sin datos | sin datos |
 | `maxwell-v1-flash` | sin datos | sin datos | sin datos |
 | `flint-v1.1` | sin datos | sin datos | sin datos |
