@@ -3,10 +3,15 @@
 
 use std::io::Cursor;
 
+use anyhow::Result;
 use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
 use candle_core::{DType, Device, Tensor};
+use candle_nn::Module;
 
 use crate::generate::HiddenDraft;
+use crate::linear_attn::GatedDeltaProduct;
+use crate::source::TensorSource;
+use crate::stage::{Linear, ModelConfig, rms_norm};
 
 /// Layers of the tiny model.
 pub const TINY_LAYERS: u32 = 2;
@@ -1146,6 +1151,285 @@ pub fn tiny_maxwell_moe_gguf() -> Vec<u8> {
 /// Layers of [`tiny_qwen35_gguf`]: three with linear attention, then one with
 /// full attention.
 pub const TINY_QWEN35_LAYERS: u32 = 4;
+
+/// Tiny synthetic `nemochonk` GDP model with configurable dimensions.
+pub fn tiny_gdp_gguf_with(layers: usize, r: usize, key_dim: usize, value_dim: usize) -> Vec<u8> {
+    use GgmlDType::F32;
+    let h = 16usize; // hidden
+    let k_heads = 2usize;
+    let v_heads = 2usize;
+    let d = key_dim;
+    let v = value_dim;
+    let inner = v_heads * v;
+    let conv_kernel = 4usize;
+    let conv_channels = k_heads * d + r * k_heads * d + r * v_heads * v;
+    let mut seed = 0u64;
+    let mut next = || {
+        seed += 1;
+        seed
+    };
+    let mut tensors: Vec<(String, QTensor)> = vec![
+        (
+            "token_embd.weight".into(),
+            quantized(&[TINY_VOCAB, h], next(), 1.0, F32),
+        ),
+        ("output_norm.weight".into(), norm(h, next())),
+        (
+            "output.weight".into(),
+            quantized(&[TINY_VOCAB, h], next(), 0.2, F32),
+        ),
+    ];
+    for l in 0..layers {
+        let p = format!("blk.{l}");
+        let mut put = |name: &str, t: QTensor| tensors.push((format!("{p}.{name}"), t));
+        put("attn_norm.weight", norm(h, next()));
+        put(
+            "attn_q.weight",
+            quantized(&[k_heads * d, h], next(), 0.1, F32),
+        );
+        put(
+            "attn_k.weight",
+            quantized(&[r * k_heads * d, h], next(), 0.1, F32),
+        );
+        put(
+            "attn_v.weight",
+            quantized(&[r * v_heads * v, h], next(), 0.1, F32),
+        );
+        put("attn_gate.weight", quantized(&[inner, h], next(), 0.1, F32));
+        put(
+            "ssm_conv1d.weight",
+            quantized(&[conv_channels, conv_kernel], next(), 0.05, F32),
+        );
+        put(
+            "ssm_alpha.weight",
+            quantized(&[v_heads, h], next(), 0.1, F32),
+        );
+        put(
+            "ssm_beta.weight",
+            quantized(&[r * v_heads, h], next(), 0.1, F32),
+        );
+        // Negative, as the GGUF holds `-exp(A_log)`.
+        let a = (values(&[v_heads], next(), 0.5).abs().unwrap() * -1.0).unwrap();
+        put("ssm_a.weight", QTensor::quantize(&a, F32).unwrap());
+        put("ssm_dt.bias", quantized(&[v_heads], next(), 0.1, F32));
+        put("ssm_norm.weight", norm(inner, next()));
+        put(
+            "attn_output.weight",
+            quantized(&[h, inner], next(), 0.1, F32),
+        );
+        put("ffn_norm.weight", norm(h, next()));
+        put("ffn_gate.weight", quantized(&[32, h], next(), 0.1, F32));
+        put("ffn_up.weight", quantized(&[32, h], next(), 0.1, F32));
+        put("ffn_down.weight", quantized(&[h, 32], next(), 0.1, F32));
+    }
+    use gguf_file::Value;
+    let arch = "nemochonk";
+    let mut metadata: Vec<(String, Value)> =
+        vec![("general.architecture".into(), Value::String(arch.into()))];
+    for (key, value) in [
+        ("block_count", Value::U32(layers as u32)),
+        ("context_length", Value::U32(256)),
+        ("embedding_length", Value::U32(h as u32)),
+        ("attention.head_count", Value::U32(k_heads as u32)),
+        ("attention.key_length", Value::U32(d as u32)),
+        ("attention.value_length", Value::U32(d as u32)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("rope.dimension_count", Value::U32(0)),
+        ("ssm.conv_kernel", Value::U32(conv_kernel as u32)),
+        ("ssm.state_size", Value::U32(d as u32)),
+        ("ssm.group_count", Value::U32(k_heads as u32)),
+        ("ssm.time_step_rank", Value::U32(v_heads as u32)),
+        ("ssm.inner_size", Value::U32(inner as u32)),
+        ("ssm.householder", Value::U32(r as u32)),
+    ] {
+        metadata.push((format!("{arch}.{key}"), value));
+    }
+    let metadata: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let tensors: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let mut buf = Cursor::new(Vec::new());
+    gguf_file::write(&mut buf, &metadata, &tensors).unwrap();
+    buf.into_inner()
+}
+
+const TINY_NEMOCHONK_GDP_LAYERS: usize = 2;
+
+/// A `nemochonk` GGUF in the full shape llama.cpp's `nemochonk.cpp` accepts
+/// (state 128, value 64, so the state is rectangular, and 3 Householder steps),
+/// with no feed-forward. The hyper-connection weights pick the first stream
+/// alone, which makes llama.cpp's graph a plain pre-norm residual one, the same
+/// [`nemochonk_gdp_logits`] computes. The last layer is a dense attention one
+/// that writes nothing back (llama.cpp aborts on a model without any).
+pub fn tiny_nemochonk_gguf() -> Vec<u8> {
+    use GgmlDType::F32;
+    use gguf_file::Value;
+    const LAYERS: usize = TINY_NEMOCHONK_GDP_LAYERS + 1;
+    const EMBD: usize = 16;
+    const GROUPS: usize = 2;
+    const STATE: usize = 128;
+    const VALUE: usize = 64;
+    const STEPS: usize = 3;
+    const KERNEL: usize = 4;
+    const KEY: usize = 8;
+    const STREAMS: usize = 3;
+    let inner = GROUPS * VALUE;
+    let channels = GROUPS * (STATE + STEPS * (STATE + VALUE));
+
+    let seed = std::cell::Cell::new(0u64);
+    let next = || {
+        seed.set(seed.get() + 1);
+        seed.get()
+    };
+    let random = |shape: &[usize], scale: f32| quantized(shape, next(), scale, F32);
+    let exact = |data: Vec<f32>, shape: &[usize]| {
+        QTensor::quantize(&Tensor::from_vec(data, shape, &Device::Cpu).unwrap(), F32).unwrap()
+    };
+    let first_stream = || exact(vec![1.0, 0.0, 0.0], &[STREAMS]);
+    let identity = || {
+        let eye = Tensor::eye(STREAMS, DType::F32, &Device::Cpu).unwrap();
+        QTensor::quantize(&eye, F32).unwrap()
+    };
+
+    let mut tensors: Vec<(String, QTensor)> = vec![
+        ("token_embd.weight".into(), random(&[TINY_VOCAB, EMBD], 1.0)),
+        ("output_norm.weight".into(), norm(EMBD, next())),
+        ("output.weight".into(), random(&[TINY_VOCAB, EMBD], 0.5)),
+        ("hc_head_read.weight".into(), first_stream()),
+    ];
+    for layer in 0..TINY_NEMOCHONK_GDP_LAYERS {
+        let mut put =
+            |name: &str, t: QTensor| tensors.push((format!("blk.{layer}.{name}.weight"), t));
+        put("attn_norm", norm(EMBD, next()));
+        put("hc_attn_read", first_stream());
+        put("hc_attn_write", first_stream());
+        put("hc_attn_mix", identity());
+        put("attn_q", random(&[GROUPS * STATE, EMBD], 0.5));
+        put("attn_k", random(&[STEPS * GROUPS * STATE, EMBD], 0.5));
+        put("attn_v", random(&[STEPS * inner, EMBD], 0.5));
+        put("attn_gate", random(&[inner, EMBD], 0.5));
+        put("ssm_conv1d", random(&[channels, KERNEL], 0.5));
+        put("ssm_alpha", random(&[GROUPS, EMBD], 0.5));
+        put("ssm_beta", random(&[STEPS * GROUPS, EMBD], 0.5));
+        // Negative, as the GGUF holds `-exp(A_log)`.
+        put("ssm_a", exact(vec![-0.5, -0.1], &[GROUPS]));
+        put("ssm_norm", norm(inner, next()));
+        put("attn_output", random(&[EMBD, inner], 0.2));
+        let dt_bias = random(&[GROUPS], 0.5);
+        tensors.push((format!("blk.{layer}.ssm_dt.bias"), dt_bias));
+    }
+
+    let attention = TINY_NEMOCHONK_GDP_LAYERS;
+    for (name, tensor) in [
+        ("attn_norm.weight", norm(EMBD, next())),
+        ("hc_attn_read.weight", first_stream()),
+        (
+            "hc_attn_write.weight",
+            exact(vec![0.0; STREAMS], &[STREAMS]),
+        ),
+        ("hc_attn_mix.weight", identity()),
+        ("attn_q.weight", random(&[GROUPS * KEY, EMBD], 0.5)),
+        ("attn_k.weight", random(&[KEY, EMBD], 0.5)),
+        ("attn_v.weight", random(&[KEY, EMBD], 0.5)),
+        ("attn_output.weight", random(&[EMBD, GROUPS * KEY], 0.2)),
+        ("indexer.q_norm.weight", norm(EMBD, next())),
+        ("indexer.q_norm.bias", random(&[EMBD], 0.1)),
+        ("indexer.k_norm.weight", norm(KEY, next())),
+        ("indexer.k_norm.bias", random(&[KEY], 0.1)),
+        ("indexer.attn_q_b.weight", random(&[KEY, EMBD], 0.5)),
+        ("indexer.attn_k.weight", random(&[KEY, EMBD], 0.5)),
+        ("indexer.proj.weight", random(&[1, EMBD], 0.5)),
+    ] {
+        tensors.push((format!("blk.{attention}.{name}"), tensor));
+    }
+
+    let kv_heads = (0..LAYERS)
+        .map(|layer| Value::U32(u32::from(layer == attention)))
+        .collect();
+    let mut metadata: Vec<(String, Value)> = vec![
+        (
+            "general.architecture".into(),
+            Value::String("nemochonk".into()),
+        ),
+        ("tokenizer.ggml.model".into(), Value::String("none".into())),
+    ];
+    for (key, value) in [
+        ("vocab_size", Value::U32(TINY_VOCAB as u32)),
+        ("block_count", Value::U32(LAYERS as u32)),
+        ("context_length", Value::U32(256)),
+        ("embedding_length", Value::U32(EMBD as u32)),
+        ("feed_forward_length", Value::U32(0)),
+        ("attention.head_count", Value::U32(GROUPS as u32)),
+        ("attention.head_count_kv", Value::Array(kv_heads)),
+        ("attention.key_length", Value::U32(KEY as u32)),
+        ("attention.value_length", Value::U32(KEY as u32)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("attention.layer_norm_epsilon", Value::F32(1e-5)),
+        ("attention.indexer.head_count", Value::U32(1)),
+        ("attention.indexer.key_length", Value::U32(KEY as u32)),
+        // More than the context holds, so the attention stays dense.
+        ("attention.indexer.top_k", Value::U32(512)),
+        ("rope.dimension_count", Value::U32(0)),
+        ("ssm.conv_kernel", Value::U32(KERNEL as u32)),
+        ("ssm.state_size", Value::U32(STATE as u32)),
+        ("ssm.group_count", Value::U32(GROUPS as u32)),
+        ("ssm.time_step_rank", Value::U32(GROUPS as u32)),
+        ("ssm.inner_size", Value::U32(inner as u32)),
+        ("ssm.decay_min", Value::F32(-0.2)),
+        ("hyper_connection.count", Value::U32(STREAMS as u32)),
+        ("moe_latent_size", Value::U32(8)),
+        ("expert_shared_count", Value::U32(1)),
+        ("expert_weights_scale", Value::F32(1.0)),
+        ("expert_weights_norm", Value::Bool(false)),
+        // LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID.
+        ("expert_gating_func", Value::U32(2)),
+        ("expert_feed_forward_length", Value::U32(0)),
+        ("router_bias_space", Value::String("logit".into())),
+    ] {
+        metadata.push((format!("nemochonk.{key}"), value));
+    }
+    let metadata: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let tensors: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let mut buf = Cursor::new(Vec::new());
+    gguf_file::write(&mut buf, &metadata, &tensors).unwrap();
+    buf.into_inner()
+}
+
+/// IAMule's side of the llama.cpp parity test on [`tiny_nemochonk_gguf`]: the
+/// logits of every token, one row of the vocabulary after another, decoding
+/// `calls` one after the other. It drives the GDP blocks by hand because a
+/// `Stage` refuses the hyper-connections of the file.
+pub fn nemochonk_gdp_logits(source: &mut dyn TensorSource, calls: &[&[u32]]) -> Result<Vec<f32>> {
+    let mut metadata = source.metadata().clone();
+    metadata.remove("nemochonk.hyper_connection.count");
+    let cfg = ModelConfig::from_metadata(&metadata)?;
+    let eps = f64::from(cfg.rms_norm_eps());
+    let embedding = source
+        .tensor("token_embd.weight")?
+        .dequantize(&Device::Cpu)?;
+    let mut blocks = Vec::new();
+    for layer in 0..TINY_NEMOCHONK_GDP_LAYERS {
+        blocks.push((
+            rms_norm(source, &format!("blk.{layer}.attn_norm.weight"), eps)?,
+            GatedDeltaProduct::load(source, &cfg, layer)?,
+            None,
+        ));
+    }
+    let output_norm = rms_norm(source, "output_norm.weight", eps)?;
+    let output = Linear::load(source, "output.weight")?;
+
+    let mut logits = Vec::new();
+    let mut offset = 0;
+    for tokens in calls {
+        let ids = Tensor::new(*tokens, &Device::Cpu)?;
+        let mut x = embedding.index_select(&ids, 0)?.unsqueeze(0)?;
+        for (norm, attn, cache) in &mut blocks {
+            x = (&x + attn.forward(&norm.forward(&x)?, offset, cache)?)?;
+        }
+        let rows = output.forward(&output_norm.forward(&x)?)?;
+        logits.extend(rows.flatten_all()?.to_vec1::<f32>()?);
+        offset += tokens.len();
+    }
+    Ok(logits)
+}
 
 /// The bytes of a GGUF file holding a `qwen35moe` (Qwen3.5-35B-A3B shaped)
 /// model, scaled down: [`TINY_QWEN35_LAYERS`] layers (three linear, one full),

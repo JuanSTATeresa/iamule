@@ -36,7 +36,7 @@ use crate::generate::{CHUNK, GreedyLm};
 use crate::hyper::{HcMixer, combine};
 use crate::kda::KdaAttention;
 use crate::kv::{KvCache, LayerKv, LayerState, truncate_layer, write_at};
-use crate::linear_attn::LinearAttention;
+use crate::linear_attn::{GatedDeltaProduct, LinearAttention};
 use crate::mamba2::Mamba2;
 use crate::mhc::{HyperConnection, HyperHead, TwoStreamRouter, mean_of_streams};
 use crate::mla::MlaAttention;
@@ -85,18 +85,24 @@ pub struct Effort {
 /// The alpha KRAFTON's reference uses with thinking off (`NO_THINKING_ALPHA`).
 pub(crate) const RAON_DIRECT_ANSWER_ALPHA: f64 = 0.1;
 
-/// Dimensions of linear attention (gated delta net, `qwen35moe`).
+/// Dimensions of linear attention (gated delta net, `qwen35moe`) and gated
+/// delta product (`nemochonk`, several Householder steps per token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinearDims {
     /// Width of the causal convolution over the positions.
     pub conv_kernel: usize,
-    /// Width of a key and of a value head: the state is `state` x `state` per head.
+    /// Width of a key head: the state is `state` x `value_width` per head.
     pub state: usize,
+    /// Width of a value head. Equal to `state` in GDN; may be smaller in GDP
+    /// (rectangular state, `value_width <= state`).
+    pub value_width: usize,
+    /// Householder/delta updates per token: 1 for GDN, `r` for GDP.
+    pub householder: usize,
     /// Heads of q and k.
     pub k_heads: usize,
     /// Heads of v (and of the state); a multiple of `k_heads`.
     pub v_heads: usize,
-    /// Width of the values of all the heads: `v_heads * state`.
+    /// Width of the values of all the heads: `v_heads * value_width`.
     pub inner: usize,
     /// Every `interval`-th block (the last of each group) has full attention;
     /// the others are linear.
@@ -105,15 +111,18 @@ pub struct LinearDims {
 
 impl LinearDims {
     /// Channels the convolution runs over: q, k and v side by side.
+    /// GDN (householder=1): q(h*d) | k(h*d) | v(h*v). GDP: q(h*d) | k(r*h*d) | v(r*h*v).
     pub(crate) fn conv_channels(&self) -> usize {
-        2 * self.k_heads * self.state + self.inner
+        self.k_heads * self.state
+            + self.householder * self.k_heads * self.state
+            + self.householder * self.inner
     }
 
     /// Bytes of the fixed state of one linear block: the convolution's last
     /// inputs and the delta rule's matrix, both in f32.
     pub fn state_bytes(&self) -> u64 {
-        let floats =
-            (self.conv_kernel - 1) * self.conv_channels() + self.v_heads * self.state * self.state;
+        let floats = (self.conv_kernel - 1) * self.conv_channels()
+            + self.v_heads * self.state * self.value_width;
         floats as u64 * 4
     }
 }
@@ -358,6 +367,11 @@ pub struct ModelConfig {
     /// The gate of a linear-attention block on its output: SiLU in Qwen3.5,
     /// sigmoid in Qwen4.
     pub(crate) linear_gate: OutputGate,
+    /// Lower bound of the GDP decay gate (`ssm.decay_min`): `-inf` when absent.
+    pub(crate) linear_decay_min: f32,
+    /// Whether linear blocks use gated delta product (`nemochonk`) rather than
+    /// gated delta net, including when `householder == 1`.
+    pub(crate) is_gdp: bool,
     /// Hyper-connections: the residual is several streams wide (`qwen4exp`).
     pub hyper: Option<HyperDims>,
     /// Per-layer token embeddings (`qwen4exp`).
@@ -1169,6 +1183,7 @@ impl ModelConfig {
                     | "qwen3moe"
                     | "qwen35"
                     | "qwen35moe"
+                    | "nemochonk"
                     | "deepseek2"
                     | "glm4moe"
                     | "minicpm5_moe"
@@ -1186,7 +1201,7 @@ impl ModelConfig {
                     | SENSENOVA_LOOP
                     | MUSE_GLIMMER
             ),
-            "expected a qwen3, llama, qwen3moe, qwen35, qwen35moe, qwen4exp, deepseek2, glm4moe, minicpm5_moe, hy_v3, spark2_5, flint, gemma4, nemotron_h_moe, gpt-oss, glm5-next, maxwell-moe, raon1, inkling2_loop, sensenova_loop or muse-glimmer model, found {arch}"
+            "expected a qwen3, llama, qwen3moe, qwen35, qwen35moe, nemochonk, qwen4exp, deepseek2, glm4moe, minicpm5_moe, hy_v3, spark2_5, flint, gemma4, nemotron_h_moe, gpt-oss, glm5-next, maxwell-moe, raon1, inkling2_loop, sensenova_loop or muse-glimmer model, found {arch}"
         );
         let llama = arch == "llama";
         let glimmer = arch == MUSE_GLIMMER;
@@ -1464,24 +1479,55 @@ impl ModelConfig {
                 false,
             ),
         };
+        let is_gdp = arch == "nemochonk";
+        ensure!(
+            !is_gdp || !metadata.contains_key(&key("hyper_connection.count")),
+            "NemoChonk hyper-connections and sparse attention are not supported yet, \
+             only its GDP blocks"
+        );
         let linear = if matches!(
             arch.as_str(),
-            "qwen35" | "qwen35moe" | "qwen4exp" | SENSENOVA_LOOP
+            "qwen35" | "qwen35moe" | "qwen4exp" | SENSENOVA_LOOP | "nemochonk"
         ) {
+            let state = int("ssm.state_size")?;
+            let v_heads = int("ssm.time_step_rank")?;
+            let inner = int("ssm.inner_size")?;
+            ensure!(
+                v_heads > 0 && inner.is_multiple_of(v_heads),
+                "inconsistent linear attention dimensions"
+            );
+            let value_width = inner / v_heads;
             let linear = LinearDims {
                 conv_kernel: int("ssm.conv_kernel")?,
-                state: int("ssm.state_size")?,
+                state,
+                value_width,
+                // llama.cpp writes no such key: `nemochonk.cpp` fixes 3 steps in
+                // `load_arch_hparams`. The key only lets synthetic models vary it.
+                householder: if is_gdp {
+                    int_or("ssm.householder", 3)?
+                } else {
+                    1
+                },
                 k_heads: int("ssm.group_count")?,
-                v_heads: int("ssm.time_step_rank")?,
-                inner: int("ssm.inner_size")?,
-                interval: int("full_attention_interval")?,
+                v_heads,
+                inner,
+                // `nemochonk` has no full-attention blocks.
+                interval: if is_gdp {
+                    usize::MAX
+                } else {
+                    int("full_attention_interval")?
+                },
             };
             ensure!(
                 linear.conv_kernel >= 2
                     && linear.interval >= 1
                     && linear.k_heads > 0
                     && linear.v_heads.is_multiple_of(linear.k_heads)
-                    && linear.inner == linear.v_heads * linear.state,
+                    && linear.householder >= 1
+                    && linear.value_width > 0
+                    && (linear.value_width == linear.state
+                        || is_gdp && linear.value_width < linear.state)
+                    && linear.inner == linear.v_heads * linear.value_width,
                 "inconsistent linear attention dimensions {linear:?}"
             );
             Some(linear)
@@ -1710,7 +1756,7 @@ impl ModelConfig {
             // per layer.
             num_kv_heads: match &gemma {
                 Some(g) => g.kv_heads.iter().copied().max().unwrap_or(0),
-                None if glm5 || raon => num_heads,
+                None if glm5 || raon || arch == "nemochonk" => num_heads,
                 None if mamba2.is_some() => kv_heads_per_layer.iter().copied().max().unwrap_or(0),
                 None => count("attention.head_count_kv")?,
             },
@@ -1720,8 +1766,8 @@ impl ModelConfig {
             rope_pairs: llama || glimmer,
             post_attention_norm,
             rms_norm_eps: float("attention.layer_norm_rms_epsilon")?,
-            // `glm5-next` and `raon1` rotate nothing and declare no base.
-            rope_theta: if glm5 || raon {
+            // `glm5-next`, `raon1` and `nemochonk` rotate nothing and declare no base.
+            rope_theta: if glm5 || raon || arch == "nemochonk" {
                 0.0
             } else if arch == "inkling2_loop" && !metadata.contains_key(&key("rope.freq_base")) {
                 1.0
@@ -1749,6 +1795,14 @@ impl ModelConfig {
             } else {
                 OutputGate::Silu
             },
+            linear_decay_min: match metadata.get(&key("ssm.decay_min")) {
+                // Like llama.cpp, only a negative bound clamps the decay.
+                Some(v) => Some(v.to_f32()?)
+                    .filter(|&min| min < 0.0)
+                    .unwrap_or(f32::NEG_INFINITY),
+                None => f32::NEG_INFINITY,
+            },
+            is_gdp,
             hyper,
             ple,
             output_gate: match arch.as_str() {
@@ -2196,6 +2250,8 @@ enum Attention {
     Mla(MlaAttention),
     /// Gated delta net (Qwen3.5), with a fixed state.
     Linear(LinearAttention),
+    /// Gated delta product (`nemochonk`), with a fixed state.
+    Gdp(GatedDeltaProduct),
     /// Kimi delta attention (`glm5-next`), with a fixed state.
     Kda(KdaAttention),
     /// Sparse latent attention (`glm5-next`).
@@ -2209,6 +2265,7 @@ impl Attention {
             Self::Gqa(attn) => attn.forward(x, offset, cache),
             Self::Mla(attn) => attn.forward(x, offset, cache),
             Self::Linear(attn) => attn.forward(x, offset, cache),
+            Self::Gdp(attn) => attn.forward(x, offset, cache),
             Self::Kda(attn) => attn.forward(x, offset, cache),
             Self::Dsa(attn) => attn.forward(x, offset, cache),
         }
@@ -2631,7 +2688,13 @@ impl Block {
             }
             Some(_) if cfg.indexer.is_some() => Attention::Dsa(DsaAttention::load(source, cfg, i)?),
             Some(_) => Attention::Mla(MlaAttention::load(source, cfg, rotary, i)?),
-            None if cfg.is_linear(i) => Attention::Linear(LinearAttention::load(source, cfg, i)?),
+            None if cfg.is_linear(i) => {
+                if cfg.is_gdp {
+                    Attention::Gdp(GatedDeltaProduct::load(source, cfg, i)?)
+                } else {
+                    Attention::Linear(LinearAttention::load(source, cfg, i)?)
+                }
+            }
             None => Attention::Gqa(GqaAttention::load(source, cfg, rotary, i)?),
         };
         // A cut of the model may keep the effort keys but not the tensors.
@@ -5806,6 +5869,112 @@ mod tests {
     }
 
     #[test]
+    fn gdp_metadata_parses_square_and_rectangular_dims() {
+        fn base() -> std::collections::HashMap<String, gguf_file::Value> {
+            let mut m = std::collections::HashMap::new();
+            m.insert(
+                "general.architecture".into(),
+                gguf_file::Value::String("nemochonk".into()),
+            );
+            m.insert("nemochonk.block_count".into(), gguf_file::Value::U32(2));
+            m.insert(
+                "nemochonk.context_length".into(),
+                gguf_file::Value::U32(1024),
+            );
+            m.insert(
+                "nemochonk.embedding_length".into(),
+                gguf_file::Value::U32(64),
+            );
+            m.insert(
+                "nemochonk.attention.head_count".into(),
+                gguf_file::Value::U32(4),
+            );
+            m.insert(
+                "nemochonk.attention.key_length".into(),
+                gguf_file::Value::U32(16),
+            );
+            m.insert(
+                "nemochonk.attention.value_length".into(),
+                gguf_file::Value::U32(16),
+            );
+            m.insert(
+                "nemochonk.attention.layer_norm_rms_epsilon".into(),
+                gguf_file::Value::F32(1e-6),
+            );
+            m.insert(
+                "nemochonk.rope.dimension_count".into(),
+                gguf_file::Value::U32(0),
+            );
+            m.insert("nemochonk.ssm.conv_kernel".into(), gguf_file::Value::U32(4));
+            m.insert("nemochonk.ssm.state_size".into(), gguf_file::Value::U32(16));
+            m.insert("nemochonk.ssm.group_count".into(), gguf_file::Value::U32(2));
+            m.insert(
+                "nemochonk.ssm.time_step_rank".into(),
+                gguf_file::Value::U32(4),
+            );
+            m.insert("nemochonk.ssm.inner_size".into(), gguf_file::Value::U32(64)); // v_heads * value_width
+            m.insert("nemochonk.ssm.householder".into(), gguf_file::Value::U32(3));
+            m
+        }
+        let cfg = ModelConfig::from_metadata(&base()).unwrap();
+        let linear = cfg.linear.unwrap();
+        assert_eq!(
+            (linear.state, linear.value_width, linear.householder),
+            (16, 16, 3)
+        );
+        assert_eq!((linear.k_heads, linear.v_heads, linear.inner), (2, 4, 64));
+        // q(h*d)=32 + k(r*h*d)=96 + v(r*h*v)=192 = 320
+        assert_eq!(linear.conv_channels(), 2 * 16 + 3 * 2 * 16 + 3 * 4 * 16);
+        assert_eq!(
+            linear.state_bytes(),
+            ((4 - 1) * linear.conv_channels() + 4 * 16 * 16) as u64 * 4
+        );
+
+        let mut rect = base();
+        rect.insert("nemochonk.ssm.inner_size".into(), gguf_file::Value::U32(32)); // value_width 8
+        rect.insert(
+            "nemochonk.ssm.decay_min".into(),
+            gguf_file::Value::F32(-20.0),
+        );
+        let cfg = ModelConfig::from_metadata(&rect).unwrap();
+        let linear = cfg.linear.unwrap();
+        assert_eq!(
+            (linear.state, linear.value_width, linear.householder),
+            (16, 8, 3)
+        );
+        assert_eq!(linear.inner, 4 * 8);
+        assert_eq!(cfg.linear_decay_min, -20.0);
+        assert_eq!(
+            linear.state_bytes(),
+            ((4 - 1) * linear.conv_channels() + 4 * 16 * 8) as u64 * 4
+        );
+        assert!(cfg.is_linear(0));
+
+        // householder = 1 on nemochonk must still be treated as a GDP linear layer.
+        let mut single = base();
+        single.insert("nemochonk.ssm.householder".into(), gguf_file::Value::U32(1));
+        let cfg = ModelConfig::from_metadata(&single).unwrap();
+        assert!(cfg.is_gdp);
+        assert!(cfg.is_linear(0));
+        assert_eq!(cfg.linear.unwrap().householder, 1);
+
+        // Like llama.cpp, only a negative `decay_min` clamps the decay.
+        let mut unclamped = base();
+        unclamped.insert("nemochonk.ssm.decay_min".into(), gguf_file::Value::F32(0.0));
+        let cfg = ModelConfig::from_metadata(&unclamped).unwrap();
+        assert_eq!(cfg.linear_decay_min, f32::NEG_INFINITY);
+
+        // The rest of the NemoChonk architecture is refused, not ignored.
+        let mut hyper = base();
+        hyper.insert(
+            "nemochonk.hyper_connection.count".into(),
+            gguf_file::Value::U32(3),
+        );
+        let error = ModelConfig::from_metadata(&hyper).unwrap_err();
+        assert!(error.to_string().contains("only its GDP blocks"), "{error}");
+    }
+
+    #[test]
     fn qwen35moe_reads_linear_and_full_attention_layers() {
         let cfg = config_of(&crate::testing::tiny_qwen35_gguf());
         assert_eq!(cfg.num_layers, 4);
@@ -5851,6 +6020,8 @@ mod tests {
         let linear = LinearDims {
             conv_kernel: 4,
             state: 128,
+            value_width: 128,
+            householder: 1,
             k_heads: 16,
             v_heads: 32,
             inner: 4096,
@@ -6177,6 +6348,51 @@ mod tests {
             linear.state_bytes(),
             ((4 - 1) * (2 * 2 * 32 + 8 * 32) + 8 * 32 * 32) * 4
         );
+    }
+
+    #[test]
+    fn gdp_stage_fixed_state_matches_one_block() {
+        for (name, gguf, expected_r) in [
+            (
+                "square",
+                crate::testing::tiny_gdp_gguf_with(2, 3, 4, 4),
+                3usize,
+            ),
+            (
+                "single",
+                crate::testing::tiny_gdp_gguf_with(2, 1, 4, 4),
+                1usize,
+            ),
+            (
+                "rect",
+                crate::testing::tiny_gdp_gguf_with(2, 3, 4, 2),
+                3usize,
+            ),
+        ] {
+            let cfg = config_of(&gguf);
+            let linear = cfg.linear.unwrap();
+            assert!(cfg.is_gdp, "{name}");
+            assert_eq!(linear.householder, expected_r, "{name}");
+            assert!(cfg.is_linear(0), "{name}");
+            assert!(cfg.is_linear(1), "{name}");
+            let expected = ((linear.conv_kernel - 1) * linear.conv_channels()
+                + linear.v_heads * linear.state * linear.value_width)
+                as u64
+                * 4;
+            assert_eq!(linear.state_bytes(), expected, "{name}");
+            assert_eq!(cfg.fixed_state_bytes(0..2), 2 * expected, "{name}");
+
+            let file = TempFile::new(&format!("gdp-stage-{name}"), &gguf);
+            let mut source = GgufFile::open(&file.0).unwrap();
+            let stage = Stage::load(&mut source, StageSpec::full(&cfg), &Device::Cpu).unwrap();
+            let mut cache = stage.new_cache();
+            let hidden = stage.embed(&[1u32, 2, 3]).unwrap();
+            let out = stage
+                .forward(&hidden, 0, &mut cache, &ZerosForMissing)
+                .unwrap();
+            let logits = stage.logits(&out).unwrap();
+            assert_eq!(logits.dims(), &[1, 3, crate::testing::TINY_VOCAB], "{name}");
+        }
     }
 
     /// Marks of a stage's linear blocks live in each block's `Recurrent` state,

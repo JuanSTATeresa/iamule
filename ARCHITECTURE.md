@@ -106,7 +106,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - **Architecture blocks**
   - `crates/iamule-model/src/attention.rs`: grouped-query attention.
   - `crates/iamule-model/src/cached_attention.rs`: CPU decoding attention directly from the f16 KV cache.
-  - `crates/iamule-model/src/linear_attn.rs`: gated delta net linear attention (`qwen35moe`).
+  - `crates/iamule-model/src/linear_attn.rs`: linear attention: gated delta net (`qwen35moe`) and Gated DeltaProduct, with several Householder steps per token (`nemochonk`, GDP blocks only).
   - `crates/iamule-model/src/mla.rs`: absorbed multi-head latent attention (`deepseek2`).
   - `crates/iamule-model/src/kda.rs`: Kimi Delta Attention (`glm5-next`).
   - `crates/iamule-model/src/dsa.rs`: sparse latent attention (`glm5-next`).

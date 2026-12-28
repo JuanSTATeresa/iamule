@@ -1408,7 +1408,7 @@ fn rms_weight(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     Ok(rms_plain(x, eps)?.broadcast_mul(weight)?)
 }
 
-fn rms_plain(x: &Tensor, eps: f64) -> Result<Tensor> {
+pub(crate) fn rms_plain(x: &Tensor, eps: f64) -> Result<Tensor> {
     // The fused kernel with a weight of ones: one launch instead of five.
     let ones = Tensor::ones(x.dim(D::Minus1)?, x.dtype(), x.device())?;
     Ok(candle_nn::ops::rms_norm(

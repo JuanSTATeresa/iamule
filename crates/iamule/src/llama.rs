@@ -2799,6 +2799,99 @@ Write one sentence about the sea.<|im_end|>
         assert_eq!(all.last(), rest.last());
     }
 
+    /// `llama_context_params` as of b13743. b13465+ builds, which `nemochonk`
+    /// needs, grew fields over the pinned library's [`LlamaContextParams`], so
+    /// this test cannot open its context through [`LlamaSession`]. Drop it once
+    /// the pinned library is that new.
+    #[repr(C)]
+    struct ContextParamsB13743 {
+        n_ctx: u32,
+        n_batch: u32,
+        n_ubatch: u32,
+        // n_seq_max, n_rs_seq, n_outputs_max, n_outputs_max_per_seq.
+        sequences: [u32; 4],
+        // n_threads, n_threads_batch, then five enums.
+        threads_and_types: [i32; 7],
+        // rope_freq_*, yarn_*.
+        rope: [f32; 6],
+        yarn_orig_ctx: u32,
+        cb_eval: [*const c_void; 2],
+        // type_k, type_v, type_act.
+        types: [i32; 3],
+        moe_cache_size: usize,
+        moe_cache_cpu_share: f32,
+        kv_offload_dir: *const c_char,
+        abort_callback: [*const c_void; 2],
+        // embeddings, offload_kqv, no_perf, op_offload, swa_full, kv_unified.
+        flags: [bool; 6],
+        samplers: *mut c_void,
+        n_samplers: usize,
+        ctx_other: *mut c_void,
+    }
+
+    /// The logits llama.cpp gives every token of `calls` on the model at `path`,
+    /// decoded one call after the other.
+    fn logits_of_b13743(path: &Path, calls: &[&[u32]], vocab: usize) -> Vec<f32> {
+        let llama = LlamaModel::load(path).unwrap();
+        let _gpu = decoding();
+        let lib = llama.lib._libs.last().unwrap();
+        let mut logits = Vec::new();
+        // SAFETY: the symbols have the signatures of `llama.h` b13743; `ids`, `want` and
+        // the context outlive the calls, and every row asked for was flagged in `want`,
+        // so it holds `vocab` floats.
+        unsafe {
+            let defaults: unsafe extern "C" fn() -> ContextParamsB13743 =
+                sym(lib, b"llama_context_default_params\0").unwrap();
+            let init: unsafe extern "C" fn(*mut c_void, ContextParamsB13743) -> *mut c_void =
+                sym(lib, b"llama_init_from_model\0").unwrap();
+            let get_logits: unsafe extern "C" fn(*mut c_void, i32) -> *mut f32 =
+                sym(lib, b"llama_get_logits_ith\0").unwrap();
+            let mut params = defaults();
+            params.n_ctx = 256;
+            let ctx = init(llama.model, params);
+            assert!(!ctx.is_null(), "llama.cpp could not create a context");
+            for tokens in calls {
+                let mut ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+                let mut want = vec![1i8; ids.len()];
+                let mut batch = (llama.lib.batch_one)(ids.as_mut_ptr(), ids.len() as i32);
+                batch.logits = want.as_mut_ptr();
+                let status = (llama.lib.decode)(ctx, batch);
+                assert_eq!(status, 0, "llama_decode failed with status {status}");
+                for i in 0..ids.len() {
+                    let row = get_logits(ctx, i as i32);
+                    assert!(!row.is_null(), "llama_get_logits_ith returned null");
+                    logits.extend_from_slice(std::slice::from_raw_parts(row, vocab));
+                }
+            }
+            (llama.lib.free)(ctx);
+        }
+        logits
+    }
+
+    /// IAMule's GDP blocks against llama.cpp's `nemochonk` (PR #35028), logit by
+    /// logit, over two calls so the second starts from the state of the first.
+    #[test]
+    #[ignore = "needs IAMULE_LLAMA_DLL of llama.cpp b13743"]
+    fn gdp_matches_llama_cpp() {
+        let calls: [&[u32]; 2] = [&[1, 2, 3, 4, 5, 6, 7], &[8, 9, 10, 11, 12]];
+        let file = iamule_model::testing::TempFile::new(
+            "gdp-parity",
+            &iamule_model::testing::tiny_nemochonk_gguf(),
+        );
+        let mut source = GgufFile::open(&file.0).unwrap();
+        let ours = iamule_model::testing::nemochonk_gdp_logits(&mut source, &calls).unwrap();
+        let theirs = logits_of_b13743(&file.0, &calls, iamule_model::testing::TINY_VOCAB);
+        assert_eq!(ours.len(), theirs.len());
+        let largest = theirs.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let max_diff = ours
+            .iter()
+            .zip(&theirs)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("GDP parity: max logit diff {max_diff}, max |logit| {largest}");
+        assert!(max_diff < 1e-3, "max logit diff {max_diff}");
+    }
+
     #[test]
     fn the_context_limit_is_an_error_not_an_abort() {
         assert!(ensure_fits(256, 0, 256).is_ok());
