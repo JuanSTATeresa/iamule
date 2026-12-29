@@ -20,7 +20,13 @@ repository = "https://github.com/dromeraarenas/iamule"
 # libp2p-upnp 0.7.0 as published, but on igd-next 0.18 (routers that only offer
 # WANPPPConnection) and asking the router to forward to the address this PC reaches it
 # from, not to whichever private address it listens on (see vendor/libp2p-upnp/src/lib.rs).
+#
+# hayro-interpret 0.10.0 and hayro-jpeg2000 0.6.0 as published, but without their
+# CC0-1.0 embedded ICC profiles: color conversion is done by formula, and ICC-based
+# spaces fall back to the alternate space or to a basic space by component count.
 [patch.crates-io]
 candle-core = { path = "vendor/candle-core" }
 i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
 libp2p-upnp = { path = "vendor/libp2p-upnp" }
+hayro-interpret = { path = "vendor/hayro-interpret" }
+hayro-jpeg2000 = { path = "vendor/hayro-jpeg2000" }

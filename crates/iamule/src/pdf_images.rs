@@ -445,6 +445,36 @@ mod tests {
             );
             objects.push(stream("", page.content.as_bytes()));
         }
+        assemble_pdf(objects, trailer)
+    }
+
+    /// A one-page PDF with a 1×1 image in a custom color space covering the whole page.
+    fn color_space_pdf(
+        color_space: &str,
+        sample: &[u8],
+        decode: &str,
+        extra_objects: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
+        let image = format!(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+             /ColorSpace {color_space} /BitsPerComponent 8 {decode}"
+        );
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            stream(&image, sample),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+             /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> \
+             /Contents 6 0 R >>"
+                .to_vec(),
+            stream("", b"q 200 0 0 100 0 0 cm /Im1 Do Q"),
+        ];
+        objects.extend(extra_objects);
+        assemble_pdf(objects, "")
+    }
+
+    fn assemble_pdf(objects: Vec<Vec<u8>>, trailer: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::new();
         for (i, object) in objects.iter().enumerate() {
@@ -690,6 +720,145 @@ mod tests {
     }
 
     #[test]
+    fn lab_cmyk_and_icc_fallbacks_are_converted_by_formula() {
+        let center = |data| {
+            let doc = PdfImages::from_bytes(data, &go).unwrap();
+            let (images, failed) = drawn(&doc, &[1]);
+            assert!(failed.is_empty());
+            let p = &images[0];
+            pixel(p, p.width / 2, p.height / 2).to_vec()
+        };
+
+        // /Decode maps raw L to 0..100 and a/b to -128..127, so the encoded bytes
+        // are L, a+128, b+128. Neutral Lab must be neutral sRGB (no double scaling).
+        let lab_decode = "/Decode [0 100 -128 127 -128 127]";
+        assert!(near(
+            &center(color_space_pdf(
+                "[/Lab << >>]",
+                &[128, 128, 128],
+                lab_decode,
+                vec![]
+            )),
+            [120, 120, 120]
+        ));
+        assert!(near(
+            &center(color_space_pdf(
+                "[/Lab << >>]",
+                &[128, 178, 108],
+                lab_decode,
+                vec![]
+            )),
+            [186, 80, 156]
+        ));
+
+        // A non-D50 /WhitePoint must not tint neutrals (chromatic adaptation).
+        assert!(near(
+            &center(color_space_pdf(
+                "[/Lab << /WhitePoint [0.9505 1.0 1.089] >>]",
+                &[128, 128, 128],
+                lab_decode,
+                vec![]
+            )),
+            [120, 120, 120]
+        ));
+
+        // CMYK formula: (255 - c) * (255 - k) / 255, rounded.
+        let cmyk = color_space_pdf("/DeviceCMYK", &[0, 128, 255, 64], "", vec![]);
+        assert!(near(&center(cmyk), [191, 95, 0]));
+
+        // ICCBased falls back to the alternate space or to a basic space by /N.
+        let icc_pdf = |n: u8, extra: &str, sample: &[u8]| {
+            color_space_pdf(
+                "[/ICCBased 7 0 R]",
+                sample,
+                "",
+                vec![stream(&format!("/N {n} {extra}"), &[0; 4])],
+            )
+        };
+        assert!(near(
+            &center(icc_pdf(3, "/Alternate /DeviceRGB", &[10, 20, 30])),
+            [10, 20, 30]
+        ));
+        assert!(near(&center(icc_pdf(3, "", &[10, 20, 30])), [10, 20, 30]));
+        assert!(near(
+            &center(icc_pdf(4, "", &[0, 128, 255, 64])),
+            [191, 95, 0]
+        ));
+
+        // A profile whose data color space is Lab is converted as Lab, not as RGB.
+        let mut header = [0; 128];
+        header[16..20].copy_from_slice(b"Lab ");
+        let lab_icc = color_space_pdf(
+            "[/ICCBased 7 0 R]",
+            &[128, 178, 108],
+            "",
+            vec![stream("/N 3", &header)],
+        );
+        assert!(near(&center(lab_icc), [186, 80, 156]));
+    }
+
+    /// A 1×1 JP2 with an RGB ICC profile and four channels (no `cdef` box).
+    /// Its packets are empty, so every sample is 128.
+    fn rgba_icc_jp2() -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = (data.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out
+        }
+        fn segment(marker: u8, data: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend((data.len() as u16 + 2).to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+
+        let mut siz = vec![0, 0];
+        for v in [1_u32, 1, 0, 0, 1, 1, 0, 0] {
+            siz.extend(v.to_be_bytes());
+        }
+        siz.extend([0, 4]);
+        siz.extend([7, 1, 1].repeat(4));
+        let mut codestream = vec![0xFF, 0x4F];
+        codestream.extend(segment(0x51, &siz));
+        // LRCP, one layer, no decomposition, 64×64 code blocks, reversible.
+        codestream.extend(segment(0x52, &[0, 0, 0, 1, 0, 0, 4, 4, 0, 1]));
+        codestream.extend(segment(0x5C, &[0x40, 0x40]));
+        // One tile part: SOT, SOD and one empty packet per component.
+        codestream.extend(segment(0x90, &[0, 0, 0, 0, 0, 18, 0, 1]));
+        codestream.extend([0xFF, 0x93, 0, 0, 0, 0, 0xFF, 0xD9]);
+
+        let mut profile = [0; 128];
+        profile[16..20].copy_from_slice(b"RGB ");
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 0, 4, 7, 7, 0, 0];
+        let colr = [&[2, 0, 0][..], &profile].concat();
+        let header = [boxed(b"ihdr", &ihdr), boxed(b"colr", &colr)].concat();
+        [
+            boxed(b"jP  ", &[0x0D, 0x0A, 0x87, 0x0A]),
+            boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+            boxed(b"jp2h", &header),
+            boxed(b"jp2c", &codestream),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_jpx_icc_profile_decides_its_color_channels() {
+        let mut pdf = color_space_pdf("null", &rgba_icc_jp2(), "/Filter /JPXDecode", vec![]);
+        let at = pdf
+            .windows(16)
+            .position(|w| w == b"/ColorSpace null")
+            .unwrap();
+        pdf[at..at + 16].fill(b' ');
+        let doc = PdfImages::from_bytes(pdf, &go).unwrap();
+        let (images, failed) = drawn(&doc, &[1]);
+        assert!(failed.is_empty());
+        let p = &images[0];
+        // The fourth channel is alpha, not black ink.
+        assert!(near(pixel(p, p.width / 2, p.height / 2), [128, 128, 128]));
+    }
+
+    #[test]
     fn a_mixed_page_shows_its_text_too() {
         const PICTURE_ONLY: &str = "q 100 0 0 100 0 0 cm /Im1 Do Q";
         let doc = doc(&[sheet(MIXED), sheet(PICTURE_ONLY)]);
@@ -859,8 +1028,45 @@ mod tests {
                 "  drawn in {:.2}s, failed {failed:?}",
                 started.elapsed().as_secs_f32()
             );
+            assert!(failed.is_empty(), "pages failed to render: {failed:?}");
         }
         assert!(without_text > 0, "no PDF without text in the folder");
         assert!(mixed > 0, "no mixed page in the folder");
+    }
+
+    #[test]
+    fn vendored_hayro_has_no_icc_assets() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let dirs = ["vendor/hayro-interpret", "vendor/hayro-jpeg2000"];
+        let mut icc = Vec::new();
+        for dir in dirs {
+            let path = root.join(dir);
+            assert!(
+                path.is_dir(),
+                "vendored crate is missing: {}",
+                path.display()
+            );
+            collect_icc_files(&path, &mut icc);
+        }
+        assert!(
+            icc.is_empty(),
+            "vendored hayro crates must not contain ICC profile assets: {icc:?}"
+        );
+    }
+
+    fn collect_icc_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_icc_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("icc") {
+                out.push(path);
+            }
+        }
     }
 }

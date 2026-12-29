@@ -49,7 +49,9 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Scanned PDF pages are drawn with `hayro` (MIT/Apache-2.0); its license is
-available from crates.io and in the Cargo registry cache. It carries the
+available from crates.io and in the Cargo registry cache. `hayro-interpret` and
+`hayro-jpeg2000` are vendored under `vendor/`, modified: their ICC color profiles
+are removed and color is converted by formula. It carries the
 following BSD-3-Clause material, under the conditions and disclaimer above and
 with this third condition: neither the name of the copyright holder nor the names
 of its contributors may be used to endorse or promote products derived from this
