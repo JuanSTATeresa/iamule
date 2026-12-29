@@ -32,6 +32,7 @@ pub fn beside(identity: &Path, name: &str) -> PathBuf {
 
 /// Writes `text` to `file` through a temporary file: a reader never sees a
 /// half-written file. If it fails, it removes the temporary file and returns the error.
+/// On Unix only the user may read it: all that is written this way is theirs.
 pub fn write_atomic(file: &Path, text: &str) -> Result<()> {
     if let Some(dir) = file.parent()
         && !dir.as_os_str().is_empty()
@@ -39,13 +40,46 @@ pub fn write_atomic(file: &Path, text: &str) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let tmp = tmp_path(file);
-    let written = fs::write(&tmp, text)
+    let written = write_private(&tmp, text)
         .and_then(|()| fs::rename(&tmp, file))
         .with_context(|| format!("writing {}", file.display()));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+#[cfg(unix)]
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // The mode only applies to a new file: one left over would keep its own.
+    match fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?
+        .write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    fs::write(file, text)
+}
+
+/// Creates `dir` if needed; on Unix, only the user may then enter it.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The temporary file that is renamed to the final file once writing ends.
@@ -194,5 +228,21 @@ mod tests {
         assert_eq!(human_age(Duration::from_secs(45)), "45 s");
         assert_eq!(human_age(Duration::from_secs(600)), "10 min");
         assert_eq!(human_age(Duration::from_secs(7300)), "2 h");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_written_is_only_the_users_to_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.json");
+        let mode = |file: &Path| fs::metadata(file).unwrap().permissions().mode() & 0o077;
+        write_atomic(&file, "new").unwrap();
+        assert_eq!(mode(&file), 0);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        // A temporary file left by a run that stopped half way does not lend its mode.
+        fs::write(tmp_path(&file), "old").unwrap();
+        write_atomic(&file, "again").unwrap();
+        assert_eq!(mode(&file), 0);
     }
 }

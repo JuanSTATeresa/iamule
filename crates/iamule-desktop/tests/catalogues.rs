@@ -243,3 +243,31 @@ fn the_scanner_reads_the_calls_it_looks_for() {
         ]
     );
 }
+
+/// Whoever answers gets the whole conversation: no text may tell the person otherwise.
+#[test]
+fn no_text_says_the_chat_does_not_leave_this_computer() {
+    let claims = [
+        "chat stays on this computer",
+        "chats stay on your computer",
+        "conversation stays on this computer",
+        "rest of the chat stays local",
+        "chat se queda en este equipo",
+        "chats se quedan en tu ordenador",
+        "conversación se queda en este ordenador",
+        "resto del chat se queda aquí",
+    ];
+    let mut texts = files_in("ui", "slint");
+    for name in ["../../README.md", "../../README.es.md"] {
+        texts.push((name.to_owned(), crate_file(name)));
+    }
+    for (code, _) in CATALOGUES {
+        let path = format!("lang/{code}/LC_MESSAGES/iamule-desktop.po");
+        texts.push((path.clone(), crate_file(&path)));
+    }
+    for (name, text) in texts {
+        for claim in claims {
+            assert!(!text.contains(claim), "{name} says \"{claim}\"");
+        }
+    }
+}

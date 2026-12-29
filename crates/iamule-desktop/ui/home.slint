@@ -1,8 +1,8 @@
 import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyValue } from "simple.slint";
-import { AgentRow, ActivityRow, AgentDetail, NamingDialog } from "agents.slint";
-import { ChatPanel, ChatMessageRow, ModelChoice } from "chat.slint";
+import { AgentRow, ActivityRow, AgentDetail, NamingDialog, Confirm } from "agents.slint";
+import { ChatPanel, ChatMessageRow, ModelChoice, QueuedRow, FileRow, IconButton } from "chat.slint";
 import { FolderHint } from "folder_hint.slint";
 
 // One entry of the chats list. `id` is what a click selects.
@@ -10,6 +10,8 @@ export struct ChatRow {
     id: string,
     title: string,
     when: string,
+    // "writing", "waiting" or "new answer"; empty for none.
+    mark: string,
 }
 
 // A switch the code drives: it only paints `on`, and says when the person moves it.
@@ -77,8 +79,23 @@ export component HomePage inherits Rectangle {
     in property <bool> chat-busy;
     in property <string> chat-notice;
     in property <string> chat-action;
-    in property <string> chat-pending;
-    in property <string> chat-restore;
+    in property <[QueuedRow]> chat-queue;
+    in property <bool> chat-paused;
+    callback chat-continue();
+    callback chat-queue-editing(string);
+    callback chat-queue-edit(string, string);
+    callback chat-queue-remove(string);
+    in-out property <string> chat-restore;
+    in property <bool> chat-queued;
+    in property <[FileRow]> chat-attached;
+    in-out property <bool> chat-file-warning;
+    callback chat-attach();
+    callback chat-save-block(int, string, string);
+    callback chat-save-answer(string);
+    callback chat-save-pdf(string);
+    callback chat-open-block(string, string);
+    callback chat-detach(int);
+    callback chat-detach-failed(int, int);
     in property <[string]> chat-model-options;
     in property <[ModelChoice]> chat-model-rows;
     callback chat-model-query(string);
@@ -88,6 +105,10 @@ export component HomePage inherits Rectangle {
     callback chat-new();
     callback chat-selected(string);
     callback chat-delete(string);
+    // The chat whose deletion waits for the person, and its title. Held here, over the
+    // list too, so choosing another chat cannot change which one is deleted.
+    property <string> deleting-id;
+    property <string> deleting-title;
     callback chat-send(string);
     callback chat-stop();
     callback chat-retry();
@@ -190,7 +211,7 @@ export component HomePage inherits Rectangle {
                                 root.selected-chat = row.id;
                                 root.chat-selected(row.id);
                             }
-                            TouchArea {
+                            touch := TouchArea {
                                 clicked => {
                                     root.selected-agent = "";
                                     root.selected-chat = row.id;
@@ -199,7 +220,8 @@ export component HomePage inherits Rectangle {
                             }
                             VerticalLayout {
                                 padding-left: Theme.space-s;
-                                padding-right: Theme.space-s;
+                                // Room for the trash button.
+                                padding-right: Theme.space-s + 28px;
                                 alignment: center;
                                 Text {
                                     text: row.title;
@@ -207,10 +229,37 @@ export component HomePage inherits Rectangle {
                                     overflow: elide;
                                 }
                                 Text {
-                                    text: row.when;
-                                    color: Theme.muted;
+                                    text: row.mark == "" ? row.when : row.when + " · " + row.mark;
+                                    color: row.mark == "" ? Theme.muted : Theme.accent-text;
                                     font-size: Theme.font-small;
                                     overflow: elide;
+                                }
+                            }
+                            // Over the row, so pressing it does not choose the chat. Always
+                            // there for the keyboard; seen when it can be of use.
+                            keys := FocusScope {
+                                x: parent.width - self.width - Theme.space-s;
+                                y: (parent.height - self.height) / 2;
+                                width: 24px;
+                                height: 24px;
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == " ") {
+                                        root.deleting-title = row.title;
+                                        root.deleting-id = row.id;
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                trash := IconButton {
+                                    label: @tr("Delete chat: {}", row.title);
+                                    icon: @image-url("icons/trash.svg");
+                                    opacity: touch.has-hover || self.hovered || keys.has-focus || (root.selected-agent == "" && root.selected-chat == row.id) ? 1 : 0;
+                                    border-width: keys.has-focus ? 1px : 0px;
+                                    border-color: Theme.accent;
+                                    pressed => {
+                                        root.deleting-title = row.title;
+                                        root.deleting-id = row.id;
+                                    }
                                 }
                             }
                         }
@@ -246,7 +295,8 @@ export component HomePage inherits Rectangle {
                         spacing: Theme.space-s;
                         alignment: start;
                         for row in root.agents: Rectangle {
-                            height: 62px;
+                            // Taller for the name of programs without a key, which wraps.
+                            height: row.known ? 62px : 90px;
                             border-radius: Theme.radius-m;
                             background: root.selected-agent == row.key ? Theme.hover : transparent;
                             border-width: root.selected-agent == row.key ? 1px : 0px;
@@ -280,6 +330,8 @@ export component HomePage inherits Rectangle {
                                         text: row.name;
                                         color: Theme.text;
                                         font-weight: 700;
+                                        // Whole: which kind of program it is comes last.
+                                        wrap: row.known ? no-wrap : word-wrap;
                                         overflow: elide;
                                     }
                                     Text {
@@ -295,10 +347,13 @@ export component HomePage inherits Rectangle {
                                         overflow: elide;
                                     }
                                 }
-                                if !row.known: Button {
-                                    text: @tr("Add key");
-                                    clicked => {
-                                        root.open-naming(row.preset);
+                                if !row.known: VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("Add key");
+                                        clicked => {
+                                            root.open-naming(row.preset);
+                                        }
                                     }
                                 }
                             }
@@ -361,9 +416,46 @@ export component HomePage inherits Rectangle {
                 busy: root.chat-busy;
                 notice: root.chat-notice;
                 action: root.chat-action;
-                pending: root.chat-pending;
+                queue: root.chat-queue;
+                paused: root.chat-paused;
+                resume => {
+                    root.chat-continue();
+                }
+                queue-editing(id) => {
+                    root.chat-queue-editing(id);
+                }
+                queue-edit(id, text) => {
+                    root.chat-queue-edit(id, text);
+                }
+                queue-remove(id) => {
+                    root.chat-queue-remove(id);
+                }
                 chat-id: root.selected-chat;
-                restore: root.chat-restore;
+                restore <=> root.chat-restore;
+                queued: root.chat-queued;
+                attached: root.chat-attached;
+                file-warning <=> root.chat-file-warning;
+                save-block(number, lang, text) => {
+                    root.chat-save-block(number, lang, text);
+                }
+                save-answer(text) => {
+                    root.chat-save-answer(text);
+                }
+                save-pdf(text) => {
+                    root.chat-save-pdf(text);
+                }
+                open-block(lang, text) => {
+                    root.chat-open-block(lang, text);
+                }
+                attach => {
+                    root.chat-attach();
+                }
+                detach(at) => {
+                    root.chat-detach(at);
+                }
+                detach-failed(message, at) => {
+                    root.chat-detach-failed(message, at);
+                }
                 model-options: root.chat-model-options;
                 model-index <=> root.chat-model-index;
                 model-rows: root.chat-model-rows;
@@ -372,7 +464,6 @@ export component HomePage inherits Rectangle {
                 }
                 model-label: root.chat-model-label;
                 context: root.chat-context;
-                deletable: root.selected-chat != "";
                 send(text) => {
                     root.chat-send(text);
                 }
@@ -387,9 +478,6 @@ export component HomePage inherits Rectangle {
                 }
                 model-chosen(model) => {
                     root.chat-model-chosen(model);
-                }
-                delete => {
-                    root.chat-delete(root.selected-chat);
                 }
             }
             if root.selected-agent != "": AgentDetail {
@@ -425,6 +513,19 @@ export component HomePage inherits Rectangle {
                     root.opencode-configure();
                 }
             }
+        }
+    }
+
+    if root.deleting-id != "": Confirm {
+        question: @tr("Delete this chat?");
+        detail: @tr("“{}” is deleted from this computer and cannot be recovered.", root.deleting-title);
+        yes: @tr("Delete");
+        confirmed => {
+            root.chat-delete(root.deleting-id);
+            root.deleting-id = "";
+        }
+        cancelled => {
+            root.deleting-id = "";
         }
     }
 

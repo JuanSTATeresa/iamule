@@ -114,8 +114,10 @@ export component NetworkPage inherits Rectangle {
                         body: @tr("Connect a node to see peers, latency and coverage.");
                     }
                 }
-                if root.peers.length > 0: Rectangle {
+                if root.peers.length > 0: table := Rectangle {
                     height: min(320px, 30px + root.peers.length * 34px);
+                    // The header's and the rows', which leave room for the scrollbar.
+                    property <length> row-end: Theme.space-m + Theme.scrollbar;
                     background: Theme.surface;
                     border-radius: Theme.radius-m;
                     VerticalLayout {
@@ -123,11 +125,11 @@ export component NetworkPage inherits Rectangle {
                             height: 30px;
                             HorizontalLayout {
                                 padding-left: Theme.space-m;
-                                padding-right: Theme.space-m;
+                                padding-right: table.row-end;
                                 spacing: Theme.space-m;
                                 Text { text: @tr("Peer"); color: Theme.muted; width: 110px; vertical-alignment: center; }
-                                Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
-                                Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
+                                Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
+                                Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
                                 Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
                                 Text { text: @tr("Connection"); color: Theme.muted; width: 140px; vertical-alignment: center; }
                             }
@@ -137,11 +139,11 @@ export component NetworkPage inherits Rectangle {
                                 height: 34px;
                                 HorizontalLayout {
                                     padding-left: Theme.space-m;
-                                    padding-right: Theme.space-m + Theme.scrollbar;
+                                    padding-right: table.row-end;
                                     spacing: Theme.space-m;
                                     Cell { text: peer.local ? @tr("This PC") : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
-                                    Cell { text: peer.hardware; horizontal-stretch: 2; }
-                                    Cell { text: peer.serving; horizontal-stretch: 2; }
+                                    Cell { text: peer.hardware; horizontal-stretch: 2; preferred-width: 0px; }
+                                    Cell { text: peer.serving; horizontal-stretch: 2; preferred-width: 0px; }
                                     Cell { text: peer.latency; width: 70px; }
                                     Cell { text: peer.link; width: 140px; }
                                 }

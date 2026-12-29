@@ -40,6 +40,7 @@ pub struct View {
 /// Why this start loads nothing, if it does not.
 fn note(phase: &Startup) -> Option<String> {
     Some(match phase {
+        Startup::Reviewing => tr("Reviewing the models you already have…"),
         Startup::Downloading => tr("Downloading in the background: follow it in Downloads."),
         Startup::Nothing {
             why: Idle::NotSharing,
@@ -96,10 +97,16 @@ impl Splash {
             Some(Startup::Loading { .. }) => (StartupMark::Running, StartupMark::Pending),
             Some(Startup::Warming { .. }) => (StartupMark::Done, StartupMark::Running),
             Some(Startup::Ready) => (StartupMark::Done, StartupMark::Done),
-            Some(Startup::Downloading | Startup::Nothing { .. }) => {
+            Some(Startup::Reviewing | Startup::Downloading | Startup::Nothing { .. }) => {
                 (StartupMark::Skipped, StartupMark::Skipped)
             }
-            Some(Startup::Starting) | None => (StartupMark::Pending, StartupMark::Pending),
+            // The network is there and the node decides what to load: something moves.
+            Some(Startup::Starting) if seen.ready_api => {
+                (StartupMark::Running, StartupMark::Pending)
+            }
+            Some(Startup::Switching | Startup::Starting) | None => {
+                (StartupMark::Pending, StartupMark::Pending)
+            }
         };
         let marks = [started, network, load, prepare];
         if self.marks != Some(marks) {
@@ -184,6 +191,10 @@ mod tests {
             [Done, Running, Pending, Pending]
         );
         assert_eq!(
+            see(ready_api(Some(&Startup::Starting))).marks,
+            [Done, Done, Running, Pending]
+        );
+        assert_eq!(
             see(ready_api(Some(&loading()))).marks,
             [Done, Done, Running, Pending]
         );
@@ -212,6 +223,7 @@ mod tests {
     #[test]
     fn nothing_and_downloading_enter_with_a_note() {
         let cases = [
+            (Startup::Reviewing, "Reviewing the models you already have…"),
             (
                 Startup::Downloading,
                 "Downloading in the background: follow it in Downloads.",

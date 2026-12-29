@@ -13,19 +13,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use iamule_model::{CHUNK, GreedyLm, HiddenDraft, LOOKUP_MAX, MtpDraft, Stage, computing_on};
+use iamule_control::STARTING_OVER;
+use iamule_model::{
+    CHUNK, GreedyLm, HiddenDraft, LOOKUP_MAX, MediaRows, MtpDraft, Stage, computing_on,
+};
 use iamule_net::{
-    Activations, Ledger, NodeHandle, PeerId, StageFailed, StageRequest, is_cache_lost,
-    is_no_room_memory, is_no_room_quota, node_said,
+    Activations, Ledger, NodeHandle, PeerId, StageFailed, StagePositions, StageRequest,
+    is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::audit::Audit;
-use crate::chain::{COVERAGE_WAIT, Chain, ChainFinder, LeftOut, NoChain, Uncovered, first_only};
+use crate::backlog::BUSY;
+use crate::chain::{
+    COVERAGE_WAIT, Chain, ChainFinder, Cooling, LeftOut, NoChain, Uncovered, first_only,
+};
 use crate::client::new_session;
 use crate::llama::LlamaSession;
-use crate::node::{Job, check_activations, lock, to_activations, to_tensor};
+use crate::node::{Job, check_activations, lock, to_activations, to_stage_positions, to_tensor};
+use crate::outward::INTERNAL;
 use crate::whole::WholeLocal;
 
 /// A call is given up after the chain has been rebuilt this many times for it.
@@ -84,8 +91,8 @@ impl fmt::Display for Broken {
 /// Each carries the node's own words.
 #[derive(Debug)]
 pub enum NoRoom {
-    /// It would take the PC past its share of the node's memory: no other
-    /// chain is tried, the turn fails.
+    /// It would take the PC past its share of the node's memory: another chain
+    /// without it may take the turn.
     Quota(String),
     /// The node has no memory for it: another chain without it may.
     Memory(String),
@@ -125,6 +132,8 @@ pub enum Recomputed {
     CacheLost,
     /// A node had no room for the turn, and another chain was taken.
     NoRoomOnNode,
+    /// The conversation went back further than the model's state can.
+    CannotRewind,
 }
 
 impl fmt::Display for Recomputed {
@@ -134,13 +143,14 @@ impl fmt::Display for Recomputed {
             Recomputed::ChainBroke => "the chain broke",
             Recomputed::CacheLost => "the nodes had dropped it (cache lost)",
             Recomputed::NoRoomOnNode => "a node had no room",
+            Recomputed::CannotRewind => "the model cannot go back that far",
         })
     }
 }
 
 /// Why a failed call is worth a rebuild of the chain, if it is.
 fn worth_rebuilding(e: &anyhow::Error) -> Option<Recomputed> {
-    if matches!(e.downcast_ref::<NoRoom>(), Some(NoRoom::Memory(_))) {
+    if e.is::<NoRoom>() {
         return Some(Recomputed::NoRoomOnNode);
     }
     if !e.is::<Broken>() {
@@ -153,6 +163,27 @@ fn worth_rebuilding(e: &anyhow::Error) -> Option<Recomputed> {
     })
 }
 
+/// Hears the notes of a turn that reads its conversation again, as
+/// [`STARTING_OVER`] begins them.
+#[derive(Clone)]
+pub(crate) struct Restarts(Arc<dyn Fn(String) + Send + Sync>);
+
+impl Restarts {
+    pub(crate) fn new(tell: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(tell))
+    }
+}
+
+impl fmt::Debug for Restarts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Restarts")
+    }
+}
+
+/// Positions past those reached that a turn under way asks for when no chain has
+/// room for all it announced.
+const LESS_MARGIN: u32 = 512;
+
 /// What the client keeps of the turn in hand for the calls it makes: the
 /// position announced, which hops of the chain were told, and which nodes
 /// had no room for it.
@@ -160,6 +191,14 @@ fn worth_rebuilding(e: &anyhow::Error) -> Option<Recomputed> {
 pub struct TurnState {
     /// The position the turn reaches; 0 if it was not announced.
     until: u32,
+    /// What it announced first; `until` goes below it when no chain has the room.
+    announced: u32,
+    /// The furthest position of a call of the turn.
+    reached: u32,
+    /// Where `reached` was when the turn last asked for less: once from each.
+    asked_less_at: u32,
+    /// Every hop answered a call of the turn: its answer may be on its way.
+    started: bool,
     /// Hops of the current chain already told `until`.
     told: HashSet<usize>,
     /// Nodes that answered during this turn that they have no room for it.
@@ -170,22 +209,55 @@ pub struct TurnState {
     answered: HashSet<usize>,
     /// Hears once that every hop has: the nodes took the turn.
     taken: Option<oneshot::Sender<()>>,
+    /// Hears that the turn reads the conversation again.
+    restarts: Option<Restarts>,
     /// The calls made now repeat earlier ones on a rebuilt chain.
     repeating: bool,
     /// No llama.cpp session fit the GPU for this turn: its calls go on the chain, without
     /// asking the GPU's memory again at every token.
     chain_only: bool,
+    /// The nodes that failed lately, shared with the client and kept from turn
+    /// to turn.
+    cooling: Cooling,
+    /// Nodes whose lost cache, full queue or internal error was let pass once in
+    /// this turn.
+    forgiven: HashSet<PeerId>,
 }
 
 impl TurnState {
+    /// Leaves in `cooling` the nodes that fail its calls, and spares them.
+    pub fn avoiding(cooling: Cooling) -> Self {
+        Self {
+            cooling,
+            ..Self::default()
+        }
+    }
+
     /// A new turn, reaching `until` positions. Whoever was to hear that it
     /// was taken still is.
     pub fn announce(&mut self, until: usize) {
+        let until = u32::try_from(until).unwrap_or(u32::MAX);
         *self = Self {
-            until: u32::try_from(until).unwrap_or(u32::MAX),
+            until,
+            announced: until,
             taken: self.taken.take(),
+            restarts: self.restarts.take(),
+            cooling: self.cooling.clone(),
             ..Self::default()
         };
+    }
+
+    /// `restarts` hears each time the turn reads the conversation again;
+    /// `None` lets go of whoever did.
+    pub(crate) fn tell_restarts(&mut self, restarts: Option<Restarts>) {
+        self.restarts = restarts;
+    }
+
+    /// The chain broke and is chosen again, for the `attempt`th time in a call.
+    fn restarted(&self, attempt: usize) {
+        if let Some(Restarts(tell)) = &self.restarts {
+            tell(format!("{STARTING_OVER} ({attempt} of {MAX_REBUILDS})"));
+        }
     }
 
     /// `taken` hears once that every hop of the chain answered the turn's
@@ -218,41 +290,73 @@ impl TurnState {
     /// Hop `hop` of the `hops` of the chain answered a call of the turn.
     pub fn answered(&mut self, hop: usize, hops: usize) {
         self.answered.insert(hop);
-        if self.answered.len() == hops
-            && let Some(taken) = self.taken.take()
-        {
-            let _ = taken.send(());
+        if self.answered.len() == hops {
+            self.started = true;
+            if let Some(taken) = self.taken.take() {
+                let _ = taken.send(());
+            }
         }
     }
 
-    /// The `until` of the next call to hop `hop`: the turn's on the first
-    /// call to it, 0 afterwards.
-    pub fn until_for(&mut self, hop: usize) -> u32 {
+    /// The `until` of the next call to hop `hop`, which reaches position `end`:
+    /// the turn's on the first call to it, 0 afterwards.
+    pub fn until_for(&mut self, hop: usize, end: usize) -> u32 {
+        self.reached = self.reached.max(u32::try_from(end).unwrap_or(u32::MAX));
         if self.told.insert(hop) { self.until } else { 0 }
     }
 
     /// What a failed call to a hop ([`Hop::left_out`]) means for the turn: a node
-    /// with no room for it is a [`NoRoom`] (and, for memory, kept out of the next
-    /// chain: the node, or only its detached visit); anything else broke the chain.
+    /// with no room for it is a [`NoRoom`] (and is kept out of the next chains of
+    /// the turn: the node, or only its detached visit); anything else broke the
+    /// chain, and the node is left out for a while if another can do its work.
     pub fn failed(&mut self, visit: LeftOut, err: anyhow::Error) -> anyhow::Error {
         let Some(said) = node_said(&err) else {
             return err.context(Broken);
         };
-        match NoRoom::of(said) {
-            Some(room @ NoRoom::Memory(_)) => {
-                self.full.insert(visit);
-                self.refused = Some(said.to_string());
-                room.into()
-            }
-            Some(room) => room.into(),
-            None => err.context(Broken),
+        // Not cooled for having no room: a client that asks too much would push
+        // nodes out for every question this PC coordinates.
+        if let Some(room) = NoRoom::of(said) {
+            self.full.insert(visit);
+            self.refused = Some(said.to_string());
+            return room.into();
         }
+        let (LeftOut::Node(peer) | LeftOut::Detached(peer)) = visit;
+        // Honest nodes answer these too (a session expired, a restart, many calls
+        // waiting): the first one in a turn is let pass. So is a failure told by
+        // number: older nodes answer that for a regenerated answer they cannot roll
+        // back to.
+        let passing = is_cache_lost(said) || said.starts_with(BUSY) || said.starts_with(INTERNAL);
+        if !(passing && self.forgiven.insert(peer)) {
+            self.cooling.cool(peer);
+        }
+        err.context(Broken)
+    }
+
+    /// For a turn under way that no chain has the memory for: announces only
+    /// [`LESS_MARGIN`] past what it reached, to every node again. Calls past that
+    /// go unannounced, admitted while they fit; one that does not comes back
+    /// here from further on. False if there is nothing new to ask: a turn not
+    /// started is the asker's to retry, and a quota is not a lack of memory.
+    fn ask_less(&mut self) -> bool {
+        let memory = self.refused.as_deref().is_some_and(|said| {
+            is_no_room_memory(said) && !said.contains(iamule_control::CHANGING_MODELS)
+        });
+        let less = self.reached.saturating_add(LESS_MARGIN).min(self.announced);
+        if !(self.started && memory && self.reached > self.asked_less_at && less != self.until) {
+            return false;
+        }
+        warn!("no room for the whole turn: asking the nodes for up to position {less}");
+        self.asked_less_at = self.reached;
+        self.until = less;
+        self.full.clear();
+        true
     }
 
     /// A chain chosen again, without the nodes that had no room for the turn;
     /// its first call to each hop announces the turn again. `attempt` counts
     /// from 1 the rebuilds made for the call in hand. If only those nodes
-    /// could make a chain, the turn does not fit: [`NoRoom::Memory`].
+    /// could make a chain, a turn under way asks them for less
+    /// ([`TurnState::ask_less`]); else it does not fit: [`NoRoom::Memory`].
     pub async fn rechoose(
         &mut self,
         finder: &ChainFinder,
@@ -269,29 +373,39 @@ impl TurnState {
             tokio::time::sleep(REBUILD_PAUSE * (attempt * attempt) as u32).await;
             COVERAGE_WAIT
         };
-        let full = self.full.clone();
-        let chain = finder
-            .wait_without(
-                patience,
-                Duration::ZERO,
-                move || full.clone(),
-                first_only(|missing| {
-                    warn!(
-                        "waiting up to {} s (longer while nodes take pieces of it) for the network to cover the model again: {missing}",
-                        COVERAGE_WAIT.as_secs()
-                    );
-                }),
-            )
-            .await;
-        let chain = match chain {
-            Ok(chain) => chain,
-            Err(NoChain::OnlyThroughThem) => {
-                let said = self.refused.clone().unwrap_or_default();
-                return Err(NoRoom::Memory(said).into());
-            }
-            Err(NoChain::Missing(missing)) => {
-                let said = format!("the network no longer covers the model: {missing}");
-                return Err(Uncovered(said).into());
+        let cooling = self.cooling.clone();
+        let chain = loop {
+            let full = self.full.clone();
+            let chain = finder
+                .wait_without(
+                    patience,
+                    Duration::ZERO,
+                    || finder.sparing(&full, &cooling),
+                    first_only(|missing| {
+                        warn!(
+                            "waiting up to {} s (longer while nodes take pieces of it) for the network to cover the model again: {missing}",
+                            COVERAGE_WAIT.as_secs()
+                        );
+                    }),
+                )
+                .await;
+            match chain {
+                Ok(chain) => break chain,
+                Err(NoChain::OnlyThroughThem) => {
+                    if why == Recomputed::NoRoomOnNode && self.ask_less() {
+                        continue;
+                    }
+                    let said = self.refused.clone().unwrap_or_default();
+                    // Not full, only changing models: said as layers nobody holds now.
+                    if said.contains(iamule_control::CHANGING_MODELS) {
+                        return Err(Uncovered(said).into());
+                    }
+                    return Err(NoRoom::of(&said).unwrap_or(NoRoom::Memory(said)).into());
+                }
+                Err(NoChain::Missing(missing)) => {
+                    let said = format!("the network no longer covers the model: {missing}");
+                    return Err(Uncovered(said).into());
+                }
             }
         };
         self.told.clear();
@@ -358,6 +472,12 @@ impl Stages {
     ) -> Result<Activations> {
         let own = self.own.as_ref().filter(|_| peer == self.node.peer_id());
         let Some(own) = own else {
+            // Another node learns who calls it, never whose question it is:
+            // only this node's own work loop charges the quota by `asker`.
+            let request = StageRequest {
+                asker: self.node.peer_id(),
+                ..request
+            };
             let cols = cols.and_then(|cols| u32::try_from(cols).ok());
             return self.node.forward_expecting(peer, request, cols).await;
         };
@@ -368,7 +488,11 @@ impl Stages {
             })
         };
         let (reply, response) = oneshot::channel();
-        let job = Job::Stage { request, reply };
+        let job = Job::Stage {
+            request,
+            reply,
+            own: true,
+        };
         let sent = own.upgrade().is_some_and(|jobs| jobs.send(job).is_ok());
         if !sent {
             return Err(stopped());
@@ -387,9 +511,12 @@ pub struct RemoteTarget {
     /// Peers serving consecutive layer ranges, in order. Each is told the layers
     /// expected of it: one whose holdings changed since answers `CACHE_LOST`.
     pub chain: Vec<Hop>,
-    /// The PC whose question this is: a coordinator sends the chain's calls,
-    /// but the nodes keep the caches and charge the quota to this peer.
+    /// The PC whose question this is. Only the node on this PC is told it, to
+    /// charge its quota; other nodes charge whoever calls them.
     pub asker: PeerId,
+    /// Its conversation's id as this PC got it, `None` without one: with
+    /// `asker`, who may go on from this conversation's caches.
+    pub conversation: Option<u64>,
     pub session: u64,
     pub timing: Timing,
     /// Chooses the chain again when it breaks; `None` for a chain fixed by hand.
@@ -402,11 +529,15 @@ pub struct RemoteTarget {
     pub mtp: Option<Arc<Mutex<MtpDraft>>>,
     /// Optional sample verification of one hop against a verifier node.
     pub audit: Option<Audit>,
+    /// Whether a chain chosen again is audited anew.
+    pub audited: bool,
     /// The tokens embedded so far, in position order: a model with per-layer
     /// token embeddings picks a position's rows from the tokens before it.
     pub seen: Vec<u32>,
     /// What running whole in llama.cpp keeps between calls.
     pub whole: WholeRun,
+    /// The pictures of the conversation and the rows they take; empty in a text one.
+    pub media: Arc<MediaRows>,
 }
 
 impl Drop for RemoteTarget {
@@ -446,16 +577,41 @@ pub struct WholeRun {
 }
 
 /// Where the time of the calls to the target went.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Timing {
     pub calls: u32,
     /// Spent by the nodes computing, as they report it.
     pub node: Duration,
     /// Spent waiting for the nodes: computing plus the network.
     pub round_trips: Duration,
+    /// Every call to every hop, only if asked for ([`Timing::logging`]).
+    pub log: Option<Vec<HopCall>>,
+}
+
+/// One call to one hop of the chain.
+#[derive(Debug, Clone)]
+pub struct HopCall {
+    pub peer: PeerId,
+    pub layers: Range<u32>,
+    /// The first position it computed.
+    pub offset: usize,
+    /// As the node reports it; `None` from one too old to say.
+    pub computing: Option<Duration>,
+    /// From sending the call to having its answer.
+    pub round_trip: Duration,
+    /// Its answer also waited for the verifier's ([`Audit`]).
+    pub audited: bool,
 }
 
 impl Timing {
+    /// Starts from zero, keeping each hop's calls if `log`.
+    pub fn logging(log: bool) -> Self {
+        Self {
+            log: log.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
     /// Per call, in milliseconds: node computing, network, and everything
     /// this machine did itself during `elapsed`.
     pub fn per_call_ms(&self, elapsed: Duration) -> (f64, f64, f64) {
@@ -488,6 +644,46 @@ fn waves(chunks: usize, hops: usize) -> Vec<Vec<(usize, usize)>> {
 const TURN_OVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl RemoteTarget {
+    /// Tells `peer`, which ran the layers of `hop` as `session`, that the turn
+    /// is over.
+    fn say_over(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        peer: PeerId,
+        hop: &Hop,
+        session: u64,
+        visit: u8,
+        kept: bool,
+    ) {
+        let request = StageRequest {
+            asker: self.asker,
+            model: self.model.clone(),
+            layers: hop.layers.clone(),
+            session,
+            visit,
+            offset: u32::from(kept),
+            until: 0,
+            hidden: Activations::default(),
+            positions: StagePositions::Run(0),
+        };
+        let stages = self.stages.clone();
+        runtime.spawn(async move {
+            let _ =
+                tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request, None)).await;
+        });
+    }
+
+    /// The same for the verifier's session, if the chain is audited.
+    fn verifier_over(&self, runtime: &tokio::runtime::Handle, kept: bool) {
+        let Some(audit) = &self.audit else {
+            return;
+        };
+        if let Some(hop) = self.chain.get(audit.index()) {
+            let (verifier, session) = audit.verifier();
+            self.say_over(runtime, verifier, hop, session, 0, kept);
+        }
+    }
+
     /// Tells the nodes of the chain that the turn in hand is over, without waiting:
     /// with `kept` the conversation goes on and they only give back the room they
     /// reserved for the turn; otherwise they forget its caches too. A node that
@@ -498,23 +694,10 @@ impl RemoteTarget {
             return;
         };
         for hop in &self.chain {
-            let request = StageRequest {
-                asker: self.asker,
-                model: self.model.clone(),
-                layers: hop.layers.clone(),
-                session: self.session,
-                visit: u8::from(hop.detached),
-                offset: u32::from(kept),
-                until: 0,
-                hidden: Activations::default(),
-            };
-            let (stages, peer) = (self.stages.clone(), hop.peer);
-            runtime.spawn(async move {
-                let _ =
-                    tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request, None))
-                        .await;
-            });
+            let visit = u8::from(hop.detached);
+            self.say_over(&runtime, hop.peer, hop, self.session, visit, kept);
         }
+        self.verifier_over(&runtime, kept);
         // The servers get a receipt for the work they did (best effort, like the
         // notice: an older node cannot take it).
         let servers: HashSet<PeerId> = self.chain.iter().map(|hop| hop.peer).collect();
@@ -532,11 +715,16 @@ impl RemoteTarget {
         }
     }
 
+    /// Whether nothing of the conversation itself keeps it off llama.cpp: no draft
+    /// from the chain's states, no audit and no media.
+    fn whole_allowed(&self) -> bool {
+        self.mtp.is_none() && self.audit.is_none() && self.media.is_empty()
+    }
+
     /// Whether its next call would run whole in llama.cpp.
     pub fn runs_whole(&self) -> bool {
         self.stages.whole.as_ref().is_some_and(|whole| {
-            self.mtp.is_none()
-                && self.audit.is_none()
+            self.whole_allowed()
                 && self.stages.all_own(&self.chain)
                 && covers_whole(&self.chain, whole.layers())
                 && whole.holds()
@@ -614,6 +802,24 @@ impl GreedyLm for RemoteTarget {
 }
 
 impl RemoteTarget {
+    /// The call to hop `h` of the chain for the rows `hidden` holds, from row `from`.
+    fn stage_request(&mut self, h: usize, from: usize, hidden: Activations) -> StageRequest {
+        let rows = from..from + hidden.rows as usize;
+        let hop = &self.chain[h];
+        let end = rows.end;
+        StageRequest {
+            asker: self.asker,
+            model: self.model.clone(),
+            layers: hop.layers.clone(),
+            session: self.session,
+            visit: u8::from(hop.detached),
+            offset: from as u32,
+            until: self.turn.until_for(h, end),
+            hidden,
+            positions: to_stage_positions(self.media.positions().of(rows)),
+        }
+    }
+
     async fn argmax_chain(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
         let chunks: Vec<&[u32]> = tokens.chunks(CHUNK).collect();
         self.ends.remember(&mut self.seen, tokens, offset)?;
@@ -635,27 +841,19 @@ impl RemoteTarget {
                 if h == 0 {
                     let ends = &self.ends;
                     let seen = &self.seen;
+                    let media = &self.media;
                     let from = offset + c * CHUNK;
-                    let embed = || to_activations(&ends.embed_chunk(seen, from, chunks[c])?);
+                    let embed = || to_activations(&ends.embed_media(seen, from, chunks[c], media)?);
                     hidden[c] = Some(computing_on(ends.device(), embed)?);
                 }
             }
             let mut prepared = Vec::with_capacity(wave.len());
             for &(h, c) in &wave {
-                let hop = &self.chain[h];
-                let request = StageRequest {
-                    asker: self.asker,
-                    model: self.model.clone(),
-                    layers: hop.layers.clone(),
-                    session: self.session,
-                    visit: u8::from(hop.detached),
-                    offset: (offset + c * CHUNK) as u32,
-                    until: self.turn.until_for(h),
-                    hidden: hidden[c]
-                        .take()
-                        .expect("each chunk is in one call at a time"),
-                };
-                prepared.push((h, c, hop.peer, request));
+                let states = hidden[c]
+                    .take()
+                    .expect("each chunk is in one call at a time");
+                let request = self.stage_request(h, offset + c * CHUNK, states);
+                prepared.push((h, c, self.chain[h].peer, request));
             }
             let sent = Instant::now();
             // The audited hop's call, if this wave has it, goes apart with its position.
@@ -668,12 +866,20 @@ impl RemoteTarget {
             let plain = prepared
                 .into_iter()
                 .map(move |(h, c, peer, request)| async move {
-                    ((h, c), stages.forward(peer, request, widths[h]).await)
+                    let sent = Instant::now();
+                    let answer = stages.forward(peer, request, widths[h]).await;
+                    ((h, c), (sent.elapsed(), false), answer)
                 });
+            // The verifier's answer is held to the width, the last hop's too.
+            let config = self.ends.config();
+            let chain = &self.chain;
             let audited_call = async move {
                 let (at, (h, c, _, request), audit) = audited?;
+                let width = config.width_entering(chain[h].layers.end as usize);
                 let send = move |peer, request| stages.forward(peer, request, widths[h]);
-                Some((at, ((h, c), audit.check(request, send).await)))
+                let sent = Instant::now();
+                let answer = audit.check(request, width, send).await;
+                Some((at, ((h, c), (sent.elapsed(), true), answer)))
             };
             let (mut answers, audited) =
                 tokio::join!(futures::future::join_all(plain), audited_call);
@@ -682,7 +888,7 @@ impl RemoteTarget {
             }
             self.timing.round_trips += sent.elapsed();
             let mut computing = 0;
-            for ((h, c), answer) in answers {
+            for ((h, c), (round_trip, audited), answer) in answers {
                 let hop = &self.chain[h];
                 let left_out = hop.left_out();
                 let width = width_after[h];
@@ -691,6 +897,17 @@ impl RemoteTarget {
                     .map_err(|e| self.turn.failed(left_out, e))?;
                 self.turn.answered(h, self.chain.len());
                 computing = computing.max(answer.compute_micros);
+                if let Some(log) = &mut self.timing.log {
+                    let micros = answer.compute_micros;
+                    log.push(HopCall {
+                        peer: hop.peer,
+                        layers: hop.layers.clone(),
+                        offset: offset + c * CHUNK,
+                        computing: (micros > 0).then(|| Duration::from_micros(micros.into())),
+                        round_trip,
+                        audited,
+                    });
+                }
                 if h < last {
                     hidden[c] = Some(answer);
                     continue;
@@ -750,6 +967,18 @@ fn answered_states(
     }
 }
 
+/// A new check of one hop of `chain`, in a session of the verifier's own.
+pub(crate) fn audit_of(
+    finder: &ChainFinder,
+    chain: &[Hop],
+    stages: &Stages,
+    cooling: Cooling,
+) -> Option<Audit> {
+    let ledger = stages.ledger().clone();
+    let (model, peers) = (&finder.model, &finder.peers);
+    Audit::maybe_new(chain, model, peers, cooling, new_session(), ledger)
+}
+
 /// A target that can be put together again after it broke.
 pub trait Rebuild: GreedyLm {
     /// Makes the target usable again, with nothing cached. `attempt` counts
@@ -759,6 +988,12 @@ pub trait Rebuild: GreedyLm {
     /// The turn about to start reaches `until` positions; the first call to
     /// each stage says so.
     fn announce(&mut self, _until: usize) {}
+
+    /// How far back the target's caches can go
+    /// ([`iamule_model::ModelConfig::rewind_window`]).
+    fn rewind_window(&self) -> Option<usize> {
+        None
+    }
 
     /// While `on`, the calls made repeat earlier ones on a rebuilt target,
     /// for the nodes' caches only: whatever else the target did with their
@@ -771,13 +1006,33 @@ impl Rebuild for RemoteTarget {
         let Some(finder) = &self.finder else {
             bail!("this chain of nodes was fixed by hand")
         };
+        // The old verifier's cache goes with the old chain.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            self.verifier_over(&runtime, false);
+        }
         self.audit = None;
+        if matches!(why, Recomputed::ChainBroke | Recomputed::CacheLost) {
+            self.turn.restarted(attempt);
+        }
         self.chain = self.turn.rechoose(finder, attempt, why).await?;
+        if self.audited {
+            let cooling = self.turn.cooling.clone();
+            self.audit = audit_of(finder, &self.chain, &self.stages, cooling);
+        }
         Ok(())
     }
 
     fn announce(&mut self, until: usize) {
         self.turn.announce(until);
+    }
+
+    fn rewind_window(&self) -> Option<usize> {
+        // llama.cpp minds its own session.
+        if self.runs_whole() {
+            None
+        } else {
+            self.ends.config().rewind_window()
+        }
     }
 
     fn repeating(&mut self, on: bool) {
@@ -802,6 +1057,8 @@ pub struct Replaying<T> {
     pub rebuilds: usize,
     /// Why the last rebuild was made.
     pub cause: Option<Recomputed>,
+    /// The lowest offset the target's caches can go back to; 0 if any.
+    floor: usize,
 }
 
 impl<T> Replaying<T> {
@@ -811,7 +1068,14 @@ impl<T> Replaying<T> {
             calls: Vec::new(),
             rebuilds: 0,
             cause: None,
+            floor: 0,
         }
+    }
+
+    /// The lowest offset a call can start at without the target refusing it,
+    /// other than 0, which starts the conversation over.
+    pub fn floor(&self) -> usize {
+        self.floor
     }
 
     /// Takes it that the nodes hold `prefix` at positions `0..prefix.len()`,
@@ -857,6 +1121,11 @@ impl<T: Rebuild> GreedyLm for Replaying<T> {
                         self.calls.clear();
                     }
                     self.calls.push((offset, tokens.to_vec()));
+                    self.floor = self.inner.rewind_window().map_or(0, |window| {
+                        // A long call goes to the nodes in chunks: the last one counts.
+                        let last = tokens.len().saturating_sub(1) % CHUNK + 1;
+                        offset + tokens.len() - if last <= window { last } else { 0 }
+                    });
                     return Ok(predicted);
                 }
                 Err(e) => {
@@ -885,6 +1154,11 @@ impl<T: Rebuild> GreedyLm for Replaying<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench::loopback;
+    use crate::node::tests::{TINY, stage};
+    use iamule_model::testing::{TINY_LAYERS, TINY_VOCAB, tiny_qwen35_mrope_gguf};
+    use iamule_model::{EncodedImage, media_ids};
+    use iamule_net::StagePositions;
 
     #[test]
     fn a_chain_is_whole_only_as_one_run_of_every_layer() {
@@ -899,6 +1173,127 @@ mod tests {
         assert!(!covers_whole(&[hop(0..20, false)], 36));
         assert!(!covers_whole(&[hop(0..20, false), hop(20..36, true)], 36)); // through disk
         assert!(!covers_whole(&[], 36));
+    }
+
+    /// A target on the ends of a tiny model with M-RoPE, its chain this node's
+    /// own, whose work loop the test plays: every call of rows it gets.
+    fn tiny_target() -> (
+        RemoteTarget,
+        mpsc::UnboundedReceiver<(u32, u32, StagePositions)>,
+        mpsc::UnboundedSender<Job>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mrope.gguf");
+        std::fs::write(&path, tiny_qwen35_mrope_gguf()).unwrap();
+        let ends = stage(&path, 0..0, 0..0, true);
+        let (node, _events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        let (jobs, mut queue) = mpsc::unbounded_channel();
+        let (seen, calls) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(job) = queue.recv().await {
+                if let Job::Stage { request, reply, .. } = job {
+                    let (rows, cols) = (request.hidden.rows, request.hidden.cols);
+                    let _ = reply.send(Ok(Activations {
+                        rows,
+                        cols,
+                        data: vec![0.5; (rows * cols) as usize],
+                        compute_micros: 0,
+                    }));
+                    if rows > 0 {
+                        let _ = seen.send((request.offset, rows, request.positions));
+                    }
+                }
+            }
+        });
+        let stages = super::Stages::of_node(node.clone(), &jobs);
+        let target = RemoteTarget {
+            ends: Arc::new(ends),
+            stages,
+            model: TINY.into(),
+            chain: vec![Hop {
+                peer: node.peer_id(),
+                layers: 0..TINY_LAYERS,
+                detached: false,
+            }],
+            asker: PeerId::random(),
+            conversation: None,
+            session: 1,
+            timing: Default::default(),
+            finder: None,
+            turn: Default::default(),
+            mtp: None,
+            audit: None,
+            audited: false,
+            seen: Vec::new(),
+            whole: Default::default(),
+            media: Default::default(),
+        };
+        // The work loop lasts as long as its sender.
+        (target, calls, jobs)
+    }
+
+    /// The 640x448 picture measured with mtmd, at row `start`.
+    fn picture_at(target: &mut RemoteTarget, start: usize) {
+        let width = target.ends.config().hidden_size;
+        let image = EncodedImage {
+            width,
+            rows: vec![0.25; 280 * width],
+            positions: (0..280).map(|i| [0, i / 20, i % 20]).collect(),
+            advance: 20,
+        };
+        let mut media = MediaRows::default();
+        media.push(start, Arc::new(image)).unwrap();
+        target.media = Arc::new(media);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_with_pictures_never_runs_whole() {
+        let (mut target, _calls, _jobs) = tiny_target();
+        assert!(target.whole_allowed());
+        picture_at(&mut target, 4);
+        assert!(!target.whole_allowed());
+    }
+
+    /// Every chunk says where its rows sit: after a picture, not where they are
+    /// cached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunks_carry_the_positions_of_a_picture() {
+        let (mut target, mut calls, _jobs) = tiny_target();
+        // Rows 400..680 are the picture: the cut at `CHUNK` (512) falls inside it.
+        picture_at(&mut target, 400);
+
+        let mut tokens: Vec<u32> = (0..700).map(|i| i % TINY_VOCAB as u32).collect();
+        for (at, id) in media_ids(&[7; 32], 280).enumerate() {
+            tokens[400 + at] = id;
+        }
+        target.argmax(&tokens, 0).await.unwrap();
+
+        let (offset, rows, positions) = calls.recv().await.unwrap();
+        assert_eq!((offset, rows), (0, 512));
+        let StagePositions::Grid(grid) = positions else {
+            panic!("the first chunk reaches the picture: {positions:?}")
+        };
+        assert_eq!(grid.len(), 512);
+        assert_eq!((grid[399], grid[400]), ([399; 3], [400; 3]));
+        assert_eq!(grid[511], [400, 405, 411]);
+
+        let (offset, rows, positions) = calls.recv().await.unwrap();
+        assert_eq!((offset, rows), (512, 188));
+        let StagePositions::Grid(grid) = positions else {
+            panic!("the second chunk starts inside the picture: {positions:?}")
+        };
+        assert_eq!(grid.len(), 188);
+        assert_eq!((grid[0], grid[167]), ([400, 405, 412], [400, 413, 419]));
+        // Text again, 20 positions past the picture's base.
+        assert_eq!((grid[168], grid[187]), ([420; 3], [439; 3]));
+
+        // A step of text after it says one position, not its row.
+        target.argmax(&tokens[..1], 700).await.unwrap();
+        let (offset, rows, positions) = calls.recv().await.unwrap();
+        assert_eq!(
+            (offset, rows, positions),
+            (700, 1, StagePositions::Run(440))
+        );
     }
 
     /// What a hop answers reaches the head only as the hidden states sent for:
@@ -1257,6 +1652,46 @@ mod tests {
         assert_eq!(say(&mut c), Some(Recomputed::ChainBroke));
     }
 
+    /// A node asked to run layers learns who calls it, never whose question it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_to_another_node_names_the_caller_and_not_the_client() {
+        use crate::bench::{listening_addr, loopback, wait_connected};
+        use iamule_net::{NetEvent, Protocol, StageRequest};
+        let (other, mut heard) = iamule_net::spawn(loopback(vec![])).unwrap();
+        let addr = listening_addr(&mut heard).await.unwrap();
+        let addr = addr.with(Protocol::P2p(other.peer_id()));
+        let (caller, mut events) = iamule_net::spawn(loopback(vec![addr])).unwrap();
+        wait_connected(&mut events, &[other.peer_id()])
+            .await
+            .unwrap();
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let (seen, asker) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            while let Some(event) = heard.recv().await {
+                if let NetEvent::StageRequest { request, reply, .. } = event {
+                    let _ = seen.send(request.asker);
+                    let _ = reply.send(Err("enough".into()));
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let request = StageRequest {
+            asker: PeerId::random(),
+            model: "m.gguf".into(),
+            layers: 0..1,
+            session: 1,
+            visit: 0,
+            offset: 0,
+            until: 0,
+            hidden: Default::default(),
+            positions: StagePositions::Run(0),
+        };
+        let stages: super::Stages = caller.clone().into();
+        let _ = stages.forward(other.peer_id(), request, None).await;
+        assert_eq!(asker.await.unwrap(), caller.peer_id());
+    }
+
     /// The stages of a toy model on the nodes `finder` knows. Each call goes
     /// through the hops of `chain` in waves, as [`RemoteTarget`] sends it, and
     /// a node in `refusing` answers the first call of a turn with its error.
@@ -1265,6 +1700,10 @@ mod tests {
         chain: Vec<Hop>,
         turn: TurnState,
         refusing: HashMap<LeftOut, &'static str>,
+        /// The largest `until` a node in `refusing` still takes.
+        room: u32,
+        /// Refused like that once, then served.
+        once: HashMap<LeftOut, &'static str>,
         /// Calls (counted from 1) at which the chain breaks.
         breaks: Vec<usize>,
         calls: usize,
@@ -1273,7 +1712,7 @@ mod tests {
     }
 
     impl GreedyLm for Stages {
-        async fn argmax(&mut self, tokens: &[u32], _offset: usize) -> Result<Vec<u32>> {
+        async fn argmax(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
             self.calls += 1;
             if self.breaks.contains(&self.calls) {
                 return Err(said("the connection closed").context(Broken));
@@ -1281,11 +1720,18 @@ mod tests {
             for wave in waves(tokens.len().div_ceil(CHUNK), self.chain.len()) {
                 for (h, _) in wave {
                     let peer = self.chain[h].peer;
-                    let until = self.turn.until_for(h);
+                    let until = self.turn.until_for(h, offset + tokens.len());
                     self.sent.push((peer, until));
                     let visit = self.chain[h].left_out();
+                    if let Some(refusal) = self.once.remove(&visit) {
+                        let said = StageFailed {
+                            peer,
+                            said: refusal.into(),
+                        };
+                        return Err(self.turn.failed(visit, said.into()));
+                    }
                     if let Some(refusal) = self.refusing.get(&visit)
-                        && until > 0
+                        && until > self.room
                     {
                         let said = StageFailed {
                             peer,
@@ -1321,6 +1767,8 @@ mod tests {
             chain,
             turn: TurnState::default(),
             refusing: HashMap::new(),
+            room: 0,
+            once: HashMap::new(),
             breaks: Vec::new(),
             calls: 0,
             sent: Vec::new(),
@@ -1378,6 +1826,8 @@ mod tests {
             chain,
             turn: TurnState::default(),
             refusing: HashMap::new(),
+            room: 0,
+            once: HashMap::new(),
             breaks: Vec::new(),
             calls: 0,
             sent: Vec::new(),
@@ -1454,10 +1904,125 @@ mod tests {
         assert_eq!(nodes_of(&target), vec![d, b, c]);
     }
 
+    /// The only node, its cache lost half way through an answer, has no room for
+    /// all the turn announced: the turn asks for less and goes on.
     #[tokio::test(start_paused = true)]
-    async fn no_room_quota_is_not_retried() {
+    async fn a_turn_under_way_with_no_room_asks_for_less() {
         let a = PeerId::random();
-        let mut target = stages(&[(a, 0..36, 1), (PeerId::random(), 0..36, 9)]);
+        let mut target = stages(&[(a, 0..36, 1)]);
+        target.inner.announce(4096);
+        let prompt: Vec<u32> = (0..8).collect();
+        target.argmax(&prompt, 0).await.unwrap();
+        target
+            .inner
+            .refusing
+            .insert(LeftOut::Node(a), NO_ROOM_MEMORY);
+        target.inner.room = 1000;
+        target.inner.breaks = vec![target.inner.calls + 1];
+        target.inner.sent.clear();
+        target.argmax(&[7], prompt.len()).await.unwrap();
+        let less = prompt.len() as u32 + LESS_MARGIN;
+        assert_eq!(target.inner.sent, [(a, 4096), (a, less), (a, 0)]);
+    }
+
+    /// Less is asked for once, not for ever, and not at all by a turn that no
+    /// node has taken yet.
+    #[tokio::test(start_paused = true)]
+    async fn no_room_for_less_either_ends_the_turn() {
+        let a = PeerId::random();
+        let prompt: Vec<u32> = (0..8).collect();
+        let less = prompt.len() as u32 + LESS_MARGIN;
+        for under_way in [true, false] {
+            let mut target = stages(&[(a, 0..36, 1)]);
+            target.inner.announce(4096);
+            if under_way {
+                target.argmax(&prompt, 0).await.unwrap();
+                target.inner.breaks = vec![target.inner.calls + 1];
+            }
+            target
+                .inner
+                .refusing
+                .insert(LeftOut::Node(a), NO_ROOM_MEMORY);
+            target.inner.sent.clear();
+            let offset = if under_way { prompt.len() } else { 0 };
+            let err = target.argmax(&prompt, offset).await.unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<NoRoom>(), Some(NoRoom::Memory(_))),
+                "{err:#}"
+            );
+            let asked: &[_] = if under_way {
+                &[(a, 4096), (a, less)]
+            } else {
+                &[(a, 4096)]
+            };
+            assert_eq!(target.inner.sent, asked);
+        }
+    }
+
+    /// A node that fails every call is left out of the chain chosen again.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_keeps_failing_is_left_out() {
+        for said in ["boom", "cache-lost: again", "busy: again"] {
+            let (bad, good) = (PeerId::random(), PeerId::random());
+            let mut target = stages(&[(bad, 0..36, 1), (good, 0..36, 9)]);
+            target.inner.refusing.insert(LeftOut::Node(bad), said);
+            four_tokens(&mut target).await;
+            assert_eq!(nodes_of(&target), vec![good], "{said}");
+        }
+    }
+
+    /// A lost cache or a busy node happens to honest ones: once, the same is taken
+    /// again. And the only node with a layer is used whatever it did.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_failed_once_may_be_taken_again() {
+        let (near, far) = (PeerId::random(), PeerId::random());
+        let mut target = stages(&[(near, 0..36, 1), (far, 0..36, 9)]);
+        target
+            .inner
+            .once
+            .insert(LeftOut::Node(near), "cache-lost: expired");
+        four_tokens(&mut target).await;
+        assert_eq!(nodes_of(&target), vec![near]);
+        let mut alone = stages(&[(near, 0..36, 1)]);
+        alone.inner.once.insert(LeftOut::Node(near), "boom");
+        four_tokens(&mut alone).await;
+        assert_eq!(nodes_of(&alone), vec![near]);
+    }
+
+    /// What a 0.12.2 node answers when it cannot roll a cache back: the first one in a
+    /// turn is let pass, a second one cools the node.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_internal_error_of_a_turn_does_not_cool_the_node() {
+        let (near, far) = (PeerId::random(), PeerId::random());
+        let said = "internal error 7 (details in that node's log)";
+        let mut target = stages(&[(near, 0..36, 1), (far, 0..36, 9)]);
+        target.inner.once.insert(LeftOut::Node(near), said);
+        four_tokens(&mut target).await;
+        assert_eq!(nodes_of(&target), vec![near]);
+        assert_eq!(target.rebuilds, 1);
+
+        let again = StageFailed {
+            peer: near,
+            said: said.into(),
+        };
+        target.inner.turn.failed(LeftOut::Node(near), again.into());
+        assert!(target.inner.turn.cooling.contains(&near));
+    }
+
+    /// A node whose quota the turn is past is left out of this turn: another is
+    /// taken, and with none the turn fails with the node's words.
+    #[tokio::test(start_paused = true)]
+    async fn no_room_quota_leaves_the_node_out_of_the_turn() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let mut target = stages(&[(a, 0..36, 1), (b, 0..36, 9)]);
+        target
+            .inner
+            .refusing
+            .insert(LeftOut::Node(a), NO_ROOM_QUOTA);
+        four_tokens(&mut target).await;
+        assert_eq!(nodes_of(&target), vec![b]);
+
+        let mut target = stages(&[(a, 0..36, 1)]);
         target
             .inner
             .refusing
@@ -1469,7 +2034,6 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(target.inner.calls, 1);
-        assert_eq!(target.rebuilds, 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1638,5 +2202,20 @@ mod tests {
         let err = ends.remember(&mut seen, &[4], 5).unwrap_err().to_string();
         assert!(err.contains("tokens before position 5"), "{err}");
         assert_eq!(seen, [1, 2, 3], "nothing was taken in");
+    }
+
+    /// A node that refuses because it is changing models is not a full one: said as
+    /// layers nobody holds now.
+    #[tokio::test(start_paused = true)]
+    async fn a_chain_lost_to_a_change_of_models_is_uncovered_not_full() {
+        let only = PeerId::random();
+        let mut target = stages(&[(only, 0..36, 1)]);
+        let said: &'static str =
+            format!("{NO_ROOM_MEMORY}: {}", iamule_control::CHANGING_MODELS).leak();
+        target.inner.refusing.insert(LeftOut::Node(only), said);
+        target.inner.announce(PROMPT.len() + 4);
+        let err = generate(&mut target, PROMPT, 4, &[]).await.unwrap_err();
+        assert!(Uncovered::is_cause_of(&err), "{err:#}");
+        assert!(err.downcast_ref::<NoRoom>().is_none(), "{err:#}");
     }
 }

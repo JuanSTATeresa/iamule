@@ -35,6 +35,8 @@ component Choice inherits Rectangle {
 
 export component WelcomePage inherits Rectangle {
     in-out property <bool> download;
+    // Whether the person set the box themself.
+    in-out property <bool> touched;
     callback chosen(bool);
 
     background: Theme.background;
@@ -63,7 +65,7 @@ export component WelcomePage inherits Rectangle {
                     spacing: Theme.space-l;
                     Choice {
                         label: "Internet";
-                        explanation: @tr("Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router.");
+                        explanation: @tr("Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router. Whoever answers from the internet can read what you write.");
                         primary: true;
                         clicked => {
                             root.chosen(true);
@@ -82,9 +84,12 @@ export component WelcomePage inherits Rectangle {
                     CheckBox {
                         text: @tr("Download the recommended model now and share it");
                         checked <=> root.download;
+                        toggled => {
+                            root.touched = true;
+                        }
                     }
                     Text {
-                        text: @tr("Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads.");
+                        text: @tr("IAMule then downloads by itself the model the network recommends, up to 70 % of the free disk space, and the GPU libraries. Before downloading a bigger one later, it asks you. Remove it here or in Settings → Download model pieces. With Local only the tick it starts with does not count: untick and tick it again to download.");
                         color: Theme.muted;
                         font-size: Theme.font-small;
                         wrap: word-wrap;

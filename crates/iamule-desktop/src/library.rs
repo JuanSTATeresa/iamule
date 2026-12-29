@@ -44,6 +44,8 @@ pub struct Stars {
 #[serde(default)]
 pub struct LibraryModel {
     pub id: String,
+    /// Whether it sees images on this system.
+    pub images: bool,
     pub label: String,
     /// `ladder`, `draft` or `library`.
     pub role: String,
@@ -55,13 +57,15 @@ pub struct LibraryModel {
     pub needs_network: bool,
     /// Whether the nodes of the network can run it.
     pub network_can: bool,
-    /// Whether other nodes serve every layer now.
+    /// Whether every layer is served now, counting this PC's: also true of a PC alone
+    /// that holds it whole.
     pub network_covers: bool,
     pub layers: u32,
     /// The layers some node (this one included) serves now.
     pub layers_covered: u32,
-    /// Where it is served from now.
+    /// This PC serves layers of it now.
     pub serving_here: bool,
+    /// Other PCs serve layers of it, and this one does not hold it whole.
     pub serving_net: bool,
     /// What deleting it from this PC would free.
     pub disk_bytes: Memory,
@@ -79,6 +83,8 @@ pub struct LibraryModel {
     pub lacking: Vec<String>,
     /// What those occupy.
     pub lacking_bytes: Memory,
+    /// What of it has to be downloaded: the rest comes out of the model's own file.
+    pub to_download: Memory,
     /// Nodes that serve its layers now.
     pub nodes: usize,
     /// What the model keeps in memory to run whole.

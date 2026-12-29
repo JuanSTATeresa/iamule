@@ -27,7 +27,7 @@ use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
 use candle_core::{D, DType, Device, Module, Tensor};
 use candle_transformers::models::with_tracing::QMatMul;
 use candle_transformers::quantized_nn::RmsNorm;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::attention::attend_with;
 use crate::dsa::DsaAttention;
@@ -43,6 +43,7 @@ use crate::mla::MlaAttention;
 use crate::moe::{ExpertBank, ExpertCompute, MoeFfn, NoExperts};
 use crate::ngram_ple::{PleLayer, PleTable};
 use crate::ple::{self, PerLayerEmbeddings};
+use crate::positions::Positions;
 use crate::rope::{Rope, Yarn};
 use crate::source::{TensorSource, computing_on, ensure_not_cancelled};
 use crate::vocab::DraftVocab;
@@ -114,6 +115,18 @@ impl LinearDims {
     pub fn state_bytes(&self) -> u64 {
         let floats =
             (self.conv_kernel - 1) * self.conv_channels() + self.v_heads * self.state * self.state;
+        floats as u64 * 4
+    }
+
+    /// Bytes of the state a ggml trunk keeps for one linear block, all of it held
+    /// once: the delta rule's matrix, the convolution's window and the inputs of the
+    /// up to `MAX_MARKS` pending positions (convolution, k, v, decay and beta).
+    pub fn ggml_state_bytes(&self) -> u64 {
+        let pending = crate::kv::MAX_MARKS;
+        let floats = (self.conv_kernel - 1 + pending) * self.conv_channels()
+            + self.v_heads * self.state * self.state
+            + pending * self.state * (self.k_heads + self.v_heads)
+            + 2 * pending * self.v_heads;
         floats as u64 * 4
     }
 }
@@ -280,6 +293,8 @@ const MAXWELL_MOE: &str = "maxwell-moe";
 const RAON1: &str = "raon1";
 /// The architecture of SenseNova-Loop: `qwen35` with a loop over shared blocks and mHC.
 pub(crate) const SENSENOVA_LOOP: &str = "sensenova_loop";
+/// The error of a model without M-RoPE given the positions of media.
+const NO_MEDIA_POSITIONS: &str = "this model takes no media positions";
 /// The longest context at which Maxwell-V1-Flash still uses dense attention.
 const MAXWELL_DENSE_CONTEXT: usize = 16_384;
 
@@ -316,6 +331,9 @@ pub struct ModelConfig {
     /// `mla.rope` in latent attention, and a prefix (`rope.dimension_count`)
     /// in GLM-4.5-Air.
     rope_dim: usize,
+    /// M-RoPE (Qwen3.5 and up): the pairs of the rotated width that turn with
+    /// `[t, h, w]`; `None` in a model that takes no media positions.
+    pub mrope: Option<[usize; 3]>,
     /// Whether q and k have their own RMS norm (Qwen) or not (GLM-4.5-Air).
     qk_norm: bool,
     /// Whether RoPE rotates neighbors `(0, 1), (2, 3)…` (`llama`) instead of
@@ -875,6 +893,19 @@ impl ModelConfig {
             .is_some_and(|linear| !(layer + 1).is_multiple_of(linear.interval))
     }
 
+    /// How far back a conversation's cache can go: `None`, to any position;
+    /// `Some(n)`, only inside the last call, and only if it had at most `n`
+    /// positions (0: never). Blocks with a fixed state fold the positions in.
+    pub fn rewind_window(&self) -> Option<usize> {
+        if self.mamba2.is_some() || self.loop_core.is_some() {
+            Some(0)
+        } else if self.linear.is_some() || self.kda_layers.contains(&true) {
+            Some(crate::kv::MAX_MARKS)
+        } else {
+            None
+        }
+    }
+
     /// Whether block `layer` has KDA, with a fixed state like a linear block.
     pub fn is_kda(&self, layer: usize) -> bool {
         self.kda_layers.get(layer).copied().unwrap_or(false)
@@ -924,6 +955,34 @@ impl ModelConfig {
     /// NEOX RoPE (the only layout the trunk builds).
     pub fn fits_ggml_trunk(&self) -> bool {
         self.is_dense() && self.qk_norm && !self.rope_pairs
+    }
+
+    /// Whether the ggml trunk has what every block of this model needs when some are linear:
+    /// dense Qwen3.5 (`qwen35`), with nothing else around its blocks.
+    pub fn fits_ggml_hybrid(&self) -> bool {
+        self.linear.is_some()
+            && self.output_gate.is_some()
+            && self.mla.is_none()
+            && self.mamba2.is_none()
+            && self.gemma.is_none()
+            && self.hyper.is_none()
+            && self.ple.is_none()
+            && self.visits.is_none()
+            && self.loop_core.is_none()
+            && !self.kda_layers.contains(&true)
+            && (0..self.num_layers).all(|i| !self.is_moe_layer(i))
+            && self.qk_norm
+            && !self.rope_pairs
+    }
+
+    /// Whether a stage of this model runs on ggml once a device is loaded. A model with
+    /// linear blocks on CUDA, or when `IAMULE_ENGINE=ggml` asks: on other devices it has
+    /// not been tried.
+    pub fn ggml_admits(&self) -> bool {
+        self.fits_ggml_trunk()
+            || (self.fits_ggml_hybrid()
+                && (ggml_asked()
+                    || crate::ggml::get().is_some_and(|g| g.kind() == crate::ggml::Kind::Cuda)))
     }
 
     /// Head size of `layer`'s attention.
@@ -1011,9 +1070,19 @@ impl ModelConfig {
             .count()
     }
 
+    /// Of `fixed_state_bytes`, those of the Mamba2 blocks: they keep no marks to
+    /// roll back with, so a cache never holds a second copy of them.
+    pub fn unmarked_state_bytes(&self, layers: Range<usize>) -> u64 {
+        let layers = self.run_layers(layers);
+        self.mamba2.map_or(0, |dims| {
+            layers.filter(|&l| self.is_mamba(l)).count() as u64 * dims.state_bytes()
+        })
+    }
+
     /// Bytes of fixed state the recurrent blocks of `layers` (linear
     /// attention or Mamba2) take, however long the conversation is.
     pub fn fixed_state_bytes(&self, layers: Range<usize>) -> u64 {
+        let mamba = self.unmarked_state_bytes(layers.clone());
         let layers = self.run_layers(layers);
         let ple_tail = self
             .ple
@@ -1027,10 +1096,15 @@ impl ModelConfig {
             layers.clone().filter(|&l| self.is_kda(l)).count() as u64
                 * kda.state_bytes(self.num_heads)
         });
-        let mamba = self.mamba2.map_or(0, |dims| {
-            layers.filter(|&l| self.is_mamba(l)).count() as u64 * dims.state_bytes()
-        });
         linear + kda + mamba + ple_tail
+    }
+
+    /// Bytes of fixed state a ggml trunk over `layers` keeps for a conversation.
+    pub fn ggml_state_bytes(&self, layers: Range<usize>) -> u64 {
+        self.linear.map_or(0, |linear| {
+            let blocks = self.run_layers(layers).filter(|&l| self.is_linear(l));
+            blocks.count() as u64 * linear.ggml_state_bytes()
+        })
     }
 
     /// Each (layer, expert) of `experts` in the blocks of `layers` that have
@@ -1043,6 +1117,17 @@ impl ModelConfig {
         layers
             .filter(|&layer| self.is_moe_layer(layer))
             .flat_map(move |layer| experts.clone().map(move |e| (layer as u32, e)))
+    }
+
+    /// Fails unless `positions` are one for each of `rows` rows after `offset`
+    /// cached ones, and, in a model without M-RoPE, those of plain text.
+    pub fn check_positions(&self, positions: &Positions, offset: usize, rows: usize) -> Result<()> {
+        positions.check(rows, self.max_positions)?;
+        ensure!(
+            self.mrope.is_some() || positions.is_plain(offset),
+            NO_MEDIA_POSITIONS
+        );
+        Ok(())
     }
 
     /// Width of the part of a head that RoPE rotates.
@@ -1716,6 +1801,9 @@ impl ModelConfig {
             },
             head_dim,
             rope_dim,
+            mrope: matches!(arch.as_str(), "qwen35" | "qwen35moe" | SENSENOVA_LOOP)
+                .then(|| mrope_sections(metadata, &key("rope.dimension_sections"), rope_dim))
+                .flatten(),
             qk_norm,
             rope_pairs: llama || glimmer,
             post_attention_norm,
@@ -1840,6 +1928,31 @@ fn int_array(metadata: &HashMap<String, gguf_file::Value>, key: &str) -> Result<
             v => Ok(v.to_u64()?),
         })
         .collect()
+}
+
+/// The M-RoPE sections `[t, h, w]` of the GGUF, written with or without an unused
+/// fourth one of 0. Anything else that does not fill the rotated width is left out
+/// with a warning: text does not need them.
+fn mrope_sections(
+    metadata: &HashMap<String, gguf_file::Value>,
+    key: &str,
+    rope_dim: usize,
+) -> Option<[usize; 3]> {
+    if !metadata.contains_key(key) {
+        return None;
+    }
+    let sections = int_array(metadata, key).ok().and_then(|all| match all[..] {
+        [t, h, w] | [t, h, w, 0] => {
+            let three = [t, h, w].map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+            let sum = three.iter().fold(0usize, |sum, &v| sum.saturating_add(v));
+            (three.iter().all(|&v| v > 0) && sum == rope_dim / 2).then_some(three)
+        }
+        _ => None,
+    });
+    if sections.is_none() {
+        tracing::warn!("{key} does not fit this model: it takes no media positions");
+    }
+    sections
 }
 
 /// The PLE keys of a `qwen4exp` GGUF (`prefix` is `qwen4exp.ple.`), checked
@@ -2203,10 +2316,17 @@ enum Attention {
 }
 
 impl Attention {
-    /// `cache` is this layer's entry in the conversation's `KvCache`.
-    fn forward(&self, x: &Tensor, offset: usize, cache: &mut Option<LayerState>) -> Result<Tensor> {
+    /// `cache` is this layer's entry in the conversation's `KvCache`. Only
+    /// grouped-query attention has media positions (`ModelConfig::check_positions`).
+    fn forward(
+        &self,
+        x: &Tensor,
+        offset: usize,
+        positions: &Positions,
+        cache: &mut Option<LayerState>,
+    ) -> Result<Tensor> {
         match self {
-            Self::Gqa(attn) => attn.forward(x, offset, cache),
+            Self::Gqa(attn) => attn.forward(x, offset, positions, cache),
             Self::Mla(attn) => attn.forward(x, offset, cache),
             Self::Linear(attn) => attn.forward(x, offset, cache),
             Self::Kda(attn) => attn.forward(x, offset, cache),
@@ -2390,7 +2510,14 @@ impl GqaAttention {
         })
     }
 
-    fn forward(&self, x: &Tensor, offset: usize, cache: &mut Option<LayerState>) -> Result<Tensor> {
+    /// The keys go in the cache from `offset`; `positions` is what RoPE turns by.
+    fn forward(
+        &self,
+        x: &Tensor,
+        offset: usize,
+        positions: &Positions,
+        cache: &mut Option<LayerState>,
+    ) -> Result<Tensor> {
         let (b, l, _) = x.dims3()?;
         let split = |t: Tensor, heads: usize, bias: Option<&Tensor>| -> Result<Tensor> {
             let t = t.reshape((b, l, heads, self.head_dim))?.transpose(1, 2)?;
@@ -2447,9 +2574,9 @@ impl GqaAttention {
         } else if self.rope_pairs {
             self.rotary.apply_pairs(&q, &k, offset)?
         } else if self.rope_dim == self.head_dim {
-            self.rotary.apply(&q, &k, offset)?
+            self.rotary.apply_at(&q, &k, positions)?
         } else {
-            self.rotary.apply_prefix(&q, &k, offset)?
+            self.rotary.apply_prefix_at(&q, &k, positions)?
         };
 
         let scale = 1.0 / (self.head_dim as f64).sqrt();
@@ -2678,6 +2805,7 @@ impl Block {
         &self,
         x: &Tensor,
         offset: usize,
+        positions: &Positions,
         cache: &mut Option<LayerState>,
         local: &ExpertBank,
         remote: &dyn ExpertCompute,
@@ -2702,9 +2830,9 @@ impl Block {
                     // the result goes back into all of them.
                     let (attn_hc, ffn_hc) = &**mhc;
                     let (cur, mix) = attn_hc.mix(x)?;
-                    let h = self
-                        .attn
-                        .forward(&attn_norm.forward(&cur)?, offset, cache)?;
+                    let h =
+                        self.attn
+                            .forward(&attn_norm.forward(&cur)?, offset, positions, cache)?;
                     let x = attn_hc.merge(&h, x, &mix)?;
                     let (cur, mix) = ffn_hc.mix(&x)?;
                     let mut h = self.feed_forward(&before_ffn(&cur)?, local, remote)?;
@@ -2717,15 +2845,17 @@ impl Block {
                     // `x` holds the two streams of a visit to the loop.
                     let (attn_hc, ffn_hc) = &**pair;
                     let (cur, route) = attn_hc.route(x)?;
-                    let h = self
-                        .attn
-                        .forward(&attn_norm.forward(&cur)?, offset, cache)?;
+                    let h =
+                        self.attn
+                            .forward(&attn_norm.forward(&cur)?, offset, positions, cache)?;
                     let x = attn_hc.merge(x, &h, &route)?;
                     let (cur, route) = ffn_hc.route(&x)?;
                     let h = self.feed_forward(&before_ffn(&cur)?, local, remote)?;
                     return ffn_hc.merge(&x, &h, &route);
                 }
-                let mut h = self.attn.forward(&attn_norm.forward(x)?, offset, cache)?;
+                let mut h = self
+                    .attn
+                    .forward(&attn_norm.forward(x)?, offset, positions, cache)?;
                 if let Some(post) = post {
                     h = post.0.forward(&h)?;
                 }
@@ -2769,7 +2899,7 @@ impl Block {
                     (Some(state), Attention::Linear(linear)) => {
                         linear.forward_in(&mixed, offset, state)?
                     }
-                    _ => self.attn.forward(&mixed, offset, cache)?,
+                    _ => self.attn.forward(&mixed, offset, positions, cache)?,
                 };
                 let x = combine(&x, &h, &inject_of(inject)?, streams)?;
                 let (mixed, inject) = ffn.mix(&x)?;
@@ -2806,9 +2936,13 @@ impl Ropes {
         Ok(if cfg.gemma.is_some() {
             Self::Gemma(GemmaRopes::load(source, cfg, device)?)
         } else {
-            Self::Plain(Arc::new(match cfg.yarn {
+            let rope = match cfg.yarn {
                 Some(yarn) => Rope::yarn(cfg.rope_dims(), cfg.rope_theta, yarn, device)?,
                 None => Rope::new(cfg.rope_dims(), cfg.rope_theta, device)?,
+            };
+            Self::Plain(Arc::new(match cfg.mrope {
+                Some(sections) => rope.with_sections(sections)?,
+                None => rope,
             }))
         })
     }
@@ -2843,17 +2977,19 @@ impl Layer {
     }
 
     /// `inputs` is only read by `gemma4` layers.
+    #[allow(clippy::too_many_arguments)] // a layer call takes all of them
     pub(crate) fn forward(
         &self,
         x: &Tensor,
         offset: usize,
+        positions: &Positions,
         cache: &mut Option<LayerState>,
         inputs: LayerInputs<'_>,
         local: &ExpertBank,
         remote: &dyn ExpertCompute,
     ) -> Result<Tensor> {
         match self {
-            Self::Plain(block) => block.forward(x, offset, cache, local, remote),
+            Self::Plain(block) => block.forward(x, offset, positions, cache, local, remote),
             Self::Gemma(block) => block.forward(x, offset, cache, inputs, local, remote),
             Self::Nemotron(block) => block.forward(x, offset, cache, local, remote),
         }
@@ -2917,7 +3053,10 @@ impl NemotronBlock {
         let h = self.norm.forward(x)?;
         let h = match &self.mixer {
             NemotronMixer::Mamba2(mamba) => mamba.forward(&h, offset, cache)?,
-            NemotronMixer::Gqa(attn) => attn.forward(&h, offset, cache)?,
+            // No RoPE in this model: the positions are never read.
+            NemotronMixer::Gqa(attn) => {
+                attn.forward(&h, offset, &Positions::Run(offset as u32), cache)?
+            }
             NemotronMixer::Moe(moe) => moe.forward(&h, local, remote)?,
         };
         Ok((x + h)?)
@@ -2947,10 +3086,12 @@ impl TokenTable {
         Ok(Self(Arc::new(table)))
     }
 
-    /// Token ids → hidden states of shape (1, tokens, hidden).
+    /// Token ids → hidden states of shape (1, tokens, hidden), on `device`. The
+    /// rows are read where the table is (main memory, also for a stage on a GPU),
+    /// so they are the CPU's to the bit, and only they are copied to `device`.
     fn rows(&self, tokens: &[u32], device: &Device) -> Result<Tensor> {
-        let ids = Tensor::new(tokens, device)?.unsqueeze(0)?;
-        Ok(self.0.embedding(&ids)?)
+        let ids = Tensor::new(tokens, &self.0.device())?.unsqueeze(0)?;
+        Ok(self.0.embedding(&ids)?.to_device(device)?)
     }
 }
 
@@ -3042,12 +3183,17 @@ impl FinalNorm {
     }
 }
 
+/// Whether `IAMULE_ENGINE=ggml` asks for the ggml trunk: then nothing stands in for it.
+fn ggml_asked() -> bool {
+    std::env::var("IAMULE_ENGINE").is_ok_and(|v| v == "ggml")
+}
+
 pub struct Stage {
     config: ModelConfig,
     spec: StageSpec,
     embed: Option<TokenTable>,
     /// The per-layer token table, read from disk, next to the embedding.
-    ngram: Option<PleTable>,
+    pub(crate) ngram: Option<PleTable>,
     /// The per-layer embeddings of a `gemma4` model that has them, with the ends.
     ple: Option<Arc<PerLayerEmbeddings>>,
     trunk: Trunk,
@@ -3178,8 +3324,9 @@ impl Stage {
         // each of them once.
         let embed = match reuse.and_then(|old| old.embed.clone()) {
             Some(embed) if spec.embed => Some(embed),
+            // Not moved to the device: on a GPU it stays in main memory.
             _ if spec.embed => Some(TokenTable::new(
-                source.tensor("token_embd.weight")?,
+                source.inner.tensor("token_embd.weight")?,
                 config.hidden_size,
             )?),
             _ => None,
@@ -3245,8 +3392,8 @@ impl Stage {
         // `device()` still returns the candle device of the ends. Models with
         // experts or latent attention stay on the CPU, with one notice.
         let gpu = crate::ggml::get().filter(|_| ggml);
-        let dense = config.fits_ggml_trunk();
-        if let (Some(gpu), false) = (gpu, dense)
+        let admitted = config.ggml_admits();
+        if let (Some(gpu), false) = (gpu, admitted)
             && config.loop_core.is_none()
         {
             info!(
@@ -3254,24 +3401,49 @@ impl Stage {
                 gpu.kind().name()
             );
         }
+        // A trunk ggml cannot bring up is computed by candle, unless ggml was asked for.
+        let ggml_trunk = match gpu.filter(|_| admitted && inkling_experts.is_none()) {
+            Some(gpu) => {
+                // Sharing the old trunk's layers matters most here: a rebuild runs while the
+                // old stage still serves, so a second copy would need twice the VRAM of those
+                // layers.
+                let old = reuse.and_then(|old| match &old.trunk {
+                    Trunk::Ggml(old) => Some(&**old),
+                    _ => None,
+                });
+                // Straight from main memory: through `source` each weight would first go to
+                // candle's device and be there twice.
+                let loaded = crate::ggml::trunk::Trunk::load_reusing(
+                    &mut *source.inner,
+                    &config,
+                    spec.layers.clone(),
+                    gpu,
+                    old,
+                )
+                .and_then(|trunk| {
+                    trunk.probe()?;
+                    Ok(trunk)
+                });
+                match loaded {
+                    Ok(trunk) => Some(trunk),
+                    Err(e) if !ggml_asked() => {
+                        warn!(
+                            "the {} trunk did not start ({e:#}): computing with candle",
+                            gpu.kind().name()
+                        );
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            None => None,
+        };
         let trunk = if let Some(experts) = inkling_experts {
             Trunk::Inkling(Box::new(crate::inkling::Inkling::load(
                 source, &config, experts, device,
             )?))
-        } else if let (Some(gpu), true) = (gpu, dense) {
-            // Sharing the old trunk's layers matters most here: a rebuild runs while the old
-            // stage still serves, so a second copy would need twice the VRAM of those layers.
-            let old = reuse.and_then(|old| match &old.trunk {
-                Trunk::Ggml(old) => Some(&**old),
-                _ => None,
-            });
-            Trunk::Ggml(Box::new(crate::ggml::trunk::Trunk::load_reusing(
-                source,
-                &config,
-                spec.layers.clone(),
-                gpu,
-                old,
-            )?))
+        } else if let Some(trunk) = ggml_trunk {
+            Trunk::Ggml(Box::new(trunk))
         } else {
             Self::check_whole_tail(&config, &spec.layers)?;
             let ropes = Ropes::load(source, &config, device)?;
@@ -3353,6 +3525,35 @@ impl Stage {
     /// the CPU as their device (for the ends) and their weights and caches on the GPU.
     pub fn on_gpu(&self) -> bool {
         !self.device.is_cpu() || matches!(self.trunk, Trunk::Ggml(_))
+    }
+
+    /// Whether its cache is for all its layers at once, whichever a call runs: a
+    /// ggml trunk's.
+    pub fn cache_is_whole(&self) -> bool {
+        matches!(self.trunk, Trunk::Ggml(_))
+    }
+
+    /// Bytes of fixed state a conversation keeps for `layers`, and of those, the
+    /// ones held only once (the rest is copied to roll back inside a call). A ggml
+    /// trunk keeps the state of all its linear blocks, once.
+    pub fn state_costs(&self, layers: Range<usize>) -> [u64; 2] {
+        match &self.trunk {
+            Trunk::Ggml(_) => [self.config.ggml_state_bytes(self.spec.layers.clone()); 2],
+            _ => [
+                self.config.fixed_state_bytes(layers.clone()),
+                self.config.unmarked_state_bytes(layers),
+            ],
+        }
+    }
+
+    /// Bytes of fixed state a conversation keeps in this stage used as a draft: candle
+    /// holds a copy for each position it can go back over, a ggml trunk its one state.
+    pub fn draft_state_bytes(&self) -> u64 {
+        let [once, _] = self.state_costs(self.spec.layers.clone());
+        match self.cache_is_whole() {
+            true => once,
+            false => once * (crate::kv::MAX_MARKS as u64 + 1),
+        }
     }
 
     /// Bytes of cache one position takes in `layers`: only the blocks that
@@ -3461,6 +3662,23 @@ impl Stage {
         experts: &dyn ExpertCompute,
         layers: Range<usize>,
     ) -> Result<Tensor> {
+        let positions = Positions::Run(offset as u32);
+        self.forward_layers_at(hidden, offset, &positions, cache, experts, layers)
+    }
+
+    /// Like `forward_layers`, its rows at `positions` for the rotary embedding:
+    /// `offset` only says how many rows the cache holds.
+    pub fn forward_layers_at(
+        &self,
+        hidden: &Tensor,
+        offset: usize,
+        positions: &Positions,
+        cache: &mut KvCache,
+        experts: &dyn ExpertCompute,
+        layers: Range<usize>,
+    ) -> Result<Tensor> {
+        self.config
+            .check_positions(positions, offset, hidden.dim(1)?)?;
         ensure!(
             cache.layers.len() == self.trunk.len(),
             "a cache for {} layers cannot serve a stage of {}",
@@ -3524,6 +3742,7 @@ impl Stage {
                     h = blocks[at].forward(
                         &h,
                         offset,
+                        positions,
                         &mut rest[0],
                         inputs,
                         &self.experts,
@@ -3547,7 +3766,7 @@ impl Stage {
                 let _ = experts;
                 // The trunk's output is on the host; the ends of the stage are on its device.
                 trunk
-                    .forward(hidden, offset, cache, layers)?
+                    .forward_at(hidden, offset, positions, cache, layers)?
                     .to_device(&self.device)
                     .map_err(Into::into)
             }
@@ -3556,6 +3775,7 @@ impl Stage {
                     layers == self.spec.layers,
                     "an inkling2_loop stage runs every layer, not {layers:?}"
                 );
+                ensure!(positions.is_plain(offset), NO_MEDIA_POSITIONS);
                 let _ = experts;
                 model.forward(hidden, offset, cache)
             }
@@ -3734,11 +3954,18 @@ impl GreedyLm for Stage {
         let mut seen = std::mem::take(&mut self.lm_tokens);
         let device = self.device.clone();
         let result = computing_on(&device, || {
-            self.run_in_chunks(tokens, offset, &mut cache, &mut seen)
+            let older = cache.hold_marks(offset)?;
+            let predicted = self.run_in_chunks(tokens, offset, &mut cache, &mut seen)?;
+            cache.join_marks(older)?;
+            Ok::<_, anyhow::Error>(predicted)
         });
         self.lm_cache = cache;
         self.lm_tokens = seen;
         result
+    }
+
+    fn keep_from(&mut self, position: usize) {
+        self.lm_cache.keep_from(position);
     }
 }
 
@@ -3841,6 +4068,7 @@ mod tests {
     use super::*;
     use crate::generate::{CHUNK, generate, generate_speculative};
     use crate::moe::NoExperts;
+    use crate::positions::PositionMap;
     use crate::source::GgufFile;
     use crate::testing::{
         TINY_HIDDEN, TINY_VOCAB, TempFile, bits, relative_gap, rows, tiny_dense_gguf_of,
@@ -3937,6 +4165,43 @@ mod tests {
         crate::ggml::test_gpu();
         let ggml = say(load(&path, spec()));
         assert_eq!(candle, ggml);
+    }
+
+    /// A dense Qwen3.5 GGUF on the ggml trunk starts like candle: 32 greedy tokens of the
+    /// same prompt. Run it alone, with `IAMULE_ENGINE=ggml`.
+    #[test]
+    #[ignore = "needs IAMULE_ENGINE=ggml, the ggml DLLs (IAMULE_GGML_DIR) and a dense Qwen3.5 GGUF (IAMULE_TEST_MODEL)"]
+    fn the_ggml_trunk_starts_like_candle_on_qwen35() {
+        assert!(
+            crate::ggml::get().is_none(),
+            "ggml is already loaded in this process: run this test alone"
+        );
+        let path = model_path();
+        let config = ModelConfig::read(&path).unwrap();
+        assert!(config.fits_ggml_hybrid() && config.ggml_admits());
+        let say = |stage: Stage| {
+            let mut lm = SharedLm::new(Arc::new(stage));
+            block_on(generate(&mut lm, PROMPT, 32, &[])).unwrap().0
+        };
+        let candle = say(load(&path, StageSpec::full(&config)));
+        crate::ggml::test_gpu();
+        let stage = load(&path, StageSpec::full(&config));
+        assert!(stage.cache_is_whole(), "the stage did not take ggml");
+        assert_eq!(candle, say(stage));
+        // Looking proposals up goes back inside the last call: the same text.
+        let mut stage = load(&path, StageSpec::full(&config));
+        let prompt = [PROMPT, &candle, PROMPT].concat();
+        let want = block_on(generate(&mut stage, &prompt, 48, &[])).unwrap().0;
+        let (got, looked) = block_on(crate::generate::generate_lookup(
+            &mut stage,
+            &prompt,
+            48,
+            crate::lookup::LOOKUP_MAX,
+            &[],
+        ))
+        .unwrap();
+        assert!(looked.looked_up > 0, "{looked:?}");
+        assert_eq!(got, want);
     }
 
     /// With ggml loaded, a stage loaded as usual runs its trunk on ggml's device and one
@@ -4086,6 +4351,32 @@ mod tests {
         );
     }
 
+    /// The token table stays in main memory: the rows a stage on a GPU gets (the
+    /// CPU here, without one) have the bits of the table's own.
+    #[test]
+    fn rows_of_a_table_in_main_memory_reach_the_device_to_the_bit() {
+        let table = QTensor::quantize(&rows(64, 512, 3), GgmlDType::Q4K).unwrap();
+        let whole = table.dequantize(&Device::Cpu).unwrap();
+        let device = Device::cuda_if_available(0).unwrap();
+        let tokens = [5, 0, 63, 5];
+        let read = TokenTable::new(table, 512)
+            .unwrap()
+            .rows(&tokens, &device)
+            .unwrap();
+        assert!(read.device().same_device(&device));
+        let read = read.to_device(&Device::Cpu).unwrap();
+        for (at, &token) in tokens.iter().enumerate() {
+            let row = |t: &Tensor, i| t.get(i).unwrap().to_vec1::<f32>().unwrap();
+            let got = row(&read.squeeze(0).unwrap(), at);
+            let want = row(&whole, token as usize);
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
     /// A Q6_K `Linear` of a shape candle would repack (n a multiple of 16, k of
     /// 256) gives each row the same bits alone and in a batch of up to
     /// `ROWWISE_MAX` rows. It goes through `QMatMul` and candle's
@@ -4191,6 +4482,72 @@ mod tests {
         .unwrap();
         assert_eq!(spec, plain);
         assert!(stats.drafted > 0);
+    }
+
+    /// A draft with linear blocks goes back over several calls once told how far, and
+    /// gives what never computing what it drops gives.
+    #[test]
+    fn a_hybrid_draft_goes_back_over_several_calls() {
+        let file = TempFile::new("hybrid-rewind", &crate::testing::tiny_qwen35_dense_gguf());
+        let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 32).collect();
+        // A prompt of 10, then one token per call up to `end`.
+        let drafted = |stage: &mut Stage, end: usize| {
+            block_on(stage.argmax(&tokens[..10], 0)).unwrap();
+            for at in 10..end {
+                block_on(stage.argmax(&tokens[at..=at], at)).unwrap();
+            }
+        };
+        let mut plain = tiny_full(&file);
+        drafted(&mut plain, 18);
+        let err = block_on(plain.argmax(&tokens[12..13], 12))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(crate::kv::BEYOND_LAST_CALL), "{err}");
+
+        let mut draft = tiny_full(&file);
+        draft.keep_from(10);
+        // Far enough for the window to slide past the first of them.
+        drafted(&mut draft, 30);
+        for back in [28, 21, 15] {
+            let mut fresh = tiny_full(&file);
+            let want = block_on(fresh.argmax(&tokens[..=back], 0)).unwrap();
+            let got = block_on(draft.argmax(&tokens[back..=back], back)).unwrap();
+            assert_eq!(got.last(), want.last(), "back to {back}");
+        }
+    }
+
+    /// The same with a draft that the target often rejects: speculative generation writes
+    /// plain generation's text.
+    #[test]
+    fn speculative_with_a_hybrid_draft_writes_what_plain_generation_writes() {
+        let file = TempFile::new("hybrid-target", &crate::testing::tiny_qwen35_dense_gguf());
+        let other = TempFile::new("hybrid-draft", &crate::testing::tiny_qwen35_wide_gguf());
+        let mut target = tiny_full(&file);
+        let (plain, _) = block_on(generate(&mut target, &[1, 2, 3], 40, &[])).unwrap();
+        for k in [2, 4, 8] {
+            let (mut target, mut draft) = (tiny_full(&file), tiny_full(&other));
+            let (spec, stats) = block_on(generate_speculative(
+                &mut target,
+                &mut draft,
+                &[1, 2, 3],
+                40,
+                k,
+                &[],
+            ))
+            .unwrap();
+            assert_eq!(spec, plain, "k = {k}");
+            assert!(stats.accepted < stats.drafted, "k = {k}: nothing rejected");
+        }
+    }
+
+    fn tiny_full(file: &TempFile) -> Stage {
+        let config = ModelConfig::read(&file.0).unwrap();
+        Stage::load(
+            &mut GgufFile::open(&file.0).unwrap(),
+            StageSpec::full(&config),
+            &Device::Cpu,
+        )
+        .unwrap()
     }
 
     /// A cut stage cannot be cut twice, nor reused to load another stage.
@@ -5251,6 +5608,32 @@ mod tests {
     }
 
     #[test]
+    fn mrope_sections_come_from_the_gguf() {
+        use gguf_file::Value::{Array, I32};
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        assert_eq!(config_of(&gguf).mrope, Some([6, 5, 5]));
+        assert_eq!(config_of(&crate::testing::tiny_qwen35_gguf()).mrope, None);
+        // Anything else leaves the model without media, never without text.
+        for bad in [vec![0, 6, 5, 5], vec![6, 5, 4, 0], vec![6, 5, 5, 1]] {
+            let mut m = gguf_metadata(&gguf);
+            m.insert(
+                "qwen35.rope.dimension_sections".into(),
+                Array(bad.iter().map(|&v| I32(v)).collect()),
+            );
+            let cfg = ModelConfig::from_metadata(&m).unwrap();
+            assert_eq!(cfg.mrope, None, "{bad:?}");
+        }
+        // Without the unused fourth axis.
+        let mut m = gguf_metadata(&gguf);
+        m.insert(
+            "qwen35.rope.dimension_sections".into(),
+            Array([6, 5, 5].map(I32).to_vec()),
+        );
+        let cfg = ModelConfig::from_metadata(&m).unwrap();
+        assert_eq!(cfg.mrope, Some([6, 5, 5]));
+    }
+
+    #[test]
     fn qwen4exp_refuses_inconsistent_metadata() {
         use gguf_file::Value::{Array, I32, U32};
         let refuse = |key: &str, value: gguf_file::Value, named: &str| {
@@ -5450,14 +5833,18 @@ mod tests {
 
         // Several positions, so RoPE is not the identity as it is at position 0.
         let x = rows(4, cfg.hidden_size, 7).unsqueeze(0).unwrap();
-        let with = attn.forward(&x, 0, &mut None).unwrap();
+        let with = attn.forward(&x, 0, &Positions::Run(0), &mut None).unwrap();
         let mut no_bias = attn.clone();
         no_bias.q_bias = None;
         no_bias.k_bias = None;
         no_bias.v_bias = None;
         assert_ne!(
             bits(&with),
-            bits(&no_bias.forward(&x, 0, &mut None).unwrap())
+            bits(
+                &no_bias
+                    .forward(&x, 0, &Positions::Run(0), &mut None)
+                    .unwrap()
+            )
         );
 
         // The same heads rotated whole, instead of only their first 32 values,
@@ -5466,12 +5853,18 @@ mod tests {
         whole_head.rope_dim = cfg.head_dim;
         whole_head.rotary =
             Arc::new(Rope::new(cfg.head_dim, cfg.rope_theta, &Device::Cpu).unwrap());
-        let whole = whole_head.forward(&x, 0, &mut None).unwrap();
+        let whole = whole_head
+            .forward(&x, 0, &Positions::Run(0), &mut None)
+            .unwrap();
         let mut prefix = whole_head.clone();
         prefix.rope_dim = cfg.rope_dim;
         prefix.rotary = Arc::new(Rope::new(cfg.rope_dim, cfg.rope_theta, &Device::Cpu).unwrap());
         assert_ne!(
-            bits(&prefix.forward(&x, 0, &mut None).unwrap()),
+            bits(
+                &prefix
+                    .forward(&x, 0, &Positions::Run(0), &mut None)
+                    .unwrap()
+            ),
             bits(&whole)
         );
     }
@@ -5532,19 +5925,27 @@ mod tests {
         let attn = GqaAttention::load(&mut source, &cfg, &rotary, 1).unwrap();
         assert!(attn.o_bias.is_some() && attn.sinks.is_some());
         let x = rows(4, cfg.hidden_size, 7).unsqueeze(0).unwrap();
-        let with = attn.forward(&x, 0, &mut None).unwrap();
+        let with = attn.forward(&x, 0, &Positions::Run(0), &mut None).unwrap();
         let mut without = attn.clone();
         without.o_bias = None;
         assert_ne!(
             bits(&with),
-            bits(&without.forward(&x, 0, &mut None).unwrap())
+            bits(
+                &without
+                    .forward(&x, 0, &Positions::Run(0), &mut None)
+                    .unwrap()
+            )
         );
         // Block 1 is a full-attention block: its sinks still count.
         let mut no_sinks = attn;
         no_sinks.sinks = None;
         assert_ne!(
             bits(&with),
-            bits(&no_sinks.forward(&x, 0, &mut None).unwrap())
+            bits(
+                &no_sinks
+                    .forward(&x, 0, &Positions::Run(0), &mut None)
+                    .unwrap()
+            )
         );
     }
 
@@ -5603,14 +6004,26 @@ mod tests {
             // against 1e-5.
             let x = crate::testing::values(&[1, 3, cfg.hidden_size], 5, 0.01);
             let h = attn
-                .forward(&plain_rms(&x, Some(&attn_norm), 1e-5), 0, &mut None)
+                .forward(
+                    &plain_rms(&x, Some(&attn_norm), 1e-5),
+                    0,
+                    &Positions::Run(0),
+                    &mut None,
+                )
                 .unwrap();
             let x1 = (&x + plain_rms(&h, Some(&post_attn), 1e-8)).unwrap();
             let f = mlp.forward(&plain_rms(&x1, Some(&ffn_norm), 1e-5)).unwrap();
             let want = (&x1 + plain_rms(&f, Some(&post_ffw), 1e-8)).unwrap();
 
             let got = block
-                .forward(&x, 0, &mut None, &ExpertBank::default(), &NoExperts)
+                .forward(
+                    &x,
+                    0,
+                    &Positions::Run(0),
+                    &mut None,
+                    &ExpertBank::default(),
+                    &NoExperts,
+                )
                 .unwrap();
             crate::testing::assert_close(
                 &got.squeeze(0).unwrap().to_vec2().unwrap(),
@@ -5685,7 +6098,14 @@ mod tests {
         let mut with = |layer: usize, rotary: &Arc<Rope>| {
             let block = Block::load(&mut source, &cfg, rotary, layer).unwrap();
             let out = block
-                .forward(&x, 0, &mut None, &ExpertBank::default(), &NoExperts)
+                .forward(
+                    &x,
+                    0,
+                    &Positions::Run(0),
+                    &mut None,
+                    &ExpertBank::default(),
+                    &NoExperts,
+                )
                 .unwrap();
             bits(&out)
         };
@@ -6940,7 +7360,12 @@ mod tests {
         let (cur, mix) = attn_hc.mix(&streams).unwrap();
         let h = block
             .attn
-            .forward(&attn_norm.forward(&cur).unwrap(), 0, &mut None)
+            .forward(
+                &attn_norm.forward(&cur).unwrap(),
+                0,
+                &Positions::Run(0),
+                &mut None,
+            )
             .unwrap();
         let mid = attn_hc.merge(&h, &streams, &mix).unwrap();
         let (cur, mix) = ffn_hc.mix(&mid).unwrap();
@@ -6952,7 +7377,14 @@ mod tests {
             .unwrap();
         let run = |block: &Block| {
             block
-                .forward(&streams, 0, &mut None, &bank, &NoExperts)
+                .forward(
+                    &streams,
+                    0,
+                    &Positions::Run(0),
+                    &mut None,
+                    &bank,
+                    &NoExperts,
+                )
                 .unwrap()
         };
         crate::testing::assert_close(
@@ -7042,7 +7474,14 @@ mod tests {
         let want = ffn_hc.merge(&h, &streams_mid, &mix).unwrap();
 
         let got = block
-            .forward(&streams, 0, &mut None, &ExpertBank::default(), &NoExperts)
+            .forward(
+                &streams,
+                0,
+                &Positions::Run(0),
+                &mut None,
+                &ExpertBank::default(),
+                &NoExperts,
+            )
             .unwrap();
         assert_eq!(bits(&got), bits(&want));
     }
@@ -7836,5 +8275,202 @@ mod tests {
         assert_eq!(b, b_alone);
         assert_eq!(a_cache.len(), PROMPT.len() + STEPS - 1);
         assert!(a_cache.bytes() > 0);
+    }
+
+    /// A 3x4 picture (12 rows, 4 positions) from row 4.
+    fn with_picture() -> PositionMap {
+        let mut map = PositionMap::default();
+        let grid = (0..12).map(|i| [0, i / 4, i % 4]).collect();
+        map.push(4, grid, 4).unwrap();
+        map
+    }
+
+    /// `gguf` loaded whole, and the embedding of 24 tokens.
+    fn whole_with_rows(gguf: &[u8], name: &str) -> (Stage, Tensor, TempFile) {
+        let file = TempFile::new(name, gguf);
+        let stage = load(&file.0, StageSpec::full(&config_of(gguf)));
+        let tokens: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % TINY_VOCAB as u32).collect();
+        let embedded = stage.embed(&tokens).unwrap();
+        (stage, embedded, file)
+    }
+
+    /// Rows `range` of `input` through `layers` at `positions`.
+    fn run_at(
+        stage: &Stage,
+        input: &Tensor,
+        range: Range<usize>,
+        positions: &Positions,
+        cache: &mut KvCache,
+        layers: Range<usize>,
+    ) -> Tensor {
+        let h = input.narrow(1, range.start, range.len()).unwrap();
+        stage
+            .forward_layers_at(&h, range.start, positions, cache, &NoExperts, layers)
+            .unwrap()
+    }
+
+    /// A prompt of 5 rows and three steps of one.
+    const PROMPT_AND_STEPS: [Range<usize>; 4] = [0..5, 5..6, 6..7, 7..8];
+
+    /// A grid with every axis at the row goes the media way through the blocks,
+    /// and must give the bits of plain text.
+    #[test]
+    fn a_grid_of_equal_axes_gives_the_bits_of_text() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let (stage, input, _file) = whole_with_rows(&gguf, "equal-axes");
+        let layers = 0..stage.config().num_layers;
+        let (mut a, mut b) = (stage.new_cache(), stage.new_cache());
+        for rows in PROMPT_AND_STEPS {
+            let h = input.narrow(1, rows.start, rows.len()).unwrap();
+            let want = stage
+                .forward_layers(&h, rows.start, &mut a, &NoExperts, layers.clone())
+                .unwrap();
+            let grid = Positions::Grid(rows.clone().map(|row| [row as u32; 3]).collect());
+            let got = run_at(&stage, &input, rows.clone(), &grid, &mut b, layers.clone());
+            assert_eq!(bits(&want), bits(&got), "rows {rows:?}");
+        }
+    }
+
+    #[test]
+    fn mrope_sections_change_no_bit_of_text() {
+        use crate::testing::{tiny_qwen35_dense_gguf, tiny_qwen35_mrope_gguf};
+        let (with, input, _a) = whole_with_rows(&tiny_qwen35_mrope_gguf(), "sections-with");
+        let (without, _, _b) = whole_with_rows(&tiny_qwen35_dense_gguf(), "sections-without");
+        let layers = 0..with.config().num_layers;
+        let (mut a, mut b) = (with.new_cache(), without.new_cache());
+        for rows in PROMPT_AND_STEPS {
+            let run = Positions::Run(rows.start as u32);
+            let want = run_at(&without, &input, rows.clone(), &run, &mut b, layers.clone());
+            let got = run_at(&with, &input, rows.clone(), &run, &mut a, layers.clone());
+            assert_eq!(bits(&want), bits(&got), "rows {rows:?}");
+        }
+    }
+
+    #[test]
+    fn linear_blocks_ignore_media_positions() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let (stage, input, _file) = whole_with_rows(&gguf, "linear-media");
+        let grid = with_picture().of(0..24);
+        for (layers, same) in [(0..3, true), (0..4, false)] {
+            let out = |positions: &Positions| {
+                let mut cache = stage.new_cache();
+                bits(&run_at(
+                    &stage,
+                    &input,
+                    0..24,
+                    positions,
+                    &mut cache,
+                    layers.clone(),
+                ))
+            };
+            assert_eq!(out(&Positions::Run(0)) == out(&grid), same, "{layers:?}");
+        }
+    }
+
+    #[test]
+    fn media_positions_split_as_the_whole() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let (whole, input, file) = whole_with_rows(&gguf, "split-media");
+        let cfg = config_of(&gguf);
+        let layers = cfg.num_layers;
+        let grid = with_picture().of(0..24);
+        let want = run_at(
+            &whole,
+            &input,
+            0..24,
+            &grid,
+            &mut whole.new_cache(),
+            0..layers,
+        );
+        let part = |layers: Range<usize>| {
+            let spec = StageSpec {
+                layers,
+                embed: false,
+                head: false,
+                experts: 0..0,
+            };
+            load(&file.0, spec)
+        };
+        for cut in 1..layers {
+            let (first, second) = (part(0..cut), part(cut..layers));
+            let (mut a, mut b) = (first.new_cache(), second.new_cache());
+            let mid = run_at(&first, &input, 0..24, &grid, &mut a, 0..cut);
+            let got = run_at(&second, &mid, 0..24, &grid, &mut b, cut..layers);
+            assert_eq!(bits(&want), bits(&got), "cut at layer {cut}");
+        }
+    }
+
+    #[test]
+    fn a_cache_cut_inside_a_picture_goes_on_the_same() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let (stage, input, _file) = whole_with_rows(&gguf, "cut-media");
+        let map = with_picture();
+        let layers = 0..stage.config().num_layers;
+        let mut cache = stage.new_cache();
+        let mut call = |rows: Range<usize>| {
+            let positions = map.of(rows.clone());
+            run_at(&stage, &input, rows, &positions, &mut cache, layers.clone())
+        };
+        call(0..8);
+        let first = call(8..20);
+        // Back to row 12, inside the picture.
+        let again = call(12..20);
+        let gap = relative_gap(&first.narrow(1, 4, 8).unwrap(), &again);
+        assert!(gap < 1e-4, "{gap}");
+    }
+
+    #[test]
+    fn text_after_a_picture_does_not_sit_at_its_row() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let (stage, input, _file) = whole_with_rows(&gguf, "after-media");
+        let map = with_picture();
+        assert_eq!(map.of(16..17), Positions::Run(8));
+        let layers = 0..stage.config().num_layers;
+        let step = |positions: &Positions| {
+            let mut cache = stage.new_cache();
+            let held = map.of(0..16);
+            run_at(&stage, &input, 0..16, &held, &mut cache, layers.clone());
+            bits(&run_at(
+                &stage,
+                &input,
+                16..17,
+                positions,
+                &mut cache,
+                layers.clone(),
+            ))
+        };
+        assert_ne!(step(&map.of(16..17)), step(&Positions::Run(16)));
+    }
+
+    #[test]
+    fn a_model_without_sections_refuses_media_positions() {
+        use crate::testing::{tiny_moe_gguf, tiny_qwen35_dense_gguf};
+        for (i, gguf) in [tiny_moe_gguf(), tiny_qwen35_dense_gguf()]
+            .into_iter()
+            .enumerate()
+        {
+            let (stage, input, _file) = whole_with_rows(&gguf, &format!("no-media-{i}"));
+            let h = input.narrow(1, 0, 3).unwrap();
+            let layers = 0..stage.config().num_layers;
+            for (offset, positions) in [
+                (5, Positions::Run(3)),
+                (0, Positions::Grid(vec![[0; 3]; 3])),
+            ] {
+                let mut cache = stage.new_cache();
+                let err = stage
+                    .forward_layers_at(
+                        &h,
+                        offset,
+                        &positions,
+                        &mut cache,
+                        &NoExperts,
+                        layers.clone(),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("takes no media positions"), "{err}");
+                assert_eq!(cache.len(), 0);
+            }
+        }
     }
 }

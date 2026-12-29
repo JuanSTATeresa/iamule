@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -126,12 +127,61 @@ impl Book {
     }
 }
 
-pub struct Agents {
-    file: PathBuf,
-    book: Mutex<Book>,
+/// The file's modification time and length: another process changed it if they differ.
+type Stamp = (SystemTime, u64);
+
+fn stamp(file: &Path) -> Option<Stamp> {
+    let found = fs::metadata(file).ok()?;
+    Some((found.modified().ok()?, found.len()))
+}
+
+/// The book as last read or written.
+#[derive(Default)]
+struct Open {
+    book: Book,
+    /// Of the file `book` comes from; `None` if there was none to read.
+    stamp: Option<Stamp>,
     /// The file exists but could not be read: keys are required and it is never
     /// overwritten, so a damaged book neither opens the API nor loses its keys.
     damaged: bool,
+}
+
+/// The book in `file`; `None` if there is no file.
+fn read(file: &Path) -> Option<Open> {
+    // Before reading, so that a change made meanwhile is read the next time.
+    let mut stamp = stamp(file);
+    let read = match read_settled(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            stamp = None;
+            Err(e.to_string())
+        }
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+    };
+    let (book, damaged) = match read {
+        Ok(book) => (book, false),
+        Err(why) => {
+            tracing::warn!(
+                "the agents file {} could not be read ({why}): every request needs a key until it is fixed or removed",
+                file.display()
+            );
+            let closed = Book {
+                require_key: true,
+                ..Book::default()
+            };
+            (closed, true)
+        }
+    };
+    Some(Open {
+        book,
+        stamp,
+        damaged,
+    })
+}
+
+pub struct Agents {
+    file: PathBuf,
+    open: Mutex<Open>,
 }
 
 impl Agents {
@@ -139,71 +189,49 @@ impl Agents {
     /// first change. A file that exists but cannot be read fails closed: every
     /// request needs a key, and no change is saved over it.
     pub fn load(file: PathBuf) -> Self {
-        let read = match read_settled(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Book::default()),
-            Err(e) => Err(e.to_string()),
-            Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
-        };
-        let (book, damaged) = match read {
-            Ok(book) => (book, false),
-            Err(why) => {
-                tracing::warn!(
-                    "the agents file {} could not be read ({why}): every request needs a key until it is fixed or removed",
-                    file.display()
-                );
-                let closed = Book {
-                    require_key: true,
-                    ..Book::default()
-                };
-                (closed, true)
-            }
-        };
-        Self {
-            file,
-            book: Mutex::new(book),
-            damaged,
-        }
+        let open = Mutex::new(read(&file).unwrap_or_default());
+        Self { file, open }
     }
 
-    fn book(&self) -> MutexGuard<'_, Book> {
-        self.book
+    /// The book, read again if another process changed the file: two APIs may serve
+    /// one identity, and a key revoked in one must not work in the other. A file
+    /// removed while running keeps the copy in memory.
+    fn open(&self) -> MutexGuard<'_, Open> {
+        let mut open = self
+            .open
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = stamp(&self.file);
+        if now.is_some()
+            && now != open.stamp
+            && let Some(read) = read(&self.file)
+        {
+            *open = read;
+        }
+        open
     }
 
-    /// Writes the book with an atomic rename. On Unix the temporary file is created
-    /// private to the user, so the keys are never readable by others, not even briefly.
-    fn save(&self, book: &Book) -> Result<()> {
-        use std::io::Write;
+    /// Writes the book with [`iamule_control::write_atomic`]: on Unix only the user
+    /// may read the keys.
+    fn save(&self, open: &mut Open) -> Result<()> {
         anyhow::ensure!(
-            !self.damaged,
+            !open.damaged,
             "the agents file {} could not be read: fix or remove it first",
             self.file.display()
         );
-        let text = serde_json::to_string(book)?;
-        if let Some(dir) = self.file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = iamule_control::tmp_path(&self.file);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options
-            .open(&tmp)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .and_then(|()| fs::rename(&tmp, &self.file));
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(written?)
+        let text = serde_json::to_string(&open.book)?;
+        iamule_control::write_atomic(&self.file, &text)?;
+        // Read again next time: a stamp taken now could be of another process's write.
+        open.stamp = None;
+        Ok(())
     }
 
     /// Who asks, given the `Authorization` header (if any).
     /// Only a `Bearer iam-…` counts as a key: any other value is "no key", so a
     /// client that sends a made-up key (`sk-local`) keeps working.
     pub fn identify(&self, authorization: Option<&str>) -> Result<Caller, Denied> {
-        let book = self.book();
+        let open = self.open();
+        let book = &open.book;
         let Some(key) = authorization.and_then(looks_like_key) else {
             return if book.require_key {
                 Err(Denied::KeyRequired)
@@ -227,7 +255,8 @@ impl Agents {
             return Err(CreateError::BadName);
         }
         let base = slug(name).ok_or(CreateError::BadName)?;
-        let mut book = self.book();
+        let mut open = self.open();
+        let book = &mut open.book;
         if book.taken(&base, None) {
             return Err(CreateError::Duplicate);
         }
@@ -255,8 +284,8 @@ impl Agents {
             revoked: false,
         };
         book.agents.push(agent.clone());
-        if let Err(e) = self.save(&book) {
-            book.agents.pop();
+        if let Err(e) = self.save(&mut open) {
+            open.book.agents.pop();
             return Err(CreateError::Io(e.to_string()));
         }
         Ok(agent)
@@ -270,16 +299,16 @@ impl Agents {
     /// Removes the agent and its key from the book, so its name can be used again
     /// (its id is not: see [`Book::retired`]). `false`: there is no such agent.
     pub fn delete(&self, id: &str) -> Result<bool> {
-        let mut book = self.book();
-        let Some(at) = book.agents.iter().position(|agent| agent.id == id) else {
+        let mut open = self.open();
+        let Some(at) = open.book.agents.iter().position(|agent| agent.id == id) else {
             return Ok(false);
         };
-        let removed = book.agents.remove(at);
-        book.retired.push(removed.id.clone());
-        if let Err(e) = self.save(&book) {
+        let removed = open.book.agents.remove(at);
+        open.book.retired.push(removed.id.clone());
+        if let Err(e) = self.save(&mut open) {
             // Not saved: it must not hold until the next restart.
-            book.retired.pop();
-            book.agents.insert(at, removed);
+            open.book.retired.pop();
+            open.book.agents.insert(at, removed);
             return Err(e);
         }
         Ok(true)
@@ -294,11 +323,11 @@ impl Agents {
             return Err(CreateError::BadName);
         }
         let base = slug(name).ok_or(CreateError::BadName)?;
-        let mut book = self.book();
-        if book.taken(&base, Some(id)) {
+        let mut open = self.open();
+        if open.book.taken(&base, Some(id)) {
             return Err(CreateError::Duplicate);
         }
-        self.change_in(&mut book, id, |agent| agent.name = name.to_string())
+        self.change_in(&mut open, id, |agent| agent.name = name.to_string())
             .map_err(|e| CreateError::Io(format!("{e:#}")))
     }
 
@@ -308,19 +337,19 @@ impl Agents {
     }
 
     fn change(&self, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
-        self.change_in(&mut self.book(), id, edit)
+        self.change_in(&mut self.open(), id, edit)
     }
 
     /// [`Self::change`] on a book already locked, for a change that reads it first.
-    fn change_in(&self, book: &mut Book, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
-        let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) else {
+    fn change_in(&self, open: &mut Open, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
+        let Some(agent) = open.book.agents.iter_mut().find(|agent| agent.id == id) else {
             return Ok(false);
         };
         let before = agent.clone();
         edit(agent);
-        if let Err(e) = self.save(book) {
+        if let Err(e) = self.save(open) {
             // Not saved: it must not hold until the next restart.
-            if let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) {
+            if let Some(agent) = open.book.agents.iter_mut().find(|agent| agent.id == id) {
                 *agent = before;
             }
             return Err(e);
@@ -329,22 +358,22 @@ impl Agents {
     }
 
     pub fn require_key(&self) -> bool {
-        self.book().require_key
+        self.open().book.require_key
     }
 
     pub fn set_require_key(&self, on: bool) -> Result<()> {
-        let mut book = self.book();
-        let before = std::mem::replace(&mut book.require_key, on);
-        let saved = self.save(&book);
+        let mut open = self.open();
+        let before = std::mem::replace(&mut open.book.require_key, on);
+        let saved = self.save(&mut open);
         if saved.is_err() {
-            book.require_key = before;
+            open.book.require_key = before;
         }
         saved
     }
 
     /// The agents in creation order.
     pub fn list(&self) -> Vec<Agent> {
-        self.book().agents.clone()
+        self.open().book.agents.clone()
     }
 }
 
@@ -510,6 +539,41 @@ mod tests {
         assert_eq!(second.id, "opencode-2");
         assert!(second.key.starts_with("iam-opencode-2-"));
         assert_eq!(book.identify(Some(&bearer(&first))), Err(Denied::Revoked));
+    }
+
+    /// Two API processes share one book: what one revokes the other refuses, and
+    /// neither writes its old copy over the other's changes.
+    #[test]
+    fn a_change_in_one_process_reaches_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = book(&dir);
+        let victim = app.create("victim").unwrap();
+        let cli = book(&dir);
+        app.revoke(&victim.id).unwrap();
+        assert_eq!(cli.identify(Some(&bearer(&victim))), Err(Denied::Revoked));
+        let new = app.create("new").unwrap();
+        assert!(cli.identify(Some(&bearer(&new))).is_ok());
+        cli.create("other").unwrap();
+        let again = book(&dir);
+        assert_eq!(again.identify(Some(&bearer(&victim))), Err(Denied::Revoked));
+        assert!(again.identify(Some(&bearer(&new))).is_ok());
+        app.set_require_key(true).unwrap();
+        assert_eq!(cli.identify(None), Err(Denied::KeyRequired));
+    }
+
+    /// A book damaged or removed while running never opens the API.
+    #[test]
+    fn a_book_damaged_or_removed_while_running_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        let running = book(&dir);
+        running.set_require_key(true).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(running.identify(None), Err(Denied::KeyRequired));
+        fs::write(&file, "{ not json").unwrap();
+        assert_eq!(running.identify(None), Err(Denied::KeyRequired));
+        assert!(running.create("x").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
     }
 
     #[test]

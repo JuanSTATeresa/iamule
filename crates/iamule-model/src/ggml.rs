@@ -11,7 +11,7 @@ pub mod trunk;
 
 use std::ffi::{CStr, c_char};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Result, bail};
 
@@ -75,7 +75,17 @@ pub struct Gpu {
 }
 
 /// The one device of this process, set by [`load`] and read by [`get`].
-static GPU: Mutex<Option<&'static Gpu>> = Mutex::new(None);
+static GPU: OnceLock<&'static Gpu> = OnceLock::new();
+
+/// See [`engine_lock`].
+static ENGINE: Mutex<()> = Mutex::new(());
+
+/// Held while any ggml engine of this process loads its libraries and registers
+/// its backends (this one, llama.cpp's and its picture encoder): ggml's registry
+/// is one for the process and has no lock of its own. Not reentrant.
+pub fn engine_lock() -> MutexGuard<'static, ()> {
+    ENGINE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // SAFETY: the raw pointers are ggml handles that stay valid until `drop`; every use of them
 // goes through `lock`, which allows one thread at a time, and the function table is read-only.
@@ -195,19 +205,21 @@ impl Drop for Gpu {
 
 /// The graphics device this process already loaded, if any. Never loads anything.
 pub fn get() -> Option<&'static Gpu> {
-    *GPU.lock().unwrap_or_else(|e| e.into_inner())
+    GPU.get().copied()
 }
 
 /// The graphics device of this process, loading the `kind` backend from `dir` the first
 /// time. Later calls give the same device whatever the arguments are.
 pub fn load(dir: &Path, kind: Kind) -> Result<&'static Gpu> {
-    let mut slot = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(gpu) = *slot {
+    if let Some(gpu) = get() {
+        return Ok(gpu);
+    }
+    let _registering = engine_lock();
+    if let Some(gpu) = get() {
         return Ok(gpu);
     }
     let gpu: &'static Gpu = Box::leak(Box::new(Gpu::open(dir, kind)?));
-    *slot = Some(gpu);
-    Ok(gpu)
+    Ok(GPU.get_or_init(|| gpu))
 }
 
 /// The device of the real package in `IAMULE_GGML_DIR`, for the tests that need one.
@@ -216,6 +228,21 @@ pub(crate) fn test_gpu() -> &'static Gpu {
     let dir = std::env::var("IAMULE_GGML_DIR").expect("IAMULE_GGML_DIR");
     let dir = Path::new(&dir);
     load(dir, Kind::in_dir(dir)).unwrap()
+}
+
+/// A device of its own for a test that runs with the others: [`get`] stays empty, so no
+/// stage of the process moves to ggml. `None` without `IAMULE_GGML_DIR`.
+#[cfg(test)]
+pub(crate) fn private_test_gpu() -> Option<&'static Gpu> {
+    static PRIVATE: OnceLock<&'static Gpu> = OnceLock::new();
+    let dir = std::env::var_os("IAMULE_GGML_DIR")?;
+    let dir = Path::new(&dir);
+    get().or_else(|| {
+        Some(*PRIVATE.get_or_init(|| {
+            let _registering = engine_lock();
+            Box::leak(Box::new(Gpu::open(dir, Kind::in_dir(dir)).unwrap()))
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -233,6 +260,17 @@ mod tests {
         assert!(message.contains(sys::LIBS[0]), "{message}");
         assert!(message.contains("missing"), "{message}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loading_waits_for_whoever_is_registering_an_engine() {
+        let registering = engine_lock();
+        let loading =
+            std::thread::spawn(|| load(Path::new("no-such-folder"), Kind::Vulkan).map(drop));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!loading.is_finished());
+        drop(registering);
+        assert!(loading.join().unwrap().is_err());
     }
 
     #[test]

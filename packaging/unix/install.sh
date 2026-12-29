@@ -15,6 +15,10 @@
 # On Linux, with a person at the terminal and no options, it opens the program's wizard
 # (`iamule setup`), which asks for the folders and runs this script again with them.
 #
+# With the app, the first installation that knows how makes it start on login, in the
+# background (XDG autostart; a LaunchAgent on macOS). A marker in the configuration says it
+# was done once, so that an update never puts back what the person removed.
+#
 # --update is what the app (and `iamule update`) run once a release is downloaded and its
 # signature checked: it writes `running` to --result-file at once (the app waits for that
 # word before it quits), waits for --wait-pid to end, replaces only the program in
@@ -235,6 +239,74 @@ forget_old() {
     done
 }
 
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/iamule"
+
+# The entry that starts the app, written whole.
+write_login_entry() { # file
+    mkdir -p "$(dirname "$1")" || return 1
+    if [ "$system" = Darwin ]; then
+        program=$(printf '%s' "$bin_dir/iamule-app" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+        cat > "$1" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.iamule.app</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$program</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+EOF
+    else
+        cat > "$1" <<EOF
+[Desktop Entry]
+Type=Application
+Name=IAMule
+Exec="$bin_dir/iamule-app" --background
+Terminal=false
+EOF
+    fi
+}
+# Turns it on the first time; later only rewrites what is still there, which follows the
+# program to its folder. A failure here never fails the installation.
+start_on_login() {
+    [ -x "$bin_dir/iamule-app" ] || return 0
+    # As the uninstaller names it: no "./" or "..".
+    bin_dir=$(cd "$bin_dir" && pwd) || return 0
+    if [ "$system" = Darwin ]; then
+        entry="$HOME/Library/LaunchAgents/org.iamule.app.plist"
+    else
+        case "${XDG_CONFIG_HOME:-}" in
+            /*) entry="$XDG_CONFIG_HOME/autostart/iamule.desktop" ;;
+            *) entry="$HOME/.config/autostart/iamule.desktop" ;;
+        esac
+    fi
+    marker="$config_dir/autostart-set"
+    if [ -e "$marker" ]; then
+        # Whose it is: uninstalling another copy leaves it.
+        printf '%s\n' "$bin_dir/iamule-app" > "$marker"
+        [ -f "$entry" ] || return 0
+        # Only the program changes: whatever else the desktop added to the entry stays.
+        if [ "$system" = Darwin ]; then
+            write_login_entry "$entry"
+        else
+            line="Exec=\"$bin_dir/iamule-app\" --background" awk '
+                /^Exec=/ { print ENVIRON["line"]; next }
+                { print }
+            ' "$entry" > "$entry.iamule-tmp" && cat "$entry.iamule-tmp" > "$entry" && rm -f "$entry.iamule-tmp"
+        fi
+    else
+        write_login_entry "$entry" && mkdir -p "$config_dir" &&
+            printf '%s\n' "$bin_dir/iamule-app" > "$marker"
+    fi || say "IAMule no arrancará al iniciar sesión" "IAMule will not start on login" >&2
+}
+
 if [ "$update" = yes ]; then
     if [ -n "$wait_pid" ]; then
         waited=0
@@ -248,6 +320,10 @@ if [ "$update" = yes ]; then
         outcome="failed: the iamule next to this installer does not run on this machine"
     elif install_program; then
         forget_old
+        # Only for an installation (its uninstaller undoes it), not an unpacked copy.
+        if [ "$bin_dir" = "$usual_bin_dir" ] || [ -f "$bin_dir/.iamule-custom" ]; then
+            start_on_login
+        fi
         outcome="ok $(echo "$version" | sed 's/^iamule //; s/ (.*//')"
     else
         restore_program
@@ -391,8 +467,9 @@ else
     chmod +x "$HOME/Applications/IAMule.command"
 fi
 
+start_on_login
+
 # Models: point at the folder, never move or copy anything.
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/iamule"
 pointer="$config_dir/models-dir.txt"
 write_pointer() {
     mkdir -p "$config_dir"

@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use candle_core::{DType, Device, Result, Tensor, bail};
 
+use crate::positions::Positions;
+
 /// YaRN as llama.cpp applies it to a model trained with it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Yarn {
@@ -43,10 +45,12 @@ pub(crate) struct Rope {
     inv_freq: Tensor,
     /// Factor on cosine and sine (YaRN stretches the rotated vector); 1 otherwise.
     mscale: f32,
+    /// M-RoPE: the pairs of `[t, h, w]`; `None` turns every pair with one position.
+    sections: Option<[usize; 3]>,
     /// Every block asks for the same angles at one position while decoding a
     /// single token. Only the last pair is kept: the conversation grows, and
     /// a history of angles would spend VRAM for no gain.
-    single: Mutex<Option<(usize, DType, Tensor, Tensor)>>,
+    single: Mutex<Option<(u32, DType, Tensor, Tensor)>>,
 }
 
 impl Rope {
@@ -69,8 +73,19 @@ impl Rope {
         Ok(Self {
             inv_freq: Tensor::from_vec(inv_freq, (1, half), device)?,
             mscale,
+            sections: None,
             single: Mutex::new(None),
         })
+    }
+
+    /// M-RoPE: `[t, h, w]` pairs, as `rope.dimension_sections` gives them.
+    pub(crate) fn with_sections(mut self, sections: [usize; 3]) -> Result<Self> {
+        let pairs = self.inv_freq.dim(1)?;
+        if sections.iter().sum::<usize>() != pairs {
+            bail!("RoPE sections {sections:?} do not add up to {pairs} pairs");
+        }
+        self.sections = Some(sections);
+        Ok(self)
     }
 
     /// Like `new`, with each pair's angle divided by `factors[i]` (llama.cpp's
@@ -97,6 +112,7 @@ impl Rope {
         Ok(Self {
             inv_freq: Tensor::from_vec(inv_freq, (1, half), device)?,
             mscale: 1.0,
+            sections: None,
             single: Mutex::new(None),
         })
     }
@@ -104,14 +120,24 @@ impl Rope {
     /// Rotates `x` alone (batch, heads, positions, head_dim), as `apply` does
     /// `q`: for a layer that has no key of its own to rotate.
     pub(crate) fn apply_one(&self, x: &Tensor, offset: usize) -> Result<Tensor> {
-        let (cos, sin) = self.cos_sin(x, offset)?;
+        let (cos, sin) = self.cos_sin(x, &Positions::Run(offset as u32))?;
         candle_nn::rotary_emb::rope(&x.contiguous()?, &cos, &sin)
     }
 
     /// Rotates `q` and `k` (batch, heads, positions, head_dim) from `offset`,
     /// each value with the one half a head away (Qwen).
     pub(crate) fn apply(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
-        let (cos, sin) = self.cos_sin(q, offset)?;
+        self.apply_at(q, k, &Positions::Run(offset as u32))
+    }
+
+    /// Like `apply`, with the rows at `positions`.
+    pub(crate) fn apply_at(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        positions: &Positions,
+    ) -> Result<(Tensor, Tensor)> {
+        let (cos, sin) = self.cos_sin(q, positions)?;
         Ok((
             candle_nn::rotary_emb::rope(&q.contiguous()?, &cos, &sin)?,
             candle_nn::rotary_emb::rope(&k.contiguous()?, &cos, &sin)?,
@@ -123,11 +149,22 @@ impl Rope {
     /// created with; inside the prefix the rotation is NEOX, as in `apply`,
     /// and matches `llama.cpp` for `rope.dimension_count`. When `width` is the
     /// whole head, use `apply`.
+    #[cfg(test)] // the blocks rotate at `Positions`: `apply_prefix_at`
     pub(crate) fn apply_prefix(
         &self,
         q: &Tensor,
         k: &Tensor,
         offset: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        self.apply_prefix_at(q, k, &Positions::Run(offset as u32))
+    }
+
+    /// Like `apply_prefix`, with the rows at `positions`.
+    pub(crate) fn apply_prefix_at(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        positions: &Positions,
     ) -> Result<(Tensor, Tensor)> {
         let width = self.inv_freq.dim(1)? * 2;
         let (head_q, head_k) = (q.dim(3)?, k.dim(3)?);
@@ -135,7 +172,7 @@ impl Rope {
             bail!("RoPE width {width} is wider than the head ({head_q}, {head_k})");
         }
         let (q_rot, k_rot) =
-            self.apply(&q.narrow(3, 0, width)?, &k.narrow(3, 0, width)?, offset)?;
+            self.apply_at(&q.narrow(3, 0, width)?, &k.narrow(3, 0, width)?, positions)?;
         Ok((
             Tensor::cat(&[&q_rot, &q.narrow(3, width, head_q - width)?], 3)?,
             Tensor::cat(&[&k_rot, &k.narrow(3, width, head_k - width)?], 3)?,
@@ -151,33 +188,41 @@ impl Rope {
         k: &Tensor,
         offset: usize,
     ) -> Result<(Tensor, Tensor)> {
-        let (cos, sin) = self.cos_sin(q, offset)?;
+        let (cos, sin) = self.cos_sin(q, &Positions::Run(offset as u32))?;
         Ok((
             candle_nn::rotary_emb::rope_i(&q.contiguous()?, &cos, &sin)?,
             candle_nn::rotary_emb::rope_i(&k.contiguous()?, &cos, &sin)?,
         ))
     }
 
-    /// Cosines and sines (positions, head_dim / 2) for `q`'s positions from
-    /// `offset`, in `q`'s dtype.
-    fn cos_sin(&self, q: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+    /// Cosines and sines (positions, head_dim / 2) for `q`'s rows at
+    /// `positions`, in `q`'s dtype.
+    fn cos_sin(&self, q: &Tensor, positions: &Positions) -> Result<(Tensor, Tensor)> {
         let (_, _, len, _) = q.dims4()?;
-        if len == 1 {
+        // The row whose angles `single` holds or takes: only a run has one.
+        let lone = match positions {
+            Positions::Run(base) if len == 1 => Some(*base),
+            _ => None,
+        };
+        if let Some(position) = lone {
             let held = self
                 .single
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
-                .filter(|(at, dtype, _, _)| *at == offset && *dtype == q.dtype())
+                .filter(|(at, dtype, _, _)| *at == position && *dtype == q.dtype())
                 .map(|(_, _, cos, sin)| (cos.clone(), sin.clone()));
             if let Some(hit) = held {
                 return Ok(hit);
             }
         }
-        let positions = Tensor::arange(offset as u32, (offset + len) as u32, q.device())?
-            .to_dtype(DType::F32)?
-            .reshape((len, 1))?;
-        let angles = positions.matmul(&self.inv_freq)?;
+        let angles = match positions {
+            Positions::Run(base) => Tensor::arange(*base, *base + len as u32, q.device())?
+                .to_dtype(DType::F32)?
+                .reshape((len, 1))?
+                .matmul(&self.inv_freq)?,
+            Positions::Grid(grid) => self.grid_angles(grid, len, q.device())?,
+        };
         let (cos, sin) = (angles.cos()?, angles.sin()?);
         let (cos, sin) = if self.mscale == 1.0 {
             (cos, sin)
@@ -185,11 +230,37 @@ impl Rope {
             ((cos * self.mscale as f64)?, (sin * self.mscale as f64)?)
         };
         let angles = (cos.to_dtype(q.dtype())?, sin.to_dtype(q.dtype())?);
-        if len == 1 {
+        if let Some(position) = lone {
             *self.single.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((offset, q.dtype(), angles.0.clone(), angles.1.clone()));
+                Some((position, q.dtype(), angles.0.clone(), angles.1.clone()));
         }
         Ok(angles)
+    }
+
+    /// Angles (rows, head_dim / 2) of rows with a position per axis: pair `i`
+    /// takes h if `i % 3 == 1`, w if `i % 3 == 2`, while that axis has pairs
+    /// left, else t (`ggml_mrope_cache_init` of llama.cpp b12835). Its
+    /// frequency stays its own.
+    fn grid_angles(&self, grid: &[[u32; 3]], len: usize, device: &Device) -> Result<Tensor> {
+        let Some([_, h, w]) = self.sections else {
+            bail!("this model has no RoPE sections for media positions");
+        };
+        if grid.len() != len {
+            bail!("{} positions for {len} rows", grid.len());
+        }
+        let pairs = self.inv_freq.dim(1)?;
+        let axes: Vec<usize> = (0..pairs)
+            .map(|i| match i % 3 {
+                1 if i < 3 * h => 1,
+                2 if i < 3 * w => 2,
+                _ => 0,
+            })
+            .collect();
+        let at: Vec<f32> = grid
+            .iter()
+            .flat_map(|row| axes.iter().map(|&axis| row[axis] as f32))
+            .collect();
+        Tensor::from_vec(at, (len, pairs), device)?.broadcast_mul(&self.inv_freq)
     }
 }
 
@@ -336,5 +407,88 @@ mod tests {
             .to_scalar::<f32>()
             .unwrap();
         assert!((norm - 1.3465736 * 8.0).abs() < 1e-4, "{norm}");
+    }
+
+    fn sectioned() -> Rope {
+        Rope::new(32, 1e7, &Device::Cpu)
+            .unwrap()
+            .with_sections([6, 5, 5])
+            .unwrap()
+    }
+
+    /// Text through the grid path is text: the same bits as one position per row.
+    #[test]
+    fn equal_axes_give_the_bits_of_plain_rope() {
+        let plain = Rope::new(32, 1e7, &Device::Cpu).unwrap();
+        let (q, k) = (random((1, 4, 7, 64), 1), random((1, 2, 7, 64), 2));
+        let grid = Positions::Grid((5000..5007).map(|p| [p; 3]).collect());
+        let (wq, wk) = plain.apply_prefix(&q, &k, 5000).unwrap();
+        for positions in [Positions::Run(5000), grid] {
+            let (gq, gk) = sectioned().apply_prefix_at(&q, &k, &positions).unwrap();
+            assert_eq!(
+                (bits(&gq), bits(&gk)),
+                (bits(&wq), bits(&wk)),
+                "{positions:?}"
+            );
+        }
+    }
+
+    /// Pair i turns with h if i % 3 == 1, with w if i % 3 == 2, else with t
+    /// (ggml_mrope_cache_init of llama.cpp b12835), at its own frequency; past
+    /// three times the pairs of h or of w, with t.
+    #[test]
+    fn each_pair_turns_with_its_own_axis() {
+        let x = Tensor::ones((1, 1, 1, 32), DType::F32, &Device::Cpu).unwrap();
+        let at = [3u32, 50, 700];
+        for (sections, axes) in [
+            ([6, 5, 5], [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0]),
+            ([10, 3, 3], [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let rope = Rope::new(32, 1e7, &Device::Cpu)
+                .unwrap()
+                .with_sections(sections)
+                .unwrap();
+            let (got, _) = rope.apply_at(&x, &x, &Positions::Grid(vec![at])).unwrap();
+            let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            for (i, axis) in axes.into_iter().enumerate() {
+                let angle = at[axis] as f32 * (1f32 / 1e7f64.powf(2.0 * i as f64 / 32.0) as f32);
+                // NEOX: pair i is (i, i + 16), both 1 here.
+                assert!(
+                    (got[i] - (angle.cos() - angle.sin())).abs() < 1e-4,
+                    "{sections:?}, pair {i}"
+                );
+                assert!(
+                    (got[i + 16] - (angle.sin() + angle.cos())).abs() < 1e-4,
+                    "{sections:?}, pair {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_row_never_takes_the_angles_of_another_position() {
+        let rope = sectioned();
+        let x = random((1, 1, 1, 32), 4);
+        let run = rope.apply_at(&x, &x, &Positions::Run(290)).unwrap().0;
+        let grid = rope
+            .apply_at(&x, &x, &Positions::Grid(vec![[290, 3, 4]]))
+            .unwrap()
+            .0;
+        let later = rope.apply_at(&x, &x, &Positions::Run(30)).unwrap().0;
+        let again = rope.apply_at(&x, &x, &Positions::Run(290)).unwrap().0;
+        assert_ne!(bits(&run), bits(&grid));
+        assert_ne!(bits(&run), bits(&later));
+        assert_eq!(bits(&run), bits(&again));
+    }
+
+    #[test]
+    fn a_rope_without_sections_refuses_a_grid() {
+        let rope = Rope::new(32, 1e7, &Device::Cpu).unwrap();
+        let x = random((1, 1, 1, 32), 4);
+        assert!(
+            rope.apply_at(&x, &x, &Positions::Grid(vec![[1, 2, 3]]))
+                .is_err()
+        );
+        assert!(rope.with_sections([6, 5, 4]).is_err()); // 15 of 16 pairs
     }
 }

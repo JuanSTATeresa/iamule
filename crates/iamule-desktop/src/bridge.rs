@@ -1,25 +1,29 @@
 //! Puts what the view says into the models of the window, in place: a row that
 //! did not change is not touched, so the lists neither flicker nor lose their scroll.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 use crate::agent_config::{self, ConfigKind};
 use crate::agents::{AgentsReply, Entry};
+use crate::chats::{Attachment, Message};
 use crate::client::Fetch;
 use crate::downloads::Downloads;
 use crate::i18n::tr;
 use crate::library::Library;
 use crate::markdown::{self, Block};
-use crate::session::ChatSession;
+use crate::media::THUMB_SIDE;
+use crate::session::{ChatSession, said_again};
 use crate::status::Status;
 use crate::view::{self, BusyKind, DownloadQuestion, SegmentKind, StateKind, TransferKind};
 use crate::{
     ActivityRow, AgentRow, AppWindow, BlockKind, ChatBlock, ChatMessageRow, ChatModelState,
-    ChatRow, DiskRow, KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow,
-    VoteRow,
+    ChatRow, DiskRow, FileRow, KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, QueuedRow,
+    SegmentRow, TransferRow, VoteRow,
 };
 
 /// What the window says when the API does not give a status.
@@ -49,6 +53,32 @@ pub fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec
     }
 }
 
+/// Where the answer to the question at `at` is, if it has one.
+fn answer_of(messages: &[Message], at: usize) -> Option<usize> {
+    (messages.iter().enumerate())
+        .skip(at + 1)
+        .take_while(|(_, m)| m.role != "user")
+        .filter(|(_, m)| m.role == "assistant")
+        .map(|(at, _)| at)
+        .last()
+}
+
+/// The image of a PNG in base64. Slint reads no PNG from memory, but it does draw an SVG
+/// with one inside.
+fn thumbnail(png: &str) -> Option<Image> {
+    let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+    // Nothing else may get into the SVG.
+    if png.is_empty() || !png.chars().all(base64) {
+        return None;
+    }
+    let side = THUMB_SIDE;
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{side}\" height=\"{side}\">\
+         <image width=\"{side}\" height=\"{side}\" href=\"data:image/png;base64,{png}\"/></svg>"
+    );
+    Image::load_from_svg_data(svg.as_bytes()).ok()
+}
+
 /// The blocks of a model's answer as the window draws them.
 fn chat_blocks(content: &str) -> Vec<ChatBlock> {
     markdown::blocks(content)
@@ -67,6 +97,7 @@ fn chat_blocks(content: &str) -> Vec<ChatBlock> {
             },
             Block::Code { lang, text } => ChatBlock {
                 kind: BlockKind::Code,
+                openable: lang.eq_ignore_ascii_case("html") || lang.eq_ignore_ascii_case("svg"),
                 text: text.into(),
                 lang: lang.into(),
                 ..Default::default()
@@ -83,6 +114,8 @@ pub struct Models {
     on_disk: Rc<VecModel<DiskRow>>,
     /// The last catalogue the API gave: the Downloads screen lists its models too.
     library: RefCell<Option<Library>>,
+    /// What this PC serves by the person's wish, which the rows of its disk say.
+    duty: RefCell<view::Duty>,
     /// The last transfers, and the model of the chat: its progress is theirs.
     transfer_rows: RefCell<Option<Downloads>>,
     chat_model: RefCell<Option<String>>,
@@ -98,7 +131,14 @@ pub struct Models {
     activity: Rc<VecModel<ActivityRow>>,
     model_options: Rc<VecModel<SharedString>>,
     chats: Rc<VecModel<ChatRow>>,
+    chat_queue: Rc<VecModel<QueuedRow>>,
     chat_messages: Rc<VecModel<ChatMessageRow>>,
+    /// The id of the chat whose rows the models hold.
+    shown_chat: Cell<Option<u64>>,
+    /// The files waiting to go with the next question.
+    chat_attached: Rc<VecModel<FileRow>>,
+    /// The thumbnails already made, by their PNG.
+    thumbs: RefCell<HashMap<Arc<str>, Image>>,
     /// The blocks of each message of the chat, by position, with the text they were
     /// made from: a `ModelRc` is never equal to another, so a message that did not
     /// change keeps its own and its row is left alone.
@@ -137,6 +177,7 @@ fn model_choice(index: i32, option: &view::ChatModelOption) -> ModelChoice {
         label: option.label.as_str().into(),
         sub: option.sub.as_str().into(),
         help: option.help.as_str().into(),
+        outcome: option.outcome.as_str().into(),
         bar: match option.usable {
             None => 0,
             Some(true) => 1,
@@ -200,6 +241,7 @@ impl Models {
             chat_model: RefCell::default(),
             chat_current: RefCell::default(),
             library: RefCell::default(),
+            duty: RefCell::default(),
             nodes: Rc::default(),
             segments: Rc::default(),
             votes: Rc::default(),
@@ -210,7 +252,11 @@ impl Models {
             activity: Rc::default(),
             model_options: Rc::default(),
             chats: Rc::default(),
+            chat_queue: Rc::default(),
             chat_messages: Rc::default(),
+            shown_chat: Cell::default(),
+            chat_attached: Rc::default(),
+            thumbs: RefCell::default(),
             chat_blocks: RefCell::default(),
             chat_model_options: Rc::default(),
             chat_options: RefCell::default(),
@@ -233,7 +279,9 @@ impl Models {
         window.set_agent_activity(ModelRc::from(me.activity.clone()));
         window.set_agent_model_options(ModelRc::from(me.model_options.clone()));
         window.set_chats(ModelRc::from(me.chats.clone()));
+        window.set_chat_queue(ModelRc::from(me.chat_queue.clone()));
         window.set_chat_messages(ModelRc::from(me.chat_messages.clone()));
+        window.set_chat_attached(ModelRc::from(me.chat_attached.clone()));
         window.set_chat_model_options(ModelRc::from(me.chat_model_options.clone()));
         window.set_chat_model_rows(ModelRc::from(me.chat_model_rows.clone()));
         window.set_node_summary(ModelRc::from(me.node_summary.clone()));
@@ -319,6 +367,7 @@ impl Models {
         );
         sync_model(&self.credits, key_values(view::credits_view(status)));
         window.set_folder_hint(view::needs_folder_hint(status));
+        window.set_review_notice(view::review_text(status).into());
         window.set_data_state(SharedString::new());
     }
 
@@ -327,21 +376,7 @@ impl Models {
     pub fn show_library(&self, window: &AppWindow, library: Option<&Library>) {
         window.set_catalogue_fresh(library.is_some());
         let Some(library) = library else { return };
-        let view = view::disk_view(library);
-        sync_model(
-            &self.on_disk,
-            view.rows
-                .into_iter()
-                .map(|row| DiskRow {
-                    id: row.id.into(),
-                    name: row.name.into(),
-                    size: row.size.into(),
-                    note: row.note.into(),
-                    can_delete: row.can_delete,
-                })
-                .collect(),
-        );
-        window.set_on_disk_total(view.total.into());
+        self.show_disk(window, library);
         // A failed download says so until the next one starts (from here or the web
         // panel); an order's own notice (set by the caller) stays while the last
         // download did not fail.
@@ -352,6 +387,37 @@ impl Models {
             set_order_notice(window, "");
         }
         *self.library.borrow_mut() = Some(library.clone());
+    }
+
+    /// What this PC serves by the person's wish changed: the rows of the models on its
+    /// disk say it.
+    pub fn show_duty(&self, window: &AppWindow, duty: &view::Duty) {
+        if *self.duty.borrow() == *duty {
+            return;
+        }
+        *self.duty.borrow_mut() = duty.clone();
+        if let Some(library) = self.library.borrow().as_ref() {
+            self.show_disk(window, library);
+        }
+    }
+
+    fn show_disk(&self, window: &AppWindow, library: &Library) {
+        let view = view::disk_view(library, &self.duty.borrow());
+        sync_model(
+            &self.on_disk,
+            view.rows
+                .into_iter()
+                .map(|row| DiskRow {
+                    id: row.id.into(),
+                    name: row.name.into(),
+                    size: row.size.into(),
+                    note: row.note.into(),
+                    can_delete: row.can_delete,
+                    can_pin: row.can_pin,
+                })
+                .collect(),
+        );
+        window.set_on_disk_total(view.total.into());
     }
 
     /// Shows every transfer of the node and of the API. Without an answer (the API is
@@ -538,6 +604,7 @@ impl Models {
         state.set_ask_text(question.text.into());
         state.set_ask_download(question.download);
         state.set_ask_network(question.network);
+        state.set_ask_file(question.file);
     }
 
     fn show_chat_model_rows(&self, library: Option<&Library>) {
@@ -571,8 +638,18 @@ impl Models {
         status: Option<&Status>,
         library: Option<&Library>,
         now: u64,
+        duty: &view::Duty,
     ) {
         let open = session.open();
+        // Another chat: nothing of the one before is reused. A row written over would
+        // keep its elements and their state, and the software renderer repaints the
+        // whole window only when elements go away.
+        if self.shown_chat.replace(Some(open.id)) != Some(open.id) {
+            self.chat_messages.set_vec(Vec::new());
+            self.chat_queue.set_vec(Vec::new());
+            self.chat_attached.set_vec(Vec::new());
+            self.chat_blocks.borrow_mut().clear();
+        }
         let chats = session.chats();
         let saved = chats.iter().any(|chat| chat.id == open.id);
         window.set_selected_chat(if saved {
@@ -584,7 +661,9 @@ impl Models {
             &self.chats,
             view::chats_view(chats, now)
                 .into_iter()
-                .map(|row| ChatRow {
+                .zip(chats)
+                .map(|(row, chat)| ChatRow {
+                    mark: view::mark_text(session.mark(chat.id)).into(),
                     id: row.id.into(),
                     title: row.title.into(),
                     when: row.when.into(),
@@ -594,17 +673,32 @@ impl Models {
         let messages = session.messages();
         let count = messages.len();
         let transcript = view::transcript(&messages);
-        // "Reintentar" only on the last question, and not while an answer is coming.
-        let retry_at = (!session.busy())
+        // The button to write the answer again: at the foot of the last answer, or under
+        // the last question if nothing answers it. Not while an answer is coming (here or
+        // in another chat: one at a time).
+        let retry_at = (!session.in_flight())
             .then(|| messages.iter().rposition(|m| m.role == "user"))
             .flatten();
+        let retry_at = retry_at.map(|at| answer_of(&messages, at).unwrap_or(at));
+        // Why a question failed, said once: at the foot of its half-written answer, if
+        // it has one, else beside the question.
+        let mut failures = vec![String::new(); count];
+        for (at, message) in messages.iter().enumerate() {
+            if !message.failed.is_empty() {
+                failures[answer_of(&messages, at).unwrap_or(at)] = said_again(&message.failed);
+            }
+        }
+        let free = !session.busy();
         sync_model(
             &self.chat_messages,
             messages
                 .into_iter()
                 .enumerate()
-                .map(|(at, message)| {
+                .zip(failures)
+                .map(|((at, message), failure)| {
                     let mine = message.role == "user";
+                    // Judged before its content is moved out.
+                    let saveable = failure.is_empty() && view::saveable(&message);
                     // A search row carries its sources (as Markdown links) in `text`.
                     let content = match &message.search {
                         Some(search) => view::sources_markdown(search),
@@ -618,21 +712,55 @@ impl Models {
                             .into(),
                         blocks: self.blocks_of(at, mine, &content),
                         text: content.into(),
+                        attachments: self.files_of(at, &message.attachments),
                         model: message.model.into(),
-                        retry: !message.failed.is_empty() && Some(at) == retry_at,
-                        failed: message.failed.into(),
+                        cut: message.cut,
+                        looped: message.looped,
+                        saveable,
+                        retry: Some(at) == retry_at,
+                        removable: free && mine && !message.failed.is_empty(),
+                        note: match Some(at) == retry_at && mine && message.failed.is_empty() {
+                            true if message.stopped => tr("You stopped the answer.").into(),
+                            true => tr("This question has no answer.").into(),
+                            false if message.interrupted => {
+                                tr("The app was closed while this answer was being written.").into()
+                            }
+                            false => SharedString::new(),
+                        },
+                        failed: failure.into(),
                     }
                 })
                 .collect(),
         );
         self.chat_blocks.borrow_mut().truncate(count);
+        sync_model(
+            &self.chat_attached,
+            (session.attached().iter())
+                .map(|file| self.file_row(file))
+                .collect(),
+        );
         window.set_chat_transcript(transcript.into());
         window.set_chat_busy(session.busy());
         window.set_chat_notice(session.notice().into());
         window.set_chat_action(session.action().into());
-        window.set_chat_pending(session.pending().into());
+        sync_model(
+            &self.chat_queue,
+            (session.queued())
+                .map(|question| {
+                    let files: Vec<&str> = (question.attachments.iter())
+                        .map(|file| file.name.as_str())
+                        .collect();
+                    QueuedRow {
+                        id: question.asked.to_string().into(),
+                        text: question.content.as_str().into(),
+                        files: files.join(", ").into(),
+                    }
+                })
+                .collect(),
+        );
+        window.set_chat_paused(session.paused());
         let fixed = open.model.as_deref();
-        let options = view::chat_model_options(library, status, fixed);
+        let options = view::chat_model_options(library, status, fixed, duty);
         let index = options
             .iter()
             .position(|option| option.id == fixed.unwrap_or("auto"))
@@ -646,13 +774,30 @@ impl Models {
         );
         *self.chat_options.borrow_mut() = options;
         window.set_chat_model_index(index as i32);
-        let current = view::chat_model_current(library, status, fixed);
+        let current = view::chat_model_current(library, status, fixed, duty);
         let state = window.global::<ChatModelState>();
         state.set_current(model_choice(index as i32, &current));
         *self.chat_current.borrow_mut() = current;
+        state.set_uses(view::chat_uses(library, duty, status, fixed).into());
         let chat_model = view::chat_model_of(fixed, status);
         let missing = chat_model.map(|id| view::missing_layers(library, id));
         state.set_missing(missing.unwrap_or_default().into());
+        let blocked = fixed.map(|id| view::why_not(library, duty, id));
+        state.set_blocked(blocked.unwrap_or_default().into());
+        state.set_images(view::sight(library, status).sees(fixed));
+        state.set_reading(session.reading());
+        state.set_file_notice(session.file_notice().into());
+        state.set_images_elsewhere(session.images_elsewhere());
+        state.set_reading_text(session.reading_note().into());
+        let media = (session.attached().iter()).any(|f| !f.images.is_empty() || f.spoken);
+        let privacy = if media {
+            tr(
+                "The computer that coordinates the answer receives the images and video frames. The original audio never leaves this PC: only its text.",
+            )
+        } else {
+            String::new()
+        };
+        state.set_privacy(privacy.into());
         *self.chat_model.borrow_mut() = chat_model.map(str::to_string);
         self.show_chat_progress(window, library);
         window.set_chat_model_label(
@@ -686,6 +831,37 @@ impl Models {
         blocks
     }
 
+    /// The files of the message at `at`. The row keeps the model it had if they did not
+    /// change: a new one is never equal and would write the row again.
+    fn files_of(&self, at: usize, files: &[Attachment]) -> ModelRc<FileRow> {
+        if files.is_empty() {
+            return ModelRc::default();
+        }
+        let rows: Vec<FileRow> = files.iter().map(|file| self.file_row(file)).collect();
+        match self.chat_messages.row_data(at) {
+            Some(row) if row.attachments.iter().eq(rows.iter().cloned()) => row.attachments,
+            _ => ModelRc::from(rows.as_slice()),
+        }
+    }
+
+    fn file_row(&self, file: &Attachment) -> FileRow {
+        let thumb = file.thumb.as_ref().and_then(|png| self.thumb_of(png));
+        FileRow {
+            name: file.name.as_str().into(),
+            has_thumb: thumb.is_some(),
+            thumb: thumb.unwrap_or_default(),
+        }
+    }
+
+    fn thumb_of(&self, png: &Arc<str>) -> Option<Image> {
+        if let Some(image) = self.thumbs.borrow().get(png) {
+            return Some(image.clone());
+        }
+        let image = thumbnail(png)?;
+        (self.thumbs.borrow_mut()).insert(png.clone(), image.clone());
+        Some(image)
+    }
+
     /// Shows the summary of the node in the foot of the home column.
     pub fn show_summary(&self, status: Option<&Status>) {
         sync_model(&self.node_summary, key_values(view::node_summary(status)));
@@ -694,6 +870,9 @@ impl Models {
     /// Shows what the API gave: a status is applied; without one the last good rows stay
     /// and the window says why.
     pub fn show(&self, window: &AppWindow, fetch: &Fetch) {
+        if !matches!(fetch, Fetch::Ok(_)) {
+            window.set_review_notice(SharedString::new());
+        }
         match fetch {
             Fetch::Ok(status) => self.apply(window, status),
             Fetch::Starting => window.set_data_state(starting().into()),
@@ -725,6 +904,19 @@ mod tests {
 
     fn serials(model: &VecModel<Row>) -> Vec<(i32, u32)> {
         model.iter().map(|row| (row.value, row.serial)).collect()
+    }
+
+    #[test]
+    fn a_png_in_base64_is_drawn_and_nothing_else_is() {
+        // One red pixel.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let image = thumbnail(png).unwrap();
+        let pixels = image.to_rgba8().unwrap();
+        let middle = (pixels.width() * (pixels.height() / 2) + pixels.width() / 2) as usize;
+        let pixel = pixels.as_slice()[middle];
+        assert!(pixel.r > 200 && pixel.a > 200, "{pixel:?}");
+        assert!(thumbnail("\"/><script/>").is_none());
+        assert!(thumbnail("").is_none());
     }
 
     #[test]

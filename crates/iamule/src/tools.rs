@@ -255,6 +255,10 @@ pub enum Dialect {
     /// Muse Glimmer: `<atem:invoke>` calls, one per message addressed to the
     /// tool, and each result in a message of the tool's.
     Atem,
+    /// MiniCPM5: `<function name="…">` calls with a `<param name="…">` per
+    /// argument (CDATA around `<`, `&` or line breaks), the tools after the
+    /// system text and the results in a user turn.
+    MiniCpm,
 }
 
 /// The dialect of `model`; `None` for a model whose tool format IAMule does not write.
@@ -271,8 +275,9 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
         Glm47Flash | Glm45Air => Dialect::Glm,
         Glm53Flash => Dialect::Glm53,
         MuseGlimmer15_30b => Dialect::Atem,
-        MiniCpm5_15bA2_5b | Flint1_1 | Nanbeige43_33b | Gemma4_26bA4b | NemotronBoltE4b
-        | NemotronBoltE2b | GptOss20b | Hy3 | Inkling2Mini => return None,
+        MiniCpm5_15bA2_5b => Dialect::MiniCpm,
+        Flint1_1 | Nanbeige43_33b | Gemma4_26bA4b | NemotronBoltE4b | NemotronBoltE2b
+        | GptOss20b | Hy3 | Inkling2Mini => return None,
     })
 }
 
@@ -281,7 +286,7 @@ pub fn unsupported(model: ModelId) -> String {
     format!(
         "this model ({model}) does not support tools (function calling); use a Qwen3, \
          Qwen3.5/3.6/3.8, Qwen4, GLM, Nemotron (Lightning, Cascade 3), SenseNova, Maxwell, \
-         Raon or Muse Glimmer model, or leave `tools` out"
+         Raon, Muse Glimmer or MiniCPM5 model, or leave `tools` out"
     )
 }
 
@@ -306,7 +311,11 @@ pub fn written(dialect: Dialect, tools: &[Json], said: Vec<Said>) -> Vec<Message
             .peek()
             .is_some_and(|s| matches!(s.message.role.as_str(), "system" | "developer"));
         let content = match dialect {
-            Dialect::Hermes | Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade
+            Dialect::Hermes
+            | Dialect::QwenXml
+            | Dialect::Lightning
+            | Dialect::Cascade
+            | Dialect::MiniCpm
                 if first_is_system =>
             {
                 let system = said.next().expect("peeked").message.content;
@@ -342,6 +351,7 @@ fn message(role: &str, content: String) -> Message {
         role: role.into(),
         content,
         reasoning_content: None,
+        images: Vec::new(),
     }
 }
 
@@ -352,6 +362,8 @@ fn beside_system(dialect: Dialect, system: &str, listed: String) -> String {
     }
     match dialect {
         Dialect::QwenXml => format!("{listed}\n\n{system}"),
+        // Its system text may say where the tools go.
+        Dialect::MiniCpm if system.contains(TOOLS_PLACE) => system.replace(TOOLS_PLACE, &listed),
         _ => format!("{system}\n\n{listed}"),
     }
 }
@@ -375,6 +387,21 @@ const GLM_FORMAT: &str = "</tools>\n\nFor each function call, output the functio
 arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}\
 </arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>\
 {arg-value-2}</arg_value>...</tool_call>";
+
+/// Where a system text of MiniCPM5 takes the tools, instead of after it.
+const TOOLS_PLACE: &str = "<tool_def_sep>";
+
+/// How MiniCPM5 opens its list of tools.
+const MINICPM_HEAD: &str = "# Tools\n\nYou are provided with function signatures within \
+<tools></tools> XML tags:\n<tools>";
+
+/// What it says after them.
+const MINICPM_RULES: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more \
+functions. If no function calls are needed, just answer normally and do not include any \
+<function ... </function>.\n- When calling a function, return an XML object within <function ... \
+</function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value\
+</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, \
+wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
 
 /// The text that lists `tools` in `dialect`.
 fn tools_text(dialect: Dialect, tools: &[Json]) -> String {
@@ -441,6 +468,14 @@ fn tools_text(dialect: Dialect, tools: &[Json]) -> String {
             text.push_str(GLM_FORMAT);
         }
         Dialect::Atem => atem_tools(&mut text, tools),
+        Dialect::MiniCpm => {
+            text.push_str(MINICPM_HEAD);
+            for tool in tools {
+                text.push('\n');
+                text.push_str(&tool.python());
+            }
+            text.push_str(MINICPM_RULES);
+        }
     }
     text
 }
@@ -565,6 +600,23 @@ fn xml_call(call: &Call) -> String {
     text
 }
 
+/// A call as MiniCPM5 writes it, on one line but for the values that are not.
+fn minicpm_call(call: &Call) -> String {
+    let mut text = format!("<function name=\"{}\">", call.name);
+    for (key, value) in call.fields() {
+        let value = argument(&value);
+        if value.contains(['<', '&', '\n']) {
+            text.push_str(&format!(
+                "<param name=\"{key}\"><![CDATA[{value}]]></param>"
+            ));
+        } else {
+            text.push_str(&format!("<param name=\"{key}\">{value}</param>"));
+        }
+    }
+    text.push_str("</function>");
+    text
+}
+
 /// An assistant's text followed by its calls, as `dialect` writes them.
 fn with_calls(dialect: Dialect, content: &str, calls: &[Call]) -> String {
     let mut text = content.to_string();
@@ -608,6 +660,14 @@ fn with_calls(dialect: Dialect, content: &str, calls: &[Call]) -> String {
                 text.push_str("</tool_call>");
             }
             Dialect::Atem => text.push_str(&atem_call(call)),
+            Dialect::MiniCpm => {
+                if !first || !content.is_empty() {
+                    // After reasoning alone, a blank line, as it was generated.
+                    let alone = first && content.ends_with(THINK_END);
+                    text.push_str(if alone { "\n\n" } else { "\n" });
+                }
+                text.push_str(&minicpm_call(call));
+            }
         }
     }
     text
@@ -678,6 +738,8 @@ pub fn prefill(dialect: Dialect, forced: &Forced) -> String {
             atem_header(name),
             atem_attribute(name)
         ),
+        (Dialect::MiniCpm, None) => "<function name=\"".into(),
+        (Dialect::MiniCpm, Some(name)) => format!("<function name=\"{name}\">"),
     }
 }
 
@@ -697,6 +759,8 @@ fn openers(dialect: Dialect) -> &'static [&'static str] {
             &["<tool_call>", "<function="]
         }
         Dialect::Atem => &["<atem:function_calls>"],
+        // The second is how the publisher's parser says the model sometimes writes it.
+        Dialect::MiniCpm => &["<function name=", "<functionname="],
     }
 }
 
@@ -705,6 +769,17 @@ fn opening(dialect: Dialect, text: &str) -> Option<usize> {
     (openers(dialect).iter())
         .filter_map(|opener| text.find(opener))
         .min()
+}
+
+const THINK_END: &str = "</think>";
+
+/// Where MiniCPM5's reasoning ends in `text`: after the `</think>` that closes
+/// it, or 0 without one. One inside the CDATA block of a `<param>` is a call's
+/// argument; a block the reasoning only mentions is not.
+pub(crate) fn reasoning_end(text: &str) -> usize {
+    text.find(THINK_END)
+        .filter(|&at| text[..at].rfind("><![CDATA[") <= text[..at].rfind("]]></param>"))
+        .map_or(0, |at| at + THINK_END.len())
 }
 
 fn nonempty(text: &str) -> Option<String> {
@@ -720,7 +795,12 @@ pub fn read<'a>(dialect: Dialect, tools: &[Json], text: &'a str) -> Parsed {
         content: nonempty(text),
         calls: Vec::new(),
     };
-    let Some(start) = opening(dialect, text) else {
+    // MiniCPM5 reasons before it answers: a call it names meanwhile is not one.
+    let reasoned = match dialect {
+        Dialect::MiniCpm => reasoning_end(text),
+        _ => 0,
+    };
+    let Some(start) = opening(dialect, &text[reasoned..]).map(|at| reasoned + at) else {
         return as_text();
     };
     let mut outside = vec![&text[..start]];
@@ -735,6 +815,7 @@ pub fn read<'a>(dialect: Dialect, tools: &[Json], text: &'a str) -> Parsed {
             }
             Dialect::Glm | Dialect::Glm53 => one(glm_call(tools, rest)),
             Dialect::Atem => atem_block(tools, rest),
+            Dialect::MiniCpm => one(minicpm_call_in(tools, rest)),
         };
         let Some((found, after)) = read else {
             return as_text();
@@ -1059,6 +1140,49 @@ fn glm_call<'a>(tools: &[Json], text: &'a str) -> Option<(Call, &'a str)> {
         },
         rest,
     ))
+}
+
+/// `<function name="f"><param name="key">value</param>…</function>`. A call
+/// with no `</function>` is not read, as the publisher's parsers do.
+fn minicpm_call_in<'a>(tools: &[Json], text: &'a str) -> Option<(Call, &'a str)> {
+    let (name, mut rest) = named(after(text, "<function")?)?;
+    let mut fields = Vec::new();
+    loop {
+        if let Some(next) = after(rest, "</function>") {
+            rest = next;
+            break;
+        }
+        let (key, inside) = named(after(rest, "<param")?)?;
+        let (raw, next) = minicpm_value(inside)?;
+        fields.push((key.to_string(), value(tools, name, key, raw)));
+        rest = next;
+    }
+    let arguments = Json::Object(fields).compact();
+    let name = name.to_string();
+    Some((Call { name, arguments }, rest))
+}
+
+/// The `name="…">` that follows `<function` or `<param`, and what comes after.
+fn named(text: &str) -> Option<(&str, &str)> {
+    let text = after(text, "name=")?;
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (name, rest) = text[1..].split_once(quote)?;
+    let name = name.trim();
+    (!name.is_empty()).then_some((name, after(rest, ">")?))
+}
+
+/// The value of a `<param>` and what follows its closing tag. A CDATA block is
+/// taken as it is, and ends at the `]]>` that the tag follows: neither a
+/// `</param>` nor a `]]>` inside it cuts it. Outside one, the space around the
+/// value is left out, as the publisher's parsers do.
+fn minicpm_value(text: &str) -> Option<(&str, &str)> {
+    if let Some(block) = after(text, "<![CDATA[") {
+        return (block.match_indices("]]>")).find_map(|(at, end)| {
+            Some((&block[..at], after(&block[at + end.len()..], "</param>")?))
+        });
+    }
+    let (raw, next) = until(text, "</param>")?;
+    Some((raw.trim(), next))
 }
 
 /// The value of argument `key` of `function`, written `raw` in a call: a text
@@ -1756,7 +1880,7 @@ mod tests {
         assert_ne!(calls[0]["id"], calls[1]["id"]);
     }
 
-    const DIALECTS: [Dialect; 7] = [
+    const DIALECTS: [Dialect; 8] = [
         Dialect::Hermes,
         Dialect::QwenXml,
         Dialect::Lightning,
@@ -1764,6 +1888,7 @@ mod tests {
         Dialect::Qwen4,
         Dialect::Glm,
         Dialect::Glm53,
+        Dialect::MiniCpm,
     ];
 
     fn named() -> Forced {
@@ -1793,6 +1918,11 @@ mod tests {
             assert_eq!(prefill(glm, &Forced::Any), "<tool_call>");
             assert_eq!(prefill(glm, &named()), "<tool_call>get_weather");
         }
+        assert_eq!(prefill(Dialect::MiniCpm, &Forced::Any), "<function name=\"");
+        assert_eq!(
+            prefill(Dialect::MiniCpm, &named()),
+            "<function name=\"get_weather\">"
+        );
         // The same bytes a call of the history starts with: the next turn reuses the cache.
         let past = [call("get_weather", r#"{"city":"Paris"}"#)];
         for dialect in DIALECTS {
@@ -1811,7 +1941,12 @@ mod tests {
     fn a_forced_answer_is_read_after_its_prefill() {
         let paris = call("get_weather", r#"{"city":"Paris"}"#);
         let tools = [weather()];
-        let cases: [(Dialect, Forced, &str); 8] = [
+        let cases: [(Dialect, Forced, &str); 9] = [
+            (
+                Dialect::MiniCpm,
+                named(),
+                "<param name=\"city\">Paris</param></function>",
+            ),
             (
                 Dialect::Hermes,
                 Forced::Any,
@@ -1931,5 +2066,157 @@ mod tests {
         let parsed = watch.end(&[]);
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.content.as_deref(), Some("It is sunny."));
+    }
+
+    /// The two calls of `minicpm_writes_as_its_template`'s history.
+    const MINICPM_CALL: &str = "<function name=\"get_weather\"><param name=\"city\">Paris</param>\
+        <param name=\"days\">2</param></function>";
+
+    /// Expected texts derived by hand from `chat_template.jinja` of
+    /// huggingface.co/openbmb/MiniCPM5-15B-A2.5B.
+    #[test]
+    fn minicpm_writes_as_its_template() {
+        let listed = format!(
+            "# Tools\n\nYou are provided with function signatures within <tools></tools> XML \
+             tags:\n<tools>\n{}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more \
+             functions. If no function calls are needed, just answer normally and do not include \
+             any <function ... </function>.\n- When calling a function, return an XML object \
+             within <function ... </function> using:\n<function name=\"function-name\"><param \
+             name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. \
+             If it contains <, & or newline characters, wrap it in a CDATA block: <param \
+             name=\"param-name\"><![CDATA[...multi-line value...]]></param>",
+            weather().python()
+        );
+        let written_history = written(Dialect::MiniCpm, &[weather()], history());
+        assert_eq!(
+            contents(&written_history),
+            [
+                ("system".into(), format!("Be brief.\n\n{listed}")),
+                ("user".into(), "Weather in Paris?".into()),
+                (
+                    "assistant".into(),
+                    format!("Let me check.\n{MINICPM_CALL}")
+                ),
+                (
+                    "user".into(),
+                    "<tool_response>\nsunny\n</tool_response>\n<tool_response>\nwarm\n</tool_response>"
+                        .into()
+                ),
+            ]
+        );
+        let placed = written(
+            Dialect::MiniCpm,
+            &[weather()],
+            vec![said("system", "A.\n<tool_def_sep>\nB."), said("user", "Hi")],
+        );
+        assert_eq!(placed[0].content, format!("A.\n{listed}\nB."));
+        assert_eq!(written_tools(Dialect::MiniCpm, &[weather()]), listed);
+    }
+
+    #[test]
+    fn minicpm_writes_several_calls_and_wraps_values_in_cdata() {
+        let calls = [
+            call("a", "{}"),
+            call(
+                "b",
+                r#"{"q":"say \"hi\"","lines":"x\ny","html":"<b>","and":"a&b","gt":"a>b","n":1.5,"on":true,"no":null,"list":["<"]}"#,
+            ),
+        ];
+        let written = "<function name=\"a\"></function>\n<function name=\"b\">\
+            <param name=\"q\">say \"hi\"</param>\
+            <param name=\"lines\"><![CDATA[x\ny]]></param>\
+            <param name=\"html\"><![CDATA[<b>]]></param>\
+            <param name=\"and\"><![CDATA[a&b]]></param>\
+            <param name=\"gt\">a>b</param>\
+            <param name=\"n\">1.5</param>\
+            <param name=\"on\">true</param>\
+            <param name=\"no\">null</param>\
+            <param name=\"list\"><![CDATA[[\"<\"]]]></param></function>";
+        assert_eq!(with_calls(Dialect::MiniCpm, "", &calls), written);
+        assert_eq!(
+            with_calls(Dialect::MiniCpm, "Why.\n</think>", &calls[..1]),
+            "Why.\n</think>\n\n<function name=\"a\"></function>"
+        );
+        // What it writes, it reads back.
+        assert_eq!(
+            read(Dialect::MiniCpm, &[], written),
+            Parsed {
+                content: None,
+                calls: calls.to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn minicpm_reads_calls_typing_arguments_by_their_schema() {
+        let text = "Checking.\n<function name=\"get_weather\"><param name=\"city\">123</param>\n\
+                    <param name=\"days\">2</param></function>\n<functionname='other'>\
+                    <param name='note'><![CDATA[ </param> ]]> </function>\n</think>]]></param>\
+                    </function>";
+        let parsed = read(Dialect::MiniCpm, &[weather()], text);
+        assert_eq!(parsed.content.as_deref(), Some("Checking."));
+        assert_eq!(
+            parsed.calls,
+            [
+                call("get_weather", r#"{"city":"123","days":2}"#),
+                call("other", r#"{"note":" </param> ]]> </function>\n</think>"}"#),
+            ]
+        );
+    }
+
+    #[test]
+    fn minicpm_leaves_a_cut_or_malformed_call_as_text() {
+        for text in [
+            "<function name=\"f\"><param name=\"a\">1</param>",
+            "<function name=\"f\"><param name=\"a\">1",
+            "<function name=\"f\"><param name=\"a\"><![CDATA[x</param></function>",
+            "<function name=\"f\"><param>1</param></function>",
+            "<function name=f></function>",
+            "<function name=\"\"></function>",
+        ] {
+            assert_eq!(
+                read(Dialect::MiniCpm, &[], text),
+                Parsed {
+                    content: Some(text.into()),
+                    calls: Vec::new()
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn minicpm_reads_no_call_from_its_reasoning() {
+        let thought = "I could use <function name=\"x\"></function> here.\n</think>";
+        let alone = format!("{thought}\n\nNo need.");
+        let parsed = read(Dialect::MiniCpm, &[], &alone);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.content.as_deref(), Some(alone.as_str()));
+
+        let text = format!("{thought}\n\n{MINICPM_CALL}");
+        let mut watch = Watch::new(Some(Dialect::MiniCpm), None);
+        let shown: String = (text.as_bytes().chunks(5))
+            .map(|piece| watch.text(std::str::from_utf8(piece).unwrap()))
+            .collect();
+        assert_eq!(shown, "I could use ");
+        let end = watch.end(&[weather()]);
+        assert_eq!(
+            end.content.as_deref(),
+            Some("<function name=\"x\"></function> here.\n</think>")
+        );
+        assert_eq!(
+            end.calls,
+            [call("get_weather", r#"{"city":"Paris","days":2}"#)]
+        );
+    }
+
+    #[test]
+    fn the_watch_holds_back_a_minicpm_call() {
+        let text = format!("Why.\n</think>\n\nOk. <b>\n{MINICPM_CALL}");
+        let mut watch = Watch::new(Some(Dialect::MiniCpm), None);
+        let shown: String = text.chars().map(|c| watch.text(&c.to_string())).collect();
+        assert_eq!(shown, "Why.\n</think>\n\nOk. <b>\n");
+        let end = watch.end(&[weather()]);
+        assert_eq!((end.content, end.calls.len()), (None, 1));
     }
 }

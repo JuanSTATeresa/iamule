@@ -14,7 +14,7 @@
 //! hold (caches in use not taken off), and a model needs the bytes of the pieces
 //! nodes serve. Pure: the clock is passed in.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
@@ -191,6 +191,113 @@ impl Offer {
 /// The mask of every rung, as a client accepts them.
 pub const ALL_RUNGS: u8 = u8::MAX;
 
+/// How far up a node that asks before moving up may go without a yes: the best rung
+/// the person has or said yes to and those below it and, while the review goes on,
+/// each one a local copy may yet bring. With none it chooses freely.
+#[derive(Debug)]
+pub struct Ceiling(Mutex<Reach>);
+
+/// Two masks of rungs behind one lock, so that the review, the loads and the
+/// person's yes never see half of a change.
+#[derive(Debug)]
+struct Reach {
+    /// Verified on disk, accepted by the person or fetched: only grows.
+    held: u8,
+    /// With a local copy not read yet: only shrinks.
+    pending: u8,
+}
+
+impl Reach {
+    /// The most capable rung of the two masks, if any.
+    fn best(&self) -> Option<u32> {
+        let both = self.held | self.pending;
+        (both != 0).then(|| both.trailing_zeros())
+    }
+
+    /// The rungs of `rungs` that may be chosen: from the best one held down, and
+    /// each one pending alone, for what lies under it may not be fetched.
+    fn below(&self, rungs: u8) -> u8 {
+        let from_held = match self.held {
+            0 => 0,
+            held => ALL_RUNGS << held.trailing_zeros(),
+        };
+        match from_held | self.pending {
+            0 => rungs,
+            open => rungs & open,
+        }
+    }
+}
+
+fn rung_bit(rung: usize) -> u8 {
+    if rung < 8 { 1 << rung } else { 0 }
+}
+
+impl Ceiling {
+    /// `held` is the best rung the person has or accepted (`usize::MAX`: none),
+    /// `pending` the mask of those with a local copy to be read.
+    pub fn new(held: usize, pending: u8) -> Self {
+        let held = rung_bit(held);
+        Self(Mutex::new(Reach { held, pending }))
+    }
+
+    fn reach(&self) -> MutexGuard<'_, Reach> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The most capable rung allowed, `usize::MAX` while any is.
+    #[cfg(test)]
+    pub fn get(&self) -> usize {
+        self.reach().best().map_or(usize::MAX, |best| best as usize)
+    }
+
+    /// `rungs` less those the ceiling keeps out.
+    pub fn below(&self, rungs: u8) -> u8 {
+        self.reach().below(rungs)
+    }
+
+    /// The person has `rung`, or said yes to it (`usize::MAX`: nothing).
+    pub fn hold(&self, rung: usize) {
+        self.reach().held |= rung_bit(rung);
+    }
+
+    /// Whether the local copy of `rung` is still to be read.
+    pub fn is_pending(&self, rung: usize) -> bool {
+        self.reach().pending & rung_bit(rung) != 0
+    }
+
+    /// The local copy of `rung` was read, or there is none: it is held if `found`.
+    pub fn reviewed(&self, rung: usize, found: bool) {
+        let mut reach = self.reach();
+        reach.pending &= !rung_bit(rung);
+        if found {
+            reach.held |= rung_bit(rung);
+        }
+    }
+
+    /// `rung` is the node's choice: made freely, it becomes the ceiling.
+    pub fn choose(&self, rung: usize) {
+        let mut reach = self.reach();
+        if reach.best().is_none() {
+            reach.held = rung_bit(rung);
+        }
+    }
+
+    /// Whether the pieces of `rung` may be fetched; if so the person has it from now.
+    /// A copy not read yet is not something the person has: above the best rung
+    /// held, or with none held, the fetch waits for the review.
+    pub fn admit(&self, rung: usize) -> bool {
+        let mut reach = self.reach();
+        let allowed = match reach.held {
+            0 => reach.pending == 0,
+            held => rung >= held.trailing_zeros() as usize,
+        };
+        if allowed {
+            reach.held |= rung_bit(rung);
+        }
+        allowed
+    }
+}
+
 /// Which rung the whole network keeps and which nodes may move to the fastest
 /// rung without lowering it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -273,11 +380,25 @@ impl Ladder {
 
     /// The capable rung the whole network keeps, and the last rung the smallest
     /// acceptors can serve without lowering it.
+    ///
+    /// The votes for the last rung do not count while another one announced is kept:
+    /// a node sent to it would otherwise change with its own vote which rung is the
+    /// capable one, and go back and forth. Nor do votes hold back a better rung that
+    /// all the offers together afford: the split leaves what choosing it asks for
+    /// ([`LADDER_UP_MARGIN`]), or the rest could never move up to it. Where all serve
+    /// the last rung there is nothing to split: they move up together, and a newcomer
+    /// joins them.
     pub fn split(&self, offers: &[Offer]) -> Split {
-        let capable = self
-            .most_announced(offers, None, ALL_RUNGS)
-            .map(|(i, _)| i)
-            .or_else(|| self.affordable(offers));
+        let last = self.rungs.len().checked_sub(1);
+        let served = self
+            .most_announced(offers, last, ALL_RUNGS)
+            .filter(|&(i, _)| self.fits_with(offers, i, LADDER_MARGIN))
+            .or_else(|| self.most_announced(offers, None, ALL_RUNGS))
+            .map(|(i, _)| i);
+        let capable = match served {
+            served if served == last => served,
+            served => served.into_iter().chain(self.affordable(offers)).min(),
+        };
         let Some(capable) = capable else {
             return Split::default();
         };
@@ -306,10 +427,16 @@ impl Ladder {
                 .copied()
                 .filter(|offer| !fast_keys.iter().any(|fast| fast.key == offer.key))
                 .collect();
-            self.fits_with(&rest, capable, LADDER_MARGIN)
+            self.fits_with(&rest, capable, LADDER_UP_MARGIN)
         };
 
-        let Some(fast_len) = (1..=fast_offers.len()).rev().find(|&n| keeps(n)) else {
+        // Nobody is sent to a smaller model those sent cannot serve whole in
+        // memory: they would run it from disk, and they stay as spare copies.
+        let Some(fast_len) = (1..=fast_offers.len())
+            .rev()
+            .find(|&n| keeps(n))
+            .filter(|&n| self.fits_with(&fast_offers[..n], fast, LADDER_MARGIN))
+        else {
             return only;
         };
         let fast_keys = fast_offers[..fast_len]
@@ -321,6 +448,21 @@ impl Ladder {
             fast_keys,
             ..only
         }
+    }
+
+    /// What the node of `key` chooses on: the offers of its side of the [`Split`] and
+    /// the rungs that side may serve.
+    pub fn group_of(&self, offers: &[Offer], key: u64) -> (Vec<Offer>, u8) {
+        let split = self.split(offers);
+        let in_fast = split.fast_keys.contains(&key);
+        let seen = (offers.iter().copied())
+            .filter(|offer| split.fast_keys.contains(&offer.key) == in_fast)
+            .collect();
+        let mask = match split.fast {
+            Some(rung) if in_fast => 1 << rung,
+            _ => ALL_RUNGS,
+        };
+        (seen, mask)
     }
 
     /// The rung most offers announce (ties: the more capable); `None` if none
@@ -357,7 +499,8 @@ impl Ladder {
             .iter()
             .filter(|o| o.counts_for(i))
             .map(|o| o.bytes)
-            .sum()
+            // Each is as large as its node says it is.
+            .fold(0, u64::saturating_add)
     }
 
     /// Whether the acceptors of rung `i` offer its need × `margin` plus its reserve,
@@ -399,7 +542,7 @@ impl Ladder {
 
     /// The rung in `mask` other than `except` that most offers announce (ties: the
     /// more capable), and how many announce it.
-    fn most_announced(
+    pub(crate) fn most_announced(
         &self,
         offers: &[Offer],
         except: Option<usize>,
@@ -440,7 +583,9 @@ impl Ladder {
 /// included for a node. A node at its target never follows: the first to move
 /// is not dragged back by those still behind, and two halves that see the same
 /// offers break the tie the same way instead of crossing. What the rule says to
-/// one node it says to all, and the first to move pull the rest.
+/// one node it says to all, and the first to move pull the rest. Having followed
+/// once, a node does not follow again within [`SETTLE`]: whatever the network
+/// says, it gets to load what it chose.
 #[derive(Debug, Clone)]
 pub struct Choice {
     started: Instant,
@@ -450,6 +595,8 @@ pub struct Choice {
     current: Option<usize>,
     /// When `current` was chosen.
     since: Instant,
+    /// When it last followed the others.
+    followed: Option<Instant>,
     /// Since when the current rung has not fitted while a lesser one is the target.
     short_since: Option<Instant>,
     /// Since when a more capable rung has fitted.
@@ -472,6 +619,7 @@ impl Choice {
             accepts,
             current: None,
             since: started,
+            followed: None,
             short_since: None,
             roomy_since: None,
             pending: None,
@@ -515,12 +663,15 @@ impl Choice {
         let Some(target) = target else {
             return Some(current);
         };
-        if target != current
+        let may_follow = (self.followed).is_none_or(|at| now >= at + self.waits.settle);
+        if may_follow
+            && target != current
             && let Some((rung, n)) = ladder.most_announced(offers, Some(current), accepts)
             && (n * 2 > ladder.known_for(offers, rung)
                 || (n * 2 == ladder.known_for(offers, rung) && rung == target))
         {
             self.settle(rung, now);
+            self.followed = Some(now);
             return Some(rung);
         }
 
@@ -558,6 +709,14 @@ impl Choice {
     pub fn pending(&self, now: Instant) -> Option<(usize, Duration)> {
         self.pending
             .map(|(rung, due)| (rung, due.saturating_duration_since(now)))
+    }
+
+    /// Drops the choice made: the next step chooses afresh.
+    pub fn forget(&mut self) {
+        self.current = None;
+        self.short_since = None;
+        self.roomy_since = None;
+        self.pending = None;
     }
 
     fn settle(&mut self, rung: usize, now: Instant) {
@@ -630,6 +789,59 @@ mod tests {
     }
 
     #[test]
+    fn a_ceiling_is_the_best_of_what_is_held_and_what_may_yet_be() {
+        assert_eq!(Ceiling::new(usize::MAX, 0).get(), usize::MAX);
+        // Only copies to be read: the best of them for the time being.
+        let pending = Ceiling::new(usize::MAX, 0b110);
+        assert_eq!(pending.get(), 1);
+        assert_eq!(pending.below(0b111), 0b110);
+        pending.reviewed(1, false);
+        assert_eq!(pending.get(), 2);
+        pending.reviewed(2, false);
+        assert_eq!(pending.get(), usize::MAX);
+        assert_eq!(Ceiling::new(0, 0).below(0b111), 0b111);
+    }
+
+    /// What lies between the rung held and a copy not read yet could not be fetched.
+    #[test]
+    fn a_copy_not_read_opens_only_its_own_rung() {
+        assert_eq!(Ceiling::new(2, 0b1).below(0b111), 0b101);
+        assert_eq!(Ceiling::new(usize::MAX, 0b1).below(0b111), 0b001);
+    }
+
+    #[test]
+    fn the_person_s_yes_outlives_what_the_review_finds() {
+        let ceiling = Ceiling::new(2, 0b11);
+        ceiling.hold(1);
+        ceiling.reviewed(0, false);
+        ceiling.reviewed(1, false);
+        assert_eq!(ceiling.get(), 1);
+        ceiling.hold(usize::MAX);
+        assert_eq!(ceiling.get(), 1);
+    }
+
+    #[test]
+    fn what_is_admitted_is_held_and_what_is_above_is_not_admitted() {
+        let ceiling = Ceiling::new(2, 0b1);
+        assert!(!ceiling.admit(1), "the copy above is not read yet");
+        assert!(ceiling.admit(2));
+        ceiling.reviewed(0, false);
+        assert_eq!(ceiling.get(), 2);
+        assert!(!ceiling.admit(1));
+        // Nothing held and a copy to be read: the fetch waits for it.
+        let waiting = Ceiling::new(usize::MAX, 0b1);
+        assert!(!waiting.admit(1));
+        waiting.reviewed(0, false);
+        assert!(waiting.admit(1));
+        assert_eq!(waiting.get(), 1, "fetched, so held");
+        // Free: any is admitted, and becomes the ceiling.
+        let free = Ceiling::new(usize::MAX, 0);
+        free.choose(1);
+        free.choose(0);
+        assert_eq!(free.get(), 1);
+    }
+
+    #[test]
     fn the_same_offers_give_the_same_rung() {
         let mut seen = offers(4, Some(1), 120);
         let a = ladder().affordable(&seen);
@@ -663,7 +875,7 @@ mod tests {
         let ladder = ladder();
         let offers = vec![
             offer_key(None, 0, 11),
-            offer_key(None, 10, 22),
+            offer_key(None, 12, 22),
             offer_key(None, 60, 33),
         ];
         let split = ladder.split(&offers);
@@ -675,8 +887,8 @@ mod tests {
     #[test]
     fn split_keeps_the_same_group_after_a_small_drop_on_the_fast_rung() {
         let ladder = ladder();
-        let base = vec![offer_key(Some(2), 13, 11), offer_key(Some(1), 35, 22)];
-        let dropped = vec![offer_key(Some(2), 12, 11), offer_key(Some(1), 35, 22)];
+        let base = vec![offer_key(Some(2), 13, 11), offer_key(Some(1), 40, 22)];
+        let dropped = vec![offer_key(Some(2), 12, 11), offer_key(Some(1), 40, 22)];
         let split = ladder.split(&base);
         assert_eq!(split.capable, Some(1));
         assert_eq!(split.fast, Some(2));
@@ -731,6 +943,165 @@ mod tests {
         assert_eq!(split.capable, Some(1));
         assert_eq!(split.fast, Some(2));
         assert_eq!(split.fast_keys, vec![2, 9]);
+    }
+
+    /// Steps every node of `nodes` (its offer, with the rung it starts on) every five
+    /// seconds for half an hour; the rungs they end on and how many times each moved.
+    fn half_an_hour(nodes: Vec<Offer>) -> (Vec<Option<usize>>, Vec<usize>) {
+        half_an_hour_late(nodes, 0)
+    }
+
+    /// `half_an_hour` where each node hears of the others' rungs `late` steps after
+    /// they changed.
+    fn half_an_hour_late(mut nodes: Vec<Offer>, late: usize) -> (Vec<Option<usize>>, Vec<usize>) {
+        let ladder = ladder();
+        let t0 = Instant::now();
+        let mut choices: Vec<Choice> = (nodes.iter())
+            .map(|node| {
+                let mut choice = Choice::new(t0, node.accepts);
+                if let Some(rung) = node.rung {
+                    choice.settle(rung, t0);
+                }
+                choice
+            })
+            .collect();
+        let mut moves = vec![0; nodes.len()];
+        let mut said = std::collections::VecDeque::from([nodes.clone()]);
+        for tick in 0..360 {
+            let now = t0 + LISTEN + Duration::from_secs(5 * tick);
+            said.truncate(late + 1);
+            let heard = said.back().expect("something was said").clone();
+            for (i, node) in nodes.iter_mut().enumerate() {
+                let mut offers = heard.clone();
+                offers[i] = *node;
+                let (seen, mask) = ladder.group_of(&offers, node.key);
+                let rung = choices[i].step_within(&ladder, &seen, mask, now);
+                if rung != node.rung {
+                    node.rung = rung;
+                    moves[i] += 1;
+                }
+            }
+            said.push_front(nodes.clone());
+        }
+        (nodes.iter().map(|node| node.rung).collect(), moves)
+    }
+
+    /// Seen on a real network: one node held the capable rung alone, another could only
+    /// serve the fast one, and the third went from one to the other every five seconds,
+    /// because its own vote changed which rung the split kept.
+    #[test]
+    fn a_third_node_does_not_swing_between_the_capable_rung_and_the_fast_one() {
+        let small = Offer {
+            accepts: 0b100,
+            ..offer_key(Some(2), 12, 2)
+        };
+        let nodes = vec![offer_key(Some(1), 60, 1), small, offer_key(None, 15, 3)];
+        let (rungs, moves) = half_an_hour(nodes);
+        assert_eq!(moves, [0, 0, 1], "ended on {rungs:?}");
+        assert_eq!(rungs, [Some(1), Some(2), Some(2)]);
+    }
+
+    /// Nodes that could serve a better rung together are not split so that they never
+    /// reach it: nobody is sent to the fast one while the rest could not move up.
+    #[test]
+    fn the_split_leaves_the_nodes_room_to_move_up_together() {
+        let nodes = vec![
+            offer_key(Some(1), 45, 1),
+            offer_key(Some(1), 45, 2),
+            offer_key(Some(1), 45, 3),
+        ];
+        let (rungs, moves) = half_an_hour(nodes);
+        assert_eq!(rungs, [Some(0); 3]);
+        assert_eq!(moves, [1, 1, 1]);
+    }
+
+    /// An automatic node finishes the answers under way before it changes rung,
+    /// announcing the old one meanwhile: the others hear of a change up to 120 s
+    /// late. That makes no node change back and forth.
+    #[test]
+    fn late_announcements_do_not_make_the_nodes_swing() {
+        let small = Offer {
+            accepts: 0b100,
+            ..offer_key(Some(2), 12, 2)
+        };
+        let networks = [
+            vec![offer_key(Some(1), 60, 1), small, offer_key(None, 15, 3)],
+            vec![
+                offer_key(Some(1), 45, 1),
+                offer_key(Some(1), 45, 2),
+                offer_key(Some(1), 45, 3),
+            ],
+            vec![
+                offer_key(None, 60, 1),
+                offer_key(None, 15, 2),
+                offer_key(None, 15, 3),
+                offer_key(None, 10, 4),
+                offer_key(None, 6, 5),
+            ],
+            vec![
+                offer_key(Some(2), 45, 1),
+                offer_key(Some(2), 30, 2),
+                offer_key(Some(1), 20, 3),
+                offer_key(None, 10, 4),
+                offer_key(Some(2), 6, 5),
+                offer_key(None, 45, 6),
+            ],
+        ];
+        for (n, nodes) in networks.into_iter().enumerate() {
+            // Steps of 5 s.
+            for late in 1..=24 {
+                let (_, late_moves) = half_an_hour_late(nodes.clone(), late);
+                assert!(
+                    late_moves.iter().all(|&m| m <= 2),
+                    "network {n}, {late} steps late: {late_moves:?}"
+                );
+            }
+        }
+    }
+
+    /// A PC that holds the capable rung alone and a small one left over: the small
+    /// one stays, as it cannot serve the fast rung whole. Once alone, it takes the
+    /// only thing it can, disk and all.
+    #[test]
+    fn a_small_node_left_over_keeps_the_capable_rung() {
+        let small = offer_key(Some(1), 3, 2);
+        let nodes = vec![offer_key(Some(1), 40, 1), small];
+        assert_eq!(ladder().split(&nodes).fast, None);
+        let (rungs, moves) = half_an_hour(nodes);
+        assert_eq!((rungs, moves), (vec![Some(1); 2], vec![0, 0]));
+        let (rungs, _) = half_an_hour(vec![small]);
+        assert_eq!(rungs, [Some(2)]);
+    }
+
+    /// Offers as large as they can be said add up without wrapping around.
+    #[test]
+    fn offers_too_large_to_add_up_saturate() {
+        let offers = vec![offer(Some(0), offer_bytes(u32::MAX)); 41];
+        assert_eq!(ladder().offered(&offers, 0), u64::MAX);
+    }
+
+    /// Whatever the network says, a node that has just followed the others stays where
+    /// it went: a person who opens the app sees one model load, not a dance.
+    #[test]
+    fn a_node_follows_the_others_once_and_then_stays() {
+        let mine = |rung| offer_key(rung, 15, 3);
+        let up = |rung| [mine(rung), offer(Some(1), 60), offer(Some(1), 60)];
+        let down = |rung| [mine(rung), offer(Some(2), 6), offer(Some(2), 6)];
+        let (mut choice, at) = settled_on(2, &down(None));
+        let mut moves = vec![];
+        for tick in 1..120 {
+            let before = choice.current();
+            let offers = if tick % 2 == 1 {
+                up(before)
+            } else {
+                down(before)
+            };
+            let rung = choice.step(&ladder(), &offers, at + Duration::from_secs(5 * tick));
+            if rung != before {
+                moves.push((tick, rung));
+            }
+        }
+        assert_eq!(moves, [(1, Some(1))]);
     }
 
     #[test]

@@ -19,11 +19,13 @@
 
 use std::io;
 
-use futures::{AsyncRead, AsyncWrite};
+use futures::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use libp2p::StreamProtocol;
 use libp2p::request_response;
 
-use crate::protocol::{Reader, invalid, put_model, read_frame, write_frame};
+use crate::protocol::{
+    Reader, invalid, put_model, read_answer_frame, read_frame, said, write_frame,
+};
 
 pub const PIECES_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/pieces/0.1.0");
 
@@ -126,14 +128,14 @@ impl request_response::Codec for PiecesCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_answer_frame(io, MAX_MESSAGE_BYTES).await?;
         let mut r = Reader(&buf);
         let tag = r.u8()?;
         let len = r.u32()? as usize;
         let body = r.take(len)?;
         match tag {
             0 => Ok(Ok(body.to_vec())),
-            1 => Ok(Err(String::from_utf8_lossy(body).into_owned())),
+            1 => Ok(Err(said(body))),
             tag => Err(invalid(format!("unknown response tag {tag}"))),
         }
     }
@@ -171,11 +173,14 @@ impl request_response::Codec for PiecesCodec {
                 body.len()
             )));
         }
-        let mut buf = Vec::with_capacity(RESPONSE_HEADER + body.len());
-        buf.push(tag);
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        buf.extend_from_slice(body);
-        write_frame(io, &buf).await
+        // The frame's length, then tag and body length; the body is not copied.
+        let mut head = [0; 4 + RESPONSE_HEADER];
+        head[..4].copy_from_slice(&((RESPONSE_HEADER + body.len()) as u32).to_le_bytes());
+        head[4] = tag;
+        head[5..].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        io.write_all(&head).await?;
+        io.write_all(body).await?;
+        io.close().await
     }
 }
 

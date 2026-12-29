@@ -29,6 +29,16 @@ pub struct Status {
     pub votes: Vec<Vote>,
     pub models_dir: Option<ModelsDirView>,
     pub versions: Versions,
+    /// The review of the models already on this PC, while there is one.
+    pub reviewing: Option<Reviewing>,
+}
+
+/// How far the review is, in bytes.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct Reviewing {
+    pub done: u64,
+    pub total: u64,
 }
 
 /// The node's versions: the network's, a newer network seen about, and a newer app

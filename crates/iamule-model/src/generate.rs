@@ -27,6 +27,50 @@ pub const CHUNK: usize = 512;
 /// generation's whatever was drafted.
 pub const CHECKED_MAX: usize = ROWWISE_MAX - 1;
 
+/// The longest cycle the loop brake looks for, in tokens.
+const LOOP_PERIOD_MAX: usize = 128;
+/// A cycle is a loop once said this many times over...
+const LOOP_REPEATS: usize = 6;
+/// ...and once those times add up to this many tokens: short repetitive
+/// stretches (blank table rows, a small matrix) are legitimate.
+const LOOP_TOKENS: usize = 512;
+
+/// Watches an answer for the same cycle of tokens over and over, which greedy
+/// decoding does not leave by itself. Fed one token at a time, at the cost of
+/// one comparison per period.
+struct Repetition {
+    /// The last tokens fed, as a ring.
+    last: [u32; LOOP_PERIOD_MAX],
+    seen: usize,
+    /// For each period p (at `p - 1`), how many of the latest tokens equal the
+    /// one p tokens before.
+    runs: [usize; LOOP_PERIOD_MAX],
+}
+
+impl Repetition {
+    fn new() -> Self {
+        Self {
+            last: [0; LOOP_PERIOD_MAX],
+            seen: 0,
+            runs: [0; LOOP_PERIOD_MAX],
+        }
+    }
+
+    /// Takes the next token of the answer: whether it now ends in a loop.
+    fn push(&mut self, token: u32) -> bool {
+        let mut looping = false;
+        for period in 1..=self.seen.min(LOOP_PERIOD_MAX) {
+            let before = self.last[(self.seen - period) % LOOP_PERIOD_MAX];
+            let run = &mut self.runs[period - 1];
+            *run = if before == token { *run + 1 } else { 0 };
+            looping |= *run + period >= (LOOP_REPEATS * period).max(LOOP_TOKENS);
+        }
+        self.last[self.seen % LOOP_PERIOD_MAX] = token;
+        self.seen += 1;
+        looping
+    }
+}
+
 /// A causal LM with a KV cache, decoded greedily.
 pub trait GreedyLm {
     /// Drops every cached position at or beyond `offset`, appends `tokens` at
@@ -35,6 +79,12 @@ pub trait GreedyLm {
     /// which needs only the last, and the output layer of a large vocabulary
     /// costs much over many positions.
     fn argmax(&mut self, tokens: &[u32], offset: usize) -> impl Future<Output = Result<Vec<u32>>>;
+
+    /// Tells a draft that a later call, however many calls from now, may go back to
+    /// `position` but not before, at most [`MAX_MARKS`](crate::kv::MAX_MARKS) positions
+    /// behind its cache's end. A cache that can only go back inside its last call
+    /// (linear blocks) keeps what that takes.
+    fn keep_from(&mut self, _position: usize) {}
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -149,10 +199,13 @@ pub async fn generate_speculative<T: GreedyLm, D: GreedyLm>(
 
     while tokens.len() - prompt.len() < max_new && !eos.contains(tokens.last().unwrap()) {
         let committed = tokens.len() - 1;
-        let k = k.min(max_new - (tokens.len() - prompt.len()));
+        let k = k
+            .min(max_new - (tokens.len() - prompt.len()))
+            .min(CHECKED_MAX);
 
         // Draft: catch up on what it hasn't seen, then propose k tokens.
         draft_cached = draft_cached.min(committed);
+        draft.keep_from(committed);
         let mut feed = tokens[draft_cached..].to_vec();
         let mut proposal = Vec::with_capacity(k);
         for _ in 0..k {
@@ -294,6 +347,8 @@ pub struct Continued {
     /// The positions of `prompt ++ tokens` the draft's cache holds right
     /// (draft tokens it proposed and the target rejected are not counted).
     pub draft_valid: usize,
+    /// The answer was stopped because it was repeating one cycle of tokens.
+    pub looped: bool,
 }
 
 /// [`generate_pipelined_stream`] for a conversation that goes on: the first
@@ -307,6 +362,7 @@ pub struct Continued {
 /// Runs of at most `lookup` tokens looked up in the conversation ([`Lookup`])
 /// go instead of the draft's when longer than what it has ahead (0: none); a
 /// call never checks more than [`CHECKED_MAX`] drafts.
+/// An answer that falls into a loop ends there, with [`Continued::looped`].
 #[allow(clippy::too_many_arguments)]
 pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
     target: &mut T,
@@ -328,6 +384,7 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
             stats,
             target_valid: reuse.target.min(prompt.len()),
             draft_valid: reuse.draft.min(prompt.len()),
+            looped: false,
         });
     }
 
@@ -349,8 +406,11 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
     let mut draft_cached = reuse.draft.min(prompt.len());
     let mut context = Lookup::new(lookup);
     let mut pacer = Pacer::new(pace, max_new);
+    let mut repetition = Repetition::new();
+    let mut looped = repetition.push(tokens[prompt.len()]);
 
-    while tokens.len() - prompt.len() < max_new && !eos.contains(tokens.last().unwrap()) {
+    while !looped && tokens.len() - prompt.len() < max_new && !eos.contains(tokens.last().unwrap())
+    {
         let call = Instant::now();
         let max_ahead = pacer.ahead();
         let committed = tokens.len() - 1;
@@ -383,6 +443,8 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
                 }
                 let enough = ahead.len() - sent >= max_ahead
                     || ahead.len() >= wanted
+                    // A draft goes back no further (see `GreedyLm::keep_from`).
+                    || ahead.len() >= CHECKED_MAX
                     || ahead.last().is_some_and(|t| eos.contains(t));
                 if enough {
                     break verify.await?;
@@ -393,6 +455,7 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
                     .skip(draft_cached)
                     .copied()
                     .collect();
+                draft.keep_from(tokens.len());
                 let next = *draft.argmax(&feed, draft_cached).await?.last().unwrap();
                 draft_cached += feed.len();
                 ahead.push(next);
@@ -413,7 +476,8 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
         let mut stopped = false;
         for &t in ahead[..accepted].iter().chain([&correct]) {
             tokens.push(t);
-            if eos.contains(&t) {
+            looped = repetition.push(t);
+            if looped || eos.contains(&t) {
                 stopped = true;
                 break;
             }
@@ -429,6 +493,9 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
         let confirmed = (tokens.len() - prompt.len()).min(max_new);
         pacer.record(tokens.len() - 1 - committed, call.elapsed(), looked_up > 0);
         on_tokens(&tokens[prompt.len()..prompt.len() + confirmed]);
+        // Hands control back once a call: a target that never waits (llama.cpp on
+        // this PC) could not be cancelled otherwise.
+        yield_now().await;
     }
 
     let mut out = tokens.split_off(prompt.len());
@@ -440,7 +507,23 @@ pub async fn continue_pipelined_stream<T: GreedyLm, D: GreedyLm>(
         draft_valid: draft_cached.min(prompt.len() + out.len()),
         tokens: out,
         stats,
+        looped,
     })
+}
+
+/// Lets whoever awaits this task run once, without depending on a runtime.
+pub(crate) async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// A draft that proposes from the target's own hidden states.
@@ -494,6 +577,7 @@ pub async fn continue_hidden_stream<T: GreedyLm, D: HiddenDraft>(
             stats,
             target_valid: held,
             draft_valid: held,
+            looped: false,
         });
     }
 
@@ -514,8 +598,11 @@ pub async fn continue_hidden_stream<T: GreedyLm, D: HiddenDraft>(
     let mut draft_held = prompt.len() - 1;
     let mut context = Lookup::new(lookup);
     let mut pacer = Pacer::new(pace, max_new);
+    let mut repetition = Repetition::new();
+    let mut looped = repetition.push(tokens[prompt.len()]);
 
-    while tokens.len() - prompt.len() < max_new && !eos.contains(tokens.last().unwrap()) {
+    while !looped && tokens.len() - prompt.len() < max_new && !eos.contains(tokens.last().unwrap())
+    {
         let call = Instant::now();
         let committed = tokens.len() - 1;
         // A call yields one token more than the drafts it confirms.
@@ -559,12 +646,14 @@ pub async fn continue_hidden_stream<T: GreedyLm, D: HiddenDraft>(
         draft_held = committed + accepted;
         for &t in proposal[..accepted].iter().chain([&predicted[accepted]]) {
             tokens.push(t);
-            if eos.contains(&t) {
+            looped = repetition.push(t);
+            if looped || eos.contains(&t) {
                 break;
             }
         }
         pacer.record(tokens.len() - 1 - committed, call.elapsed(), looked_up > 0);
         on_tokens(&tokens[prompt.len()..]);
+        yield_now().await;
     }
 
     let out = tokens.split_off(prompt.len());
@@ -576,6 +665,7 @@ pub async fn continue_hidden_stream<T: GreedyLm, D: HiddenDraft>(
         draft_valid: draft_held.min(target_valid),
         tokens: out,
         stats,
+        looped,
     })
 }
 
@@ -726,6 +816,41 @@ mod tests {
         assert_eq!(speculative(target_rule, 30, 4, &[eos]).0, expected);
         assert_eq!(speculative(sloppy_rule, 30, 4, &[eos]).0, expected);
     }
+    /// The generation must hand control back between calls even when the target
+    /// never waits (the whole model in llama.cpp), or cancelling it does nothing.
+    #[test]
+    fn a_target_that_never_waits_can_still_be_cancelled() {
+        let cancelled = std::cell::Cell::new(false);
+        let mut target = ToyLm::new(target_rule);
+        let mut draft = ToyLm::new(target_rule);
+        let cancel = std::future::poll_fn(|_| {
+            if cancelled.get() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let generating = continue_pipelined_stream(
+            &mut target,
+            &mut draft,
+            &[1, 2, 3],
+            Reuse::default(),
+            2000,
+            Pace::Fixed(0),
+            0,
+            &[],
+            |tokens| cancelled.set(tokens.len() >= 20),
+        );
+        block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancel => {}
+                _ = generating => {}
+            }
+        });
+        assert!(target.calls < 30, "{} calls", target.calls);
+    }
+
     /// A target that takes `delay` polls to answer, as a network call would,
     /// so the draft gets time to run ahead.
     struct SlowLm {
@@ -1465,12 +1590,86 @@ mod tests {
         let done = paced(
             &mut target,
             &mut ToyLm::new(target_rule),
-            700,
+            500,
             Pace::Measured(8),
         );
-        assert_eq!(done.tokens, plain(700, &[]));
-        // Plain generation would take 700 calls.
-        assert!(done.stats.target_calls < 700 / 2, "{:?}", done.stats);
+        assert_eq!(done.tokens, plain(500, &[]));
+        // Plain generation would take 500 calls.
+        assert!(done.stats.target_calls < 500 / 2, "{:?}", done.stats);
+    }
+
+    /// How many tokens of `answer` the brake lets through.
+    fn braked_at(answer: &[u32]) -> Option<usize> {
+        let mut repetition = Repetition::new();
+        answer
+            .iter()
+            .position(|&t| repetition.push(t))
+            .map(|at| at + 1)
+    }
+
+    #[test]
+    fn a_repeated_cycle_is_braked_once_long_enough() {
+        // A sentence of 60 tokens, some of them repeated inside it.
+        let cycle: Vec<u32> = (0..60)
+            .map(|i| if i % 9 == 0 { 7 } else { 100 + i })
+            .collect();
+        let mut answer: Vec<u32> = (1000..1040).collect();
+        answer.extend(cycle.iter().copied().cycle().take(4000));
+        assert_eq!(braked_at(&answer), Some(40 + LOOP_TOKENS));
+        assert_eq!(braked_at(&[5; 1000]), Some(LOOP_TOKENS));
+        // A long cycle needs its six times.
+        let long: Vec<u32> = (0..128).cycle().take(2000).collect();
+        assert_eq!(braked_at(&long), Some(LOOP_REPEATS * 128));
+    }
+
+    #[test]
+    fn legitimate_repetition_is_not_braked() {
+        // Rows of a table, items of a list, lines of code: the same frame
+        // around something that changes.
+        let rows: Vec<u32> = (0..300)
+            .flat_map(|row| [1, 2, 1000 + row, 2, 3, 2, 4])
+            .collect();
+        assert_eq!(braked_at(&rows), None);
+        // Identical rows, but not many tokens of them: an empty form.
+        let blank: Vec<u32> = [1, 2, 2, 2, 3].repeat(100);
+        assert_eq!(braked_at(&blank), None);
+        // Fewer than six copies of a block, however long.
+        let block: Vec<u32> = (0..120).collect();
+        assert_eq!(braked_at(&block.repeat(5)), None);
+    }
+
+    #[test]
+    fn a_loop_that_starts_amid_lookup_runs_ends_the_answer() {
+        // A lead-in, then a cycle of 8 tokens for ever.
+        fn rule(t: u32) -> u32 {
+            match t {
+                57 => 50,
+                t => t + 1,
+            }
+        }
+        let done = block_on(continue_pipelined_stream(
+            &mut ToyLm::new(rule),
+            &mut NoDraft,
+            &[1, 2, 3],
+            Reuse::default(),
+            4096,
+            Pace::Fixed(0),
+            crate::lookup::LOOKUP_MAX,
+            &[],
+            |_| {},
+        ))
+        .unwrap();
+        assert!(done.looped);
+        assert!(done.stats.looked_up > 0, "{:?}", done.stats);
+        // The lead-in (4..=49), then 512 tokens of the cycle.
+        assert_eq!(done.tokens.len(), 46 + LOOP_TOKENS);
+        let expected = block_on(generate(
+            &mut ToyLm::new(rule),
+            &[1, 2, 3],
+            done.tokens.len(),
+            &[],
+        ));
+        assert_eq!(done.tokens, expected.unwrap().0);
     }
 
     #[test]

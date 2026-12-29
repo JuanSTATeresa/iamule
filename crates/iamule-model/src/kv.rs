@@ -235,7 +235,7 @@ impl LayerKv {
 /// cannot roll back inside it). The worst case (lookup only, no draft:
 /// `LOOKUP_MAX + 1 = 16`) reaches 16 × ~2 MiB × 30 blocks ≈ 960 MiB; the
 /// practical window with the MTP draft (`max(k, lookup) + 1` ≤ 9) is ≤ 540 MiB.
-pub(crate) const MAX_MARKS: usize = 16;
+pub const MAX_MARKS: usize = 16;
 
 /// Substring shared by every "offset is beyond the last call" error and by
 /// the tests and the conversation's replay-from-zero retry that look for it,
@@ -255,6 +255,32 @@ pub(crate) struct Marks {
     pub(crate) pre_conv: Tensor,
     /// The convolution inputs of the call, `(l, channels)` f32.
     pub(crate) inputs: Tensor,
+}
+
+impl Marks {
+    /// The marks of this call and `newer`, the one that followed it, as one: the last
+    /// [`MAX_MARKS`] positions of both.
+    fn followed_by(self, newer: Marks) -> Result<Marks> {
+        // `newer.deltas[0]` is the last of these.
+        let mut deltas = self.deltas;
+        deltas.pop();
+        deltas.extend(newer.deltas);
+        let mut inputs = Tensor::cat(&[&self.inputs, &newer.inputs], 0)?;
+        let mut pre_conv = self.pre_conv;
+        let excess = (deltas.len() - 1).saturating_sub(MAX_MARKS);
+        if excess > 0 {
+            deltas.drain(..excess);
+            let history = pre_conv.dim(0)?;
+            let seen = Tensor::cat(&[&pre_conv, &inputs.narrow(0, 0, excess)?], 0)?;
+            pre_conv = seen.narrow(0, excess, history)?.contiguous()?;
+            inputs = inputs.narrow(0, excess, inputs.dim(0)? - excess)?;
+        }
+        Ok(Marks {
+            deltas,
+            pre_conv,
+            inputs: inputs.contiguous()?,
+        })
+    }
 }
 
 /// The inputs of the PLE convolution a conversation keeps (`qwen4exp`): the
@@ -354,8 +380,7 @@ impl Recurrent {
     /// Rolls back to `offset` positions. `offset` must be inside the last
     /// call (between the position it started at and its end): the marks
     /// restore `delta` to what it was just before `offset`, recompute `conv`
-    /// from the saved inputs, and are then dropped — the layer has no history
-    /// to roll back to again until the next call.
+    /// from the saved inputs. The marks up to `offset` stay.
     fn truncate(&mut self, offset: usize) -> Result<()> {
         if offset == self.len {
             // Nothing changes: keep the marks for a later rollback in the same
@@ -390,7 +415,17 @@ impl Recurrent {
         self.conv = seq
             .narrow(0, seq.dim(0)? - (kernel - 1), kernel - 1)?
             .contiguous()?;
+        let seen = seen.contiguous()?;
         self.len = offset;
+        if i > 0 {
+            let mut deltas = marks.deltas;
+            deltas.truncate(i + 1);
+            self.marks = Some(Marks {
+                deltas,
+                pre_conv: marks.pre_conv,
+                inputs: seen,
+            });
+        }
         Ok(())
     }
 }
@@ -683,6 +718,9 @@ pub struct KvCache {
     /// Short-convolution history of an Inkling slot: three rows, oldest first.
     /// `None` until that slot runs. Unused by every other architecture.
     pub(crate) conv: Vec<Option<Vec<f32>>>,
+    /// The oldest position a later call may go back to, however many calls from now:
+    /// set on a draft's cache (`GreedyLm::keep_from`).
+    keep_from: Option<usize>,
     ggml: Option<crate::ggml::trunk::Cache>,
     ggml_spec: Option<crate::ggml::trunk::Spec>,
 }
@@ -700,6 +738,7 @@ impl KvCache {
             layers: keyless.iter().map(|_| None).collect(),
             conv: keyless.iter().map(|_| None).collect(),
             keyless,
+            keep_from: None,
             ggml: None,
             ggml_spec: None,
         }
@@ -712,6 +751,7 @@ impl KvCache {
             layers: (0..layers).map(|_| None).collect(),
             keyless: vec![false; layers],
             conv: (0..layers).map(|_| None).collect(),
+            keep_from: None,
             ggml: None,
             ggml_spec: Some(spec),
         }
@@ -726,7 +766,51 @@ impl KvCache {
                 .context("this cache does not belong to a ggml trunk")?;
             self.ggml = Some(spec.cache()?);
         }
-        Ok(self.ggml.as_mut().expect("just created"))
+        let cache = self.ggml.as_mut().expect("just created");
+        cache.keep_from = self.keep_from;
+        Ok(cache)
+    }
+
+    pub(crate) fn keep_from(&mut self, position: usize) {
+        self.keep_from = Some(position);
+    }
+
+    /// Before a call at `offset` of a cache that keeps marks across calls: goes back to
+    /// it and takes each linear layer's marks, with where they end, for
+    /// [`Self::join_marks`] to put before those of the call. Nothing for another cache,
+    /// nor in ggml, whose trunk keeps its own.
+    pub(crate) fn hold_marks(&mut self, offset: usize) -> Result<Vec<Option<(usize, Marks)>>> {
+        if self.keep_from.is_none() || self.ggml_spec.is_some() {
+            return Ok(Vec::new());
+        }
+        self.truncate(offset)?;
+        Ok((self.layers.iter_mut())
+            .map(|layer| match layer {
+                // The PLE convolution keeps only its last call's rows.
+                Some(LayerState::Recurrent(state)) if state.ple.is_none() => {
+                    state.marks.take().map(|marks| (state.len, marks))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Joins the marks [`Self::hold_marks`] took with the ones of the call that followed.
+    /// A call too long to keep marks leaves none.
+    pub(crate) fn join_marks(&mut self, older: Vec<Option<(usize, Marks)>>) -> Result<()> {
+        for (layer, older) in self.layers.iter_mut().zip(older) {
+            if let (Some(LayerState::Recurrent(state)), Some((end, older))) = (layer, older)
+                && let Some(newer) = state.marks.take()
+            {
+                let follows = state.len + 1 == end + newer.deltas.len();
+                state.marks = Some(if follows {
+                    older.followed_by(newer)?
+                } else {
+                    newer
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Cached positions. All the layers a conversation goes through hold the
@@ -769,11 +853,26 @@ impl KvCache {
         )
     }
 
+    /// Of `bytes`, those of the fixed state of its recurrent layers, marks included.
+    pub fn state_bytes(&self) -> u64 {
+        if let Some(cache) = &self.ggml {
+            return cache.state_bytes();
+        }
+        (self.layers.iter().flatten())
+            .filter(|layer| matches!(layer, LayerState::Recurrent(_)))
+            .map(LayerState::bytes)
+            .sum()
+    }
+
     /// Whether each of `layers` (positions in the stage) holds at least
     /// `offset` positions: a call at `offset` can go on from them.
     pub fn reaches(&self, layers: std::ops::Range<usize>, offset: usize) -> bool {
         match &self.ggml {
-            Some(cache) => layers.end <= self.layers.len() && offset <= cache.len(),
+            Some(cache) => {
+                layers.end <= self.layers.len()
+                    && offset <= cache.len()
+                    && (offset == 0 || cache.covers(&layers))
+            }
             None => self.layers.get(layers.clone()).is_some_and(|run| {
                 run.iter()
                     .zip(&self.keyless[layers])

@@ -8,10 +8,11 @@
 //! and the reason is logged.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{debug, info, warn};
@@ -97,14 +98,278 @@ fn roots() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The files found not to be what their size suggested, one per line:
+/// `<size> <modified nanos> <sha256> <path>`.
+const REJECTED_FILE: &str = "gguf-rejected.txt";
+/// Held while a file is read to find out what it is: one reader in the whole PC.
+const REVIEW_LOCK: &str = "gguf-review.lock";
+
+/// The reading was stopped: it says nothing about the file.
+#[derive(Debug)]
+pub(crate) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the review was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Where local copies are looked for, taken in the caller's thread so that a
+/// background task can use it.
+#[derive(Debug, Clone)]
+pub(crate) struct Shelf {
+    pub roots: Vec<PathBuf>,
+    /// Where the rejected list and the lock live; without it, neither is used.
+    pub own: Option<PathBuf>,
+    /// Bytes hashed so far by everyone in this process.
+    pub done: Arc<AtomicU64>,
+}
+
+impl Shelf {
+    pub fn here() -> Self {
+        Self {
+            roots: roots(),
+            ..Self::nowhere()
+        }
+    }
+
+    /// The shelf of this PC with nowhere to look: to check a file already named.
+    fn nowhere() -> Self {
+        // Tests never touch the real configuration folder.
+        #[cfg(test)]
+        let (own, done) = (None, Arc::default());
+        #[cfg(not(test))]
+        let (own, done) = {
+            static DONE: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
+            (iamule_control::config_dir().ok(), DONE.clone())
+        };
+        Self {
+            roots: Vec::new(),
+            own,
+            done,
+        }
+    }
+
+    /// The first thing `visit` makes of the files of the size of `file`, each file
+    /// seen once, the roots in order.
+    fn walk<T>(
+        &self,
+        file: &ModelFile,
+        skip: Option<&Path>,
+        mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut seen = HashSet::new();
+        seen.extend(skip.and_then(|path| fs::canonicalize(path).ok()));
+        for root in &self.roots {
+            if let Some(found) = search(root, file, 0, &mut seen, &mut visit)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What it would take to have `file`, without reading anything: `None` if no
+    /// file here can be it, `Some(0)` if one is known to be, and otherwise the
+    /// bytes of the files that would have to be read.
+    pub fn look(&self, file: &ModelFile) -> Option<u64> {
+        let mut to_read = 0;
+        let known_here = self.walk(file, None, |path, meta| {
+            Ok(match known(path, meta, file, self) {
+                Some(true) => Some(()),
+                Some(false) => None,
+                None => {
+                    to_read += meta.len();
+                    None
+                }
+            })
+        });
+        match known_here {
+            Ok(Some(())) => Some(0),
+            _ => (to_read > 0).then_some(to_read),
+        }
+    }
+
+    /// Whether `take` accepts one of the files of the size of `file`.
+    pub fn any_of_size(&self, file: &ModelFile, mut take: impl FnMut(&Path) -> bool) -> bool {
+        let taken = self.walk(file, None, |path, _| Ok(take(path).then_some(())));
+        matches!(taken, Ok(Some(())))
+    }
+
+    /// The right to read a file, waited for until `cancel` is set; without a
+    /// place for the lock the file is read without it.
+    fn turn(&self, cancel: &AtomicBool) -> Result<Option<File>> {
+        let lock = self.own.as_deref().and_then(review_lock);
+        loop {
+            go_on(cancel)?;
+            match lock.as_ref().map(File::try_lock) {
+                Some(Err(TryLockError::WouldBlock)) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Some(Ok(())) => return Ok(lock),
+                // A file system without locks: as without the file.
+                None | Some(Err(TryLockError::Error(_))) => return Ok(None),
+            }
+        }
+    }
+
+    /// The SHA-256 the file at `path` was found to have, while it stays untouched.
+    fn rejected(&self, path: &Path, meta: &fs::Metadata) -> Option<String> {
+        let list = fs::read_to_string(self.own.as_ref()?.join(REJECTED_FILE)).ok()?;
+        let (size, nanos) = (meta.len(), modified_nanos(meta)?);
+        list.lines()
+            .filter_map(rejected_line)
+            .find(|line| line.path == path && line.size == size && line.nanos == nanos)
+            .map(|line| line.sha256.to_string())
+    }
+
+    /// Writes down that the file at `path` has `sha256`. Called with the turn held,
+    /// so there are no two writers. Best effort: without it the file is read again.
+    fn reject(&self, path: &Path, meta: &fs::Metadata, sha256: &str) {
+        let Some((own, nanos)) = self.own.as_ref().zip(modified_nanos(meta)) else {
+            return;
+        };
+        let list = own.join(REJECTED_FILE);
+        let old = fs::read_to_string(&list).unwrap_or_default();
+        let mut new: String = old
+            .lines()
+            .filter(|line| {
+                rejected_line(line).is_some_and(|line| line.path != path && line.path.exists())
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        new.push_str(&format!(
+            "{} {nanos} {sha256} {}\n",
+            meta.len(),
+            path.display()
+        ));
+        if let Err(e) = iamule_control::write_atomic(&list, &new) {
+            warn!(path = %list.display(), error = %e, "cannot note a rejected local GGUF");
+        }
+    }
+}
+
+struct Rejected<'a> {
+    size: u64,
+    nanos: u128,
+    sha256: &'a str,
+    /// Last in the line: it may hold spaces.
+    path: &'a Path,
+}
+
+fn rejected_line(line: &str) -> Option<Rejected<'_>> {
+    let mut fields = line.splitn(4, ' ');
+    Some(Rejected {
+        size: fields.next()?.parse().ok()?,
+        nanos: fields.next()?.parse().ok()?,
+        sha256: fields.next()?,
+        path: Path::new(fields.next()?),
+    })
+}
+
+/// The lock file of the reviews of this PC, in `own`, created if missing.
+pub(crate) fn review_lock(own: &Path) -> Option<File> {
+    fs::create_dir_all(own).ok()?;
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(own.join(REVIEW_LOCK))
+        .ok()
+}
+
+/// `Err(Stopped)` once `cancel` is set.
+pub(crate) fn go_on(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Stopped.into());
+    }
+    Ok(())
+}
+
 /// Searches for an exact copy of `file` and returns its canonical path. `skip`
 /// is a file already examined by the caller, so it is not hashed again.
 pub(crate) fn find(file: &ModelFile, skip: Option<&Path>) -> Option<PathBuf> {
-    let mut seen = HashSet::new();
-    seen.extend(skip.and_then(|path| fs::canonicalize(path).ok()));
-    roots()
-        .iter()
-        .find_map(|root| search(root, file, 0, &mut seen))
+    let shelf = Shelf::here();
+    find_on(&shelf, file, skip, &AtomicBool::new(false))
+        .ok()
+        .flatten()
+}
+
+/// [`find`] on `shelf`, stopping once `cancel` is set.
+pub(crate) fn find_on(
+    shelf: &Shelf,
+    file: &ModelFile,
+    skip: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>> {
+    shelf.walk(file, skip, |path, meta| {
+        match check(path, meta, file, shelf, cancel, |_| {}) {
+            Ok(exact) => Ok(exact.then(|| path.to_path_buf())),
+            Err(e) if e.is::<Stopped>() => Err(e),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e,
+                    "cannot hash a local GGUF of the expected size");
+                Ok(None)
+            }
+        }
+    })
+}
+
+/// Whether the file at `path`, of `file`'s size, is `file`. It is read only if neither
+/// its mark nor the rejected list tells, one file at a time in the whole PC.
+fn check(
+    path: &Path,
+    meta: &fs::Metadata,
+    file: &ModelFile,
+    shelf: &Shelf,
+    cancel: &AtomicBool,
+    mut on_read: impl FnMut(u64),
+) -> Result<bool> {
+    if let Some(known) = known(path, meta, file, shelf) {
+        return Ok(known);
+    }
+    let _turn = shelf.turn(cancel)?;
+    // Whoever had the turn may have read this very file.
+    if let Some(known) = known(path, meta, file, shelf) {
+        return Ok(known);
+    }
+    let mut read = 0;
+    let hash = models::sha256_hex_watched(path, |n| {
+        go_on(cancel)?;
+        read += n;
+        shelf.done.fetch_add(n, Ordering::Relaxed);
+        on_read(n);
+        Ok(())
+    })
+    .inspect_err(|_| {
+        // What was read and thrown away does not count.
+        shelf.done.fetch_sub(read, Ordering::Relaxed);
+    })?;
+    // Changed while it was read: the hash is of neither file.
+    let now = fs::metadata(path)?;
+    if now.len() != meta.len() || modified_nanos(&now) != modified_nanos(meta) {
+        return Ok(false);
+    }
+    if hash == file.sha256 {
+        info!(path = %path.display(), size = file.size, sha256 = %hash,
+            "found an exact local GGUF");
+        mark_verified(path, file);
+        return Ok(true);
+    }
+    info!(path = %path.display(), size = file.size, sha256 = %hash,
+        expected = %file.sha256, "rejected a local GGUF with a different hash");
+    shelf.reject(path, meta, &hash);
+    Ok(false)
+}
+
+/// What is known of the file without reading it.
+fn known(path: &Path, meta: &fs::Metadata, file: &ModelFile, shelf: &Shelf) -> Option<bool> {
+    if marked(path, meta, file) {
+        return Some(true);
+    }
+    // An entry with the very hash wanted proves nothing on its own: it is read.
+    (shelf.rejected(path, meta)? != file.sha256).then_some(false)
 }
 
 /// Like [`find`], but also walks `extra` and the dirs in `IAMULE_LOCAL_GGUF_DIRS`
@@ -119,9 +384,8 @@ pub(crate) fn find_with_extra(
     extra: &Path,
     skip: Option<&Path>,
 ) -> Option<PathBuf> {
-    let mut seen = HashSet::new();
-    seen.extend(skip.and_then(|path| fs::canonicalize(path).ok()));
-    let mut roots = roots();
+    let mut shelf = Shelf::here();
+    let roots = &mut shelf.roots;
     if let Ok(extra) = fs::canonicalize(extra)
         && !roots.contains(&extra)
     {
@@ -139,27 +403,29 @@ pub(crate) fn find_with_extra(
             }
         }
     }
-    roots
-        .iter()
-        .find_map(|root| search(root, file, 0, &mut seen))
+    find_on(&shelf, file, skip, &AtomicBool::new(false))
+        .ok()
+        .flatten()
 }
 
-/// Walks `dir` down to `MAX_DEPTH`. `seen` keeps the same path from being
-/// examined twice (Windows junctions, linked caches or overlapping roots).
-fn search(
+/// Walks `dir` down to `MAX_DEPTH`, giving `visit` the files of the size of `file`
+/// until it makes something of one. `seen` keeps the same path from being examined
+/// twice (Windows junctions, linked caches or overlapping roots).
+fn search<T>(
     dir: &Path,
     file: &ModelFile,
     depth: usize,
     seen: &mut HashSet<PathBuf>,
-) -> Option<PathBuf> {
+    visit: &mut impl FnMut(&Path, &fs::Metadata) -> Result<Option<T>>,
+) -> Result<Option<T>> {
     if depth > MAX_DEPTH {
-        return None;
+        return Ok(None);
     }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             debug!(path = %dir.display(), error = %e, "cannot list local GGUF root");
-            return None;
+            return Ok(None);
         }
     };
     for entry in entries.flatten() {
@@ -180,9 +446,9 @@ fn search(
                 continue;
             };
             if seen.insert(dir.clone())
-                && let Some(found) = search(&dir, file, depth + 1, seen)
+                && let Some(found) = search(&dir, file, depth + 1, seen, visit)?
             {
-                return Some(found);
+                return Ok(Some(found));
             }
             continue;
         }
@@ -204,21 +470,11 @@ fn search(
         if !seen.insert(path.clone()) {
             continue;
         }
-        match models::sha256_hex(&path) {
-            Ok(hash) if hash == file.sha256 => {
-                info!(path = %path.display(), size = file.size, sha256 = %hash,
-                    "found an exact local GGUF");
-                // Whoever uses the copy next asks `is_exact`: not hashed twice.
-                mark_verified(&path, file);
-                return Some(path);
-            }
-            Ok(hash) => info!(path = %path.display(), size = file.size, sha256 = %hash,
-                expected = %file.sha256, "rejected a local GGUF with a different hash"),
-            Err(e) => warn!(path = %path.display(), error = %e,
-                "cannot hash a local GGUF of the expected size"),
+        if let Some(found) = visit(&path, &meta)? {
+            return Ok(Some(found));
         }
     }
-    None
+    Ok(None)
 }
 
 /// A `.part` is a half-done download, never a usable copy. The extension is
@@ -256,10 +512,30 @@ fn verified_mark(path: &Path, meta: &fs::Metadata, file: &ModelFile) -> Option<(
     ))
 }
 
+/// The marks that could not be written (a read-only folder), for this process only:
+/// the path and what its mark would hold.
+static UNWRITTEN_MARKS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
+
+fn unwritten_marks() -> std::sync::MutexGuard<'static, HashSet<(PathBuf, String)>> {
+    UNWRITTEN_MARKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the file is marked as `file` and untouched since.
+fn marked(path: &Path, meta: &fs::Metadata, file: &ModelFile) -> bool {
+    let Some((mark, content)) = verified_mark(path, meta, file) else {
+        return false;
+    };
+    fs::read_to_string(mark).is_ok_and(|saved| saved == content)
+        || unwritten_marks().contains(&(path.to_path_buf(), content))
+}
+
 /// Removes the mark of `path`: its bytes were found not to be the verified ones
 /// (changed with the same size and modification time), so it is hashed again.
 pub(crate) fn forget_verified(path: &Path) {
     let _ = fs::remove_file(mark_path(path));
+    unwritten_marks().retain(|(marked, _)| marked != path);
 }
 
 /// Records that `path` was just verified as `file`, so `is_exact` need not hash
@@ -267,35 +543,57 @@ pub(crate) fn forget_verified(path: &Path) {
 pub(crate) fn mark_verified(path: &Path, file: &ModelFile) {
     if let Ok(meta) = fs::metadata(path)
         && let Some((mark, content)) = verified_mark(path, &meta, file)
+        && fs::write(mark, &content).is_err()
     {
-        let _ = fs::write(mark, content);
+        unwritten_marks().insert((path.to_path_buf(), content));
     }
+}
+
+/// Whether `path` carries the mark of `mark_verified` for `file` as it is now.
+/// Never hashes.
+pub(crate) fn is_marked(path: &Path, file: &ModelFile) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == file.size && marked(path, &meta, file))
 }
 
 /// Whether `path` is exactly `file`. The SHA-256 is computed only when the mark
 /// of `mark_verified` is missing or no longer matches size and modification time.
 pub(crate) fn is_exact(path: &Path, file: &ModelFile) -> bool {
+    exact_on(path, file, &Shelf::nowhere(), &AtomicBool::new(false)).unwrap_or(false)
+}
+
+/// [`is_exact`], counting what it reads on `shelf` and stopping once `cancel` is set.
+pub(crate) fn exact_on(
+    path: &Path,
+    file: &ModelFile,
+    shelf: &Shelf,
+    cancel: &AtomicBool,
+) -> Result<bool> {
     let Ok(meta) = fs::metadata(path) else {
-        return false;
+        return Ok(false);
     };
     if !meta.is_file() || meta.len() != file.size {
-        return false;
+        return Ok(false);
     }
-    let Some((mark, content)) = verified_mark(path, &meta, file) else {
-        return false;
-    };
-    if fs::read_to_string(&mark).is_ok_and(|saved| saved == content) {
-        return true;
+    // Asked often: the usual answer needs nothing but the mark.
+    if marked(path, &meta, file) {
+        return Ok(true);
+    }
+    // The search, and so the rejected list, names files by their canonical path.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(known) = known(path, &meta, file, shelf) {
+        return Ok(known);
     }
     info!(path = %path.display(), "verifying the model file once");
     crate::local_import::phase(crate::local_import::Phase::Verifying, meta.len());
-    if models::sha256_hex_counting(path, crate::local_import::advance)
-        .is_ok_and(|hash| hash == file.sha256)
-    {
-        mark_verified(path, file);
-        return true;
-    }
-    false
+    check(
+        path,
+        &meta,
+        file,
+        shelf,
+        cancel,
+        crate::local_import::advance,
+    )
 }
 
 /// Copies or links the exact copy to `dir/<name>` through a verified temporary
@@ -631,6 +929,161 @@ mod tests {
             (Purpose::Serving, "layers 0..1")
         );
         assert_eq!((row.state, row.done), (State::Done, row.total));
+    }
+
+    fn shelf(root: &Path, own: &Path) -> Shelf {
+        Shelf {
+            roots: vec![fs::canonicalize(root).unwrap()],
+            own: Some(own.to_path_buf()),
+            done: Arc::default(),
+        }
+    }
+
+    fn search_on(shelf: &Shelf, file: &ModelFile) -> Result<Option<PathBuf>> {
+        find_on(shelf, file, None, &AtomicBool::new(false))
+    }
+
+    /// Bytes of the files of the size of `file` that would have to be read.
+    fn to_read(shelf: &Shelf, file: &ModelFile) -> u64 {
+        shelf.look(file).unwrap_or(0)
+    }
+
+    fn read_so_far(shelf: &Shelf) -> u64 {
+        shelf.done.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_good_copy_is_read_once() {
+        let (bytes, hash) = sample();
+        let (library, own) = (library_with(&bytes), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let file = declared(&bytes, &hash);
+        assert_eq!(to_read(&shelf, &file), file.size);
+        let found = search_on(&shelf, &file).unwrap().unwrap();
+        assert_eq!(search_on(&shelf, &file).unwrap(), Some(found.clone()));
+        assert!(is_exact(&found, &file));
+        assert_eq!(read_so_far(&shelf), file.size);
+        assert_eq!(to_read(&shelf, &file), 0);
+    }
+
+    #[test]
+    fn a_different_copy_of_the_same_size_is_read_once_until_it_changes() {
+        let (bytes, hash) = sample();
+        let mut other = bytes.clone();
+        other[5] ^= 0xFF;
+        let (library, own) = (library_with(&other), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let file = declared(&bytes, &hash);
+        assert_eq!(search_on(&shelf, &file).unwrap(), None);
+        assert_eq!(search_on(&shelf, &file).unwrap(), None);
+        assert_eq!(read_so_far(&shelf), file.size, "remembered as another file");
+        assert_eq!(shelf.look(&file), None, "not a candidate any more");
+        // Replaced by the good one: another modification time, so it is read again.
+        let path = library.path().join("sha256-local");
+        fs::write(&path, &bytes).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(search_on(&shelf, &file).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_stopped_search_is_not_a_missing_copy() {
+        let (bytes, hash) = sample();
+        let (library, own) = (library_with(&bytes), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let file = declared(&bytes, &hash);
+        let stopped = find_on(&shelf, &file, None, &AtomicBool::new(true)).unwrap_err();
+        assert!(stopped.downcast_ref::<Stopped>().is_some());
+        assert_eq!(
+            read_so_far(&shelf),
+            0,
+            "what was read and thrown away does not count"
+        );
+        assert!(
+            search_on(&shelf, &file).unwrap().is_some(),
+            "nothing was written down"
+        );
+    }
+
+    #[test]
+    fn two_searches_at_once_read_the_file_once() {
+        let (bytes, hash) = sample();
+        let (library, own) = (library_with(&bytes), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let lock = review_lock(own.path()).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|threads| {
+            let searches: Vec<_> = (0..2)
+                .map(|_| threads.spawn(|| search_on(&shelf, &declared(&bytes, &hash)).unwrap()))
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(read_so_far(&shelf), 0, "both wait for the lock");
+            lock.unlock().unwrap();
+            for search in searches {
+                assert!(search.join().unwrap().is_some());
+            }
+        });
+        assert_eq!(read_so_far(&shelf), bytes.len() as u64);
+    }
+
+    #[test]
+    fn a_search_waiting_for_the_lock_can_be_stopped() {
+        let (bytes, hash) = sample();
+        let (library, own) = (library_with(&bytes), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let lock = review_lock(own.path()).unwrap();
+        lock.lock().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|threads| {
+            let (shelf, file, cancel) = (&shelf, declared(&bytes, &hash), &cancel);
+            let search = threads.spawn(move || find_on(shelf, &file, None, cancel));
+            cancel.store(true, Ordering::Relaxed);
+            assert!(search.join().unwrap().is_err());
+        });
+    }
+
+    #[test]
+    fn a_reading_stopped_halfway_leaves_nothing_behind() {
+        let bytes = vec![7u8; 3 << 20];
+        let hash = models::hex_of(Sha256::new().chain_update(&bytes));
+        let (dir, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let shelf = shelf(dir.path(), own.path());
+        let file = declared(&bytes, &hash);
+        let path = dir.path().join("model.gguf");
+        fs::write(&path, &bytes).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut blocks = 0;
+        let stopped = check(&path, &meta, &file, &shelf, &cancel, |_| {
+            blocks += 1;
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .unwrap_err();
+        assert!(stopped.is::<Stopped>());
+        assert_eq!(blocks, 1, "cut after the first block");
+        assert_eq!(read_so_far(&shelf), 0);
+        assert!(!marked(&path, &meta, &file));
+        assert_eq!(shelf.rejected(&path, &meta), None);
+    }
+
+    #[test]
+    fn a_rejected_file_is_not_read_again_under_another_spelling() {
+        let (bytes, hash) = sample();
+        let mut other = bytes.clone();
+        other[5] ^= 0xFF;
+        let (library, own) = (library_with(&other), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let file = declared(&bytes, &hash);
+        assert_eq!(search_on(&shelf, &file).unwrap(), None);
+        // Not canonical, unlike the paths the search finds.
+        let path = library.path().join("sha256-local");
+        assert!(!exact_on(&path, &file, &shelf, &AtomicBool::new(false)).unwrap());
+        assert_eq!(read_so_far(&shelf), file.size);
     }
 
     #[test]

@@ -236,6 +236,24 @@ fn q8(shape: &[usize], seed: usize) -> QTensor {
     QTensor::quantize(&t, GgmlDType::Q8_0).unwrap()
 }
 
+/// `synthetic_gguf`, its layers split between two GGUFs as a big model's are.
+pub fn split_gguf() -> [Vec<u8>; 2] {
+    let tensor = |name: &str, shape: &[usize], seed| (name.to_string(), q8(shape, seed));
+    let parts = [
+        vec![
+            tensor("token_embd.weight", &[16, 64], 1),
+            tensor("blk.0.attn_q.weight", &[8, 64], 10),
+        ],
+        vec![tensor("blk.1.attn_q.weight", &[8, 64], 11)],
+    ];
+    parts.map(|tensors| {
+        let refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        let mut buf = Cursor::new(Vec::new());
+        candle_core::quantized::gguf_file::write(&mut buf, &[], &refs).unwrap();
+        buf.into_inner()
+    })
+}
+
 /// A tiny MoE GGUF: ends, 2 layers of (trunk + 4 experts).
 pub fn synthetic_gguf() -> Vec<u8> {
     let mut v: Vec<(String, QTensor)> = vec![("token_embd.weight".into(), q8(&[16, 64], 1))];

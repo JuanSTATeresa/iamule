@@ -3,26 +3,109 @@
 //! they live in (inside `Replaying<RemoteTarget>`), and the draft's cache.
 //! The [`Pool`] chooses which conversation a request goes on.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use iamule_model::{
-    BEYOND_LAST_CALL, Continued, GenStats, GreedyLm, HiddenDraft, Pace, Reuse,
-    continue_hidden_stream, continue_pipelined_stream,
+    BEYOND_LAST_CALL, Continued, GenStats, GreedyLm, HiddenDraft, Pace, Reuse, align_to_media,
+    continue_hidden_stream, continue_pipelined_stream, is_media,
 };
+use iamule_net::PeerId;
+use tokenizers::Tokenizer;
 
+use crate::client::written_pieces;
 use crate::remote::{Rebuild, Recomputed, Replaying};
 
 /// Tokens a request must share with a conversation for it to go on there.
 pub const MIN_REUSE: usize = 32;
 /// Conversations a client remembers.
 pub const MAX_CONVERSATIONS: usize = 8;
+/// Conversations of this PC's a coordinator keeps whatever others do.
+const OWN_KEPT: usize = 4;
 /// Bytes of draft cache a client keeps across its conversations.
 pub const DRAFT_CACHE_BUDGET: u64 = 2 << 30;
 
 /// The length of the longest common prefix of `a` and `b`.
 pub fn common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// `tokens`, the tokenizing of `text`, rewritten to begin with as much of
+/// `held` (what a conversation's caches were built from) as spells exactly the
+/// start of `text`. Tokenizing an answer again need not give the tokens it was
+/// generated with. The ids of pictures must be the same ones: only the text
+/// between them is rewritten. `None` if that reuses nothing more than `tokens`
+/// does.
+fn go_on_from(tokenizer: &Tokenizer, text: &str, tokens: &[u32], held: &[u32]) -> Option<Vec<u32>> {
+    let text_run = |ids: &[u32]| ids.iter().position(|&id| is_media(id)).unwrap_or(ids.len());
+    // Without pictures a picture's mark in the text is only a character.
+    let pieces: Vec<Cow<str>> = if text_run(tokens) == tokens.len() {
+        vec![text.into()]
+    } else {
+        written_pieces(text).map(Cow::Owned).collect()
+    };
+    let mut new = Vec::with_capacity(tokens.len().max(held.len()));
+    let mut rest = tokens;
+    for piece in pieces {
+        let (canonical, after) = rest.split_at(text_run(rest));
+        // Past the first difference with `held` nothing more of it serves.
+        let kept = if held.starts_with(&new) {
+            &held[new.len()..]
+        } else {
+            &[]
+        };
+        let kept = &kept[..text_run(kept)];
+        match held_spelling(tokenizer, &piece, canonical, kept) {
+            Some(spelling) => new.extend(spelling),
+            None => new.extend_from_slice(canonical),
+        }
+        let ids = after.iter().take_while(|&&id| is_media(id)).count();
+        new.extend_from_slice(&after[..ids]);
+        rest = &after[ids..];
+    }
+    let common = common_prefix(&new, held);
+    (rest.is_empty() && common >= MIN_REUSE && common > common_prefix(tokens, held)).then_some(new)
+}
+
+/// The tokens of the text `piece`, `canonical` when tokenized, going on from the
+/// most of `held` that spells exactly its start, if that keeps more of `held`.
+fn held_spelling(
+    tokenizer: &Tokenizer,
+    piece: &str,
+    canonical: &[u32],
+    held: &[u32],
+) -> Option<Vec<u32>> {
+    let common = common_prefix(canonical, held);
+    if common == canonical.len() || common == held.len() {
+        return None;
+    }
+    let spelled = |ids: &[u32]| tokenizer.decode(ids, false).ok();
+    let all = spelled(held)?;
+    let shared = (all.bytes().zip(piece.bytes()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    // The most of `held` that spells no more than the two share.
+    let (mut low, mut high) = (common, held.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if spelled(&held[..mid])?.len() <= shared {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    // Back over a character cut in half: its bytes span a few tokens at most.
+    // Only the end tells: the text itself may hold the replacement character.
+    let (kept, start) = (common + 1..=low).rev().take(4).find_map(|n| {
+        spelled(&held[..n])
+            .filter(|s| !s.ends_with('\u{fffd}') && piece.starts_with(s.as_str()))
+            .map(|s| (n, s.len()))
+    })?;
+    let rest = crate::client::tokenize(tokenizer, &piece[start..]).ok()?;
+    let new = [&held[..kept], &rest].concat();
+    (spelled(&new)? == piece).then_some(new)
 }
 
 /// What proposes the tokens a conversation's target checks, and where the
@@ -148,6 +231,8 @@ pub struct Turn {
     pub rebuilds: usize,
     /// Why the prompt was computed in full; `None` if the nodes held part of it.
     pub recomputed: Option<Recomputed>,
+    /// The answer was stopped because it was repeating itself.
+    pub looped: bool,
 }
 
 impl<T: Rebuild, D: Draft> Conversation<T, D> {
@@ -270,7 +355,17 @@ impl<T: Rebuild, D: Draft> Conversation<T, D> {
     ) -> Result<Turn> {
         self.target.inner.announce(prompt.len() + max_new);
         let common = common_prefix(prompt, &self.tokens);
-        let reuse = self.draft.reuse(common, self.held, prompt.len());
+        let mut reuse = self.draft.reuse(common, self.held, prompt.len());
+        // Further back than the target's state goes: start over, without asking
+        // it for what it would refuse.
+        let cannot_rewind = reuse.target > 0 && reuse.target < self.target.floor();
+        if cannot_rewind {
+            reuse.target = 0;
+        }
+        // Never up to the middle of a picture: ids alike by chance would take
+        // the rows of another.
+        reuse.target = align_to_media(prompt, reuse.target);
+        reuse.draft = align_to_media(prompt, reuse.draft);
         self.target.assume(&prompt[..reuse.target]);
         let rebuilds = self.target.rebuilds;
         let done = self
@@ -295,6 +390,8 @@ impl<T: Rebuild, D: Draft> Conversation<T, D> {
         let rebuilds = self.target.rebuilds - rebuilds;
         let recomputed = if rebuilds > 0 {
             self.target.cause
+        } else if cannot_rewind {
+            Some(Recomputed::CannotRewind)
         } else if reuse.target == 0 {
             Some(Recomputed::NotHeld)
         } else {
@@ -306,12 +403,24 @@ impl<T: Rebuild, D: Draft> Conversation<T, D> {
             reused: if rebuilds == 0 { reuse.target } else { 0 },
             rebuilds,
             recomputed,
+            looped: done.looped,
         })
     }
 }
 
+/// Whose question a conversation is, and the session it keeps on the nodes.
+/// A coordinator passes the asking PC and the id the client chose; a client
+/// answering here is its own asker and starts a session of its own. Its caches
+/// serve no one else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Origin {
+    pub asker: PeerId,
+    pub session: Option<u64>,
+}
+
 /// What the [`Pool`] needs to know of a conversation.
 pub trait Live {
+    fn owner(&self) -> Origin;
     fn tokens(&self) -> &[u32];
     /// Where the text of its last request's last message begins.
     fn last_message(&self) -> usize;
@@ -322,11 +431,17 @@ pub trait Live {
 /// The conversations of a client not in use right now, the most recent last.
 pub struct Pool<C> {
     live: Vec<C>,
+    /// The askers on this PC, on a node that coordinates: others' conversations
+    /// go before theirs.
+    own: HashSet<PeerId>,
 }
 
 impl<C: Live> Pool<C> {
     pub fn new() -> Self {
-        Self { live: Vec::new() }
+        Self {
+            live: Vec::new(),
+            own: HashSet::new(),
+        }
     }
 
     /// The conversation `prompt` goes on, taken out of the pool: the one
@@ -336,22 +451,47 @@ impl<C: Live> Pool<C> {
     /// (an answer regenerated, the last message edited). Departing earlier
     /// means another conversation with the same beginning, such as a second
     /// window of the same agent: taking it would throw that one's cache away.
-    pub fn take(&mut self, prompt: &[u32]) -> Option<C> {
-        let best = self.best(prompt)?;
+    pub fn take(&mut self, owner: Origin, prompt: &[u32]) -> Option<C> {
+        let best = self.best(owner, prompt)?;
         Some(self.live.remove(best))
     }
 
+    /// `tokens`, the tokenizing of `text`, as the tokens a conversation of
+    /// `owner` holds spell it ([`go_on_from`]), if that shares more with one.
+    pub fn align(
+        &self,
+        owner: Origin,
+        tokenizer: &Tokenizer,
+        text: &str,
+        tokens: &[u32],
+    ) -> Option<Vec<u32>> {
+        let own: Vec<&C> = (self.live.iter()).filter(|c| c.owner() == owner).collect();
+        let canonical = own
+            .iter()
+            .map(|c| common_prefix(tokens, c.tokens()))
+            .max()?;
+        own.iter()
+            .filter_map(|c| {
+                let new = go_on_from(tokenizer, text, tokens, c.tokens())?;
+                Some((common_prefix(&new, c.tokens()), new))
+            })
+            .max_by_key(|(common, _)| *common)
+            .filter(|(common, _)| *common > canonical)
+            .map(|(_, new)| new)
+    }
+
     /// Whether `prompt` goes on a conversation of the pool, as [`Pool::take`] sees it.
-    pub fn goes_on(&self, prompt: &[u32]) -> bool {
-        self.best(prompt).is_some()
+    pub fn goes_on(&self, owner: Origin, prompt: &[u32]) -> bool {
+        self.best(owner, prompt).is_some()
     }
 
     /// The index of the conversation [`Pool::take`] takes for `prompt`.
-    fn best(&self, prompt: &[u32]) -> Option<usize> {
+    fn best(&self, owner: Origin, prompt: &[u32]) -> Option<usize> {
         let best = self
             .live
             .iter()
             .enumerate()
+            .filter(|(_, c)| c.owner() == owner)
             .filter_map(|(i, c)| {
                 let common = common_prefix(prompt, c.tokens());
                 let goes_on = common + 1 >= c.tokens().len() || common > c.last_message();
@@ -363,14 +503,22 @@ impl<C: Live> Pool<C> {
 
     /// Keeps `conversation` as the most recent, then forgets the least recent
     /// beyond [`MAX_CONVERSATIONS`] or [`DRAFT_CACHE_BUDGET`], never the one
-    /// just kept.
+    /// just kept. The last [`OWN_KEPT`] of this PC's ([`Pool::mark_own`]) stay
+    /// whatever others keep, even if that is the one just kept.
     pub fn put(&mut self, conversation: C) {
         self.live.push(conversation);
         while self.live.len() > 1
             && (self.live.len() > MAX_CONVERSATIONS || self.bytes() > DRAFT_CACHE_BUDGET)
         {
-            self.live.remove(0);
+            let own = self.live.iter().filter(|c| self.is_own(c)).count();
+            let oldest = (self.live.iter()).position(|c| !self.is_own(c) || own > OWN_KEPT);
+            self.live.remove(oldest.unwrap_or(0));
         }
+    }
+
+    #[cfg(test)]
+    pub fn any(&self, of: impl Fn(&C) -> bool) -> bool {
+        self.live.iter().any(of)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -380,6 +528,23 @@ impl<C: Live> Pool<C> {
     /// Memory its conversations hold on this machine.
     pub fn bytes(&self) -> u64 {
         self.live.iter().map(Live::bytes).sum()
+    }
+
+    /// `asker` runs on this PC.
+    pub(crate) fn mark_own(&mut self, asker: PeerId) {
+        self.own.insert(asker);
+    }
+
+    fn is_own(&self, conversation: &C) -> bool {
+        self.own.contains(&conversation.owner().asker)
+    }
+
+    /// Forgets the conversations not of this PC's; answers the memory they held.
+    pub(crate) fn forget_strangers(&mut self) -> u64 {
+        let before = self.bytes();
+        let own = &self.own;
+        self.live.retain(|c| own.contains(&c.owner().asker));
+        before - self.bytes()
     }
 
     /// Forgets every conversation; answers the memory they held.
@@ -393,6 +558,48 @@ impl<C: Live> Pool<C> {
     pub fn len(&self) -> usize {
         self.live.len()
     }
+}
+
+#[cfg(test)]
+/// A tokenizer where "ab" is one token, though an answer may spell it as two.
+pub fn merging_tokenizer() -> Tokenizer {
+    let mark = |id: u32, content: &str| {
+        serde_json::json!({
+            "id": id, "content": content, "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false,
+        })
+    };
+    let json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [mark(8, "<|vision_start|>"), mark(9, "<|vision_end|>")],
+        "normalizer": null,
+        // Bytes as characters, as the decoder reads them.
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false,
+        },
+        "post_processor": null,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false,
+        },
+        "model": {
+            "type": "BPE",
+            // The last three are the bytes of the replacement character.
+            "vocab": {
+                "a": 0, "b": 1, "c": 2, "d": 3, "ab": 4, "ï": 5, "¿": 6, "½": 7,
+                "<|vision_start|>": 8, "<|vision_end|>": 9,
+            },
+            "merges": ["a b"],
+        },
+    });
+    Tokenizer::from_bytes(json.to_string()).expect("a BPE tokenizer")
 }
 
 #[cfg(test)]
@@ -455,6 +662,44 @@ mod tests {
         assert_eq!(second.rebuilds, 0);
         assert_eq!(c.tokens(), next(&prompt2, &second.tokens, &[]));
         assert_eq!(c.last_message(), prompt2.len() - 3);
+    }
+
+    /// 40 tokens of text, the 6 ids of a picture and 3 more of text.
+    fn asking_about(picture: &[u32; 6]) -> Vec<u32> {
+        (1..=40).chain(*picture).chain([50, 51, 52]).collect()
+    }
+
+    fn ids(low: [u32; 6]) -> [u32; 6] {
+        low.map(|id| id | 1 << 31)
+    }
+
+    #[test]
+    fn another_picture_of_the_same_size_is_computed_again() {
+        let mut c = conversation();
+        turn(&mut c, &asking_about(&ids([1, 2, 3, 4, 5, 6])));
+        let other = asking_about(&ids([11, 12, 13, 14, 15, 16]));
+        let second = turn(&mut c, &other);
+        assert_eq!(second.reused, 40);
+        assert_eq!(second.tokens, fresh(&other));
+    }
+
+    #[test]
+    fn ids_that_match_by_chance_do_not_reuse_part_of_a_picture() {
+        let mut c = conversation();
+        turn(&mut c, &asking_about(&ids([1, 2, 3, 4, 5, 6])));
+        let other = asking_about(&ids([1, 2, 13, 14, 15, 16]));
+        let second = turn(&mut c, &other);
+        assert_eq!(second.reused, 40);
+        assert_eq!(second.tokens, fresh(&other));
+    }
+
+    #[test]
+    fn the_same_picture_goes_on_where_it_was() {
+        let mut c = conversation();
+        let prompt1 = asking_about(&ids([1, 2, 3, 4, 5, 6]));
+        let first = turn(&mut c, &prompt1);
+        let prompt2 = next(&prompt1, &first.tokens, &[60, 61, 62]);
+        assert!(turn(&mut c, &prompt2).reused >= prompt1.len());
     }
 
     #[test]
@@ -665,6 +910,128 @@ mod tests {
         assert_draft_holds(&c);
     }
 
+    /// A [`SumLm`] with a fixed state, which cannot drop a position (Mamba2).
+    struct NoRewind(SumLm);
+
+    impl GreedyLm for NoRewind {
+        async fn argmax(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
+            anyhow::ensure!(
+                offset == 0 || offset == self.0.cache.len(),
+                "offset {offset} is {BEYOND_LAST_CALL}"
+            );
+            self.0.argmax(tokens, offset).await
+        }
+    }
+
+    impl Rebuild for NoRewind {
+        async fn rebuild(&mut self, _attempt: usize, _why: Recomputed) -> Result<()> {
+            panic!("nothing to rebuild: the target was never asked to go back");
+        }
+
+        fn rewind_window(&self) -> Option<usize> {
+            Some(0)
+        }
+    }
+
+    #[test]
+    fn a_target_that_cannot_go_back_starts_over_without_being_asked_to() {
+        let mut c = Conversation::new(NoRewind(SumLm::new(false, 0)), SumLm::new(true, 0));
+        let prompt1: Vec<u32> = (1..=40).collect();
+        let first = block_on(c.turn(&prompt1, 37, 10, Pace::Fixed(0), 0, &[], |_| {})).unwrap();
+        let prompt2 = next(&prompt1, &first.tokens[..3], &[50, 51]);
+        let second = block_on(c.turn(&prompt2, 43, 10, Pace::Fixed(0), 0, &[], |_| {})).unwrap();
+        assert_eq!(second.tokens, fresh(&prompt2));
+        assert_eq!((second.reused, second.rebuilds), (0, 0));
+        assert_eq!(second.recomputed, Some(Recomputed::CannotRewind));
+    }
+
+    #[test]
+    fn the_same_text_goes_on_from_the_tokens_it_was_generated_with() {
+        let tokenizer = merging_tokenizer();
+        let owner = me();
+        // Generated as "a", "b": tokenizing the text again merges them.
+        let held: Vec<u32> = [vec![2; 40], vec![0, 1, 3, 3]].concat();
+        let text = "c".repeat(40) + "abddcc";
+        let prompt = crate::client::tokenize(&tokenizer, &text).unwrap();
+        assert_eq!(common_prefix(&prompt, &held), 40);
+        let mut pool = Pool::new();
+        pool.put(Fake {
+            tokens: held.clone(),
+            last_message: 0,
+            bytes: 0,
+            asker: None,
+        });
+        let aligned = pool.align(owner, &tokenizer, &text, &prompt).unwrap();
+        assert_eq!(aligned, [held, vec![2, 2]].concat());
+        // Another text is read again.
+        let other = "c".repeat(40) + "addd";
+        let prompt = crate::client::tokenize(&tokenizer, &other).unwrap();
+        let aligned = pool.align(owner, &tokenizer, &other, &prompt);
+        assert_eq!(aligned, None);
+    }
+
+    #[test]
+    fn a_replacement_character_in_the_text_does_not_lose_the_held_tokens() {
+        // "\u{fffd}" as a badly encoded file pasted in the conversation gives it.
+        let held: Vec<u32> = [vec![5, 6, 7], vec![2; 40], vec![0, 1, 3, 3]].concat();
+        let text = "\u{fffd}".to_owned() + &"c".repeat(40) + "abddcc";
+        let prompt = crate::client::tokenize(&merging_tokenizer(), &text).unwrap();
+        let aligned = go_on_from(&merging_tokenizer(), &text, &prompt, &held);
+        assert_eq!(aligned, Some([held, vec![2, 2]].concat()));
+    }
+
+    /// The ids of a picture of 3 rows.
+    fn seen(picture: u32) -> Vec<u32> {
+        (0..3).map(|row| (1 << 31) | (picture * 10 + row)).collect()
+    }
+
+    /// A question about picture 1 answered "ab" as two tokens, which the text
+    /// tokenized again merges.
+    fn after_a_picture() -> Vec<u32> {
+        let question = [vec![2; 40], vec![8], seen(1), vec![9, 3]].concat();
+        [question, vec![0, 1, 3]].concat()
+    }
+
+    fn going_on_after_a_picture(text: &str, tokens: &[u32]) -> Option<Vec<u32>> {
+        go_on_from(&merging_tokenizer(), text, tokens, &after_a_picture())
+    }
+
+    /// The text of [`after_a_picture`] and `more`, and its tokens with `pictures`.
+    fn asking_again(more: &str, pictures: &[u32]) -> (String, Vec<u32>) {
+        let text = "c".repeat(40) + "\u{fdd0}dabd" + more;
+        let mut pictures = pictures.iter();
+        let tokens = written_pieces(&text)
+            .enumerate()
+            .flat_map(|(i, piece)| {
+                let before = (i > 0).then(|| seen(*pictures.next().unwrap()));
+                let text = crate::client::tokenize(&merging_tokenizer(), &piece).unwrap();
+                before.into_iter().flatten().chain(text).collect::<Vec<_>>()
+            })
+            .collect();
+        (text, tokens)
+    }
+
+    #[test]
+    fn an_answer_after_a_picture_goes_on_from_the_tokens_it_was_generated_with() {
+        let (text, tokens) = asking_again("cc", &[1]);
+        let new = going_on_after_a_picture(&text, &tokens).unwrap();
+        assert_eq!(new, [after_a_picture(), vec![2, 2]].concat());
+    }
+
+    #[test]
+    fn another_picture_in_the_same_place_reuses_nothing_after_it() {
+        let (text, tokens) = asking_again("cc", &[2]);
+        assert_eq!(going_on_after_a_picture(&text, &tokens), None);
+    }
+
+    #[test]
+    fn a_new_picture_at_the_end_keeps_the_earlier_answer() {
+        let (text, tokens) = asking_again("cc\u{fdd0}d", &[1, 3]);
+        let new = going_on_after_a_picture(&text, &tokens).unwrap();
+        let more = [after_a_picture(), vec![2, 2, 8], seen(3), vec![9, 3]].concat();
+        assert_eq!(new, more);
+    }
+
     /// [`SumLm`] answers it first with 14: the conversation then ends in
     /// [1, 2, 14], which it began with, so a lookup proposes at once.
     const LOOPING: [u32; 6] = [1, 2, 14, 10, 1, 2];
@@ -722,9 +1089,25 @@ mod tests {
         tokens: Vec<u32>,
         last_message: usize,
         bytes: u64,
+        /// `None`: [`me`].
+        asker: Option<PeerId>,
+    }
+
+    /// Whose every [`Fake`] conversation is, unless it says otherwise.
+    fn me() -> Origin {
+        Origin {
+            asker: PeerId::from_bytes(&[0, 2, 1, 1]).unwrap(),
+            session: None,
+        }
     }
 
     impl Live for Fake {
+        fn owner(&self) -> Origin {
+            Origin {
+                asker: self.asker.unwrap_or(me().asker),
+                session: None,
+            }
+        }
         fn tokens(&self) -> &[u32] {
             &self.tokens
         }
@@ -741,7 +1124,36 @@ mod tests {
             tokens,
             last_message,
             bytes: 1,
+            asker: None,
         }
+    }
+
+    /// One of a PC that is not this one.
+    fn of_stranger(tokens: Vec<u32>, bytes: u64) -> Fake {
+        Fake {
+            bytes,
+            asker: Some(PeerId::random()),
+            ..fake(tokens, 0)
+        }
+    }
+
+    #[test]
+    fn strangers_do_not_make_the_pool_forget_this_pc() {
+        let mine = run(1, 100);
+        let mut pool = Pool::new();
+        pool.mark_own(me().asker);
+        pool.put(fake(mine.clone(), 0));
+        for i in 0..MAX_CONVERSATIONS as u32 {
+            pool.put(of_stranger(run(1000 * (i + 1), 100), 1));
+        }
+        assert_eq!(pool.len(), MAX_CONVERSATIONS);
+        assert!(pool.goes_on(me(), &mine), "the count");
+        pool.put(of_stranger(run(5, 100), DRAFT_CACHE_BUDGET + 1));
+        assert!(pool.goes_on(me(), &mine), "the bytes");
+        assert_eq!(pool.len(), 1, "the big one went");
+        pool.put(of_stranger(run(9000, 100), 7));
+        assert_eq!(pool.forget_strangers(), 7);
+        assert!(pool.goes_on(me(), &mine), "no room");
     }
 
     fn run(from: u32, len: usize) -> Vec<u32> {
@@ -754,13 +1166,13 @@ mod tests {
         let base = run(1, 100);
         pool.put(fake(next(&base[..50], &run(500, 20), &[]), 0));
         pool.put(fake(next(&base[..80], &run(600, 20), &[]), 0));
-        let got = pool.take(&base).unwrap();
+        let got = pool.take(me(), &base).unwrap();
         assert_eq!(common_prefix(&got.tokens, &base), 80);
         // On a tie, the one used last.
         let mut pool = Pool::new();
         pool.put(fake(next(&base[..60], &[1], &[]), 0));
         pool.put(fake(next(&base[..60], &[2], &[]), 0));
-        assert_eq!(pool.take(&base).unwrap().tokens[60], 2);
+        assert_eq!(pool.take(me(), &base).unwrap().tokens[60], 2);
     }
 
     #[test]
@@ -768,7 +1180,7 @@ mod tests {
         let mut pool = Pool::new();
         let base = run(1, 100);
         pool.put(fake(next(&base[..MIN_REUSE - 1], &[7, 7], &[]), 0));
-        assert!(pool.take(&base).is_none());
+        assert!(pool.take(me(), &base).is_none());
         assert_eq!(pool.len(), 1);
     }
 
@@ -781,10 +1193,10 @@ mod tests {
         pool.put(fake(a.clone(), 130));
         // Window B starts: same system prompt, its own first message.
         let b = next(&system, &run(400, 10), &[]);
-        assert!(pool.take(&b).is_none());
+        assert!(pool.take(me(), &b).is_none());
         // A goes on with its own conversation.
         let next_a = next(&a, &run(500, 5), &[]);
-        assert_eq!(pool.take(&next_a).unwrap().tokens, a);
+        assert_eq!(pool.take(me(), &next_a).unwrap().tokens, a);
     }
 
     #[test]
@@ -797,7 +1209,7 @@ mod tests {
         pool.put(fake(a.clone(), system.len() + header.len()));
         // Window B: the same system prompt and header, its own first message.
         let b = next(&system, &header, &run(400, 10));
-        assert!(pool.take(&b).is_none());
+        assert!(pool.take(me(), &b).is_none());
         assert_eq!(pool.len(), 1);
     }
 
@@ -809,7 +1221,7 @@ mod tests {
         pool.put(fake(next(&prompt, &run(500, 10), &[]), 102));
         // Edited from its fourth token on.
         let edited = next(&prompt[..105], &[7, 7, 7], &[]);
-        assert!(pool.take(&edited).is_some());
+        assert!(pool.take(me(), &edited).is_some());
     }
 
     #[test]
@@ -818,8 +1230,8 @@ mod tests {
         let tokens = run(1, 64);
         pool.put(fake(tokens.clone(), 0));
         let prompt = next(&tokens, &[9], &[]);
-        assert!(pool.take(&prompt).is_some());
-        assert!(pool.take(&prompt).is_none());
+        assert!(pool.take(me(), &prompt).is_some());
+        assert!(pool.take(me(), &prompt).is_none());
     }
 
     #[test]
@@ -829,8 +1241,11 @@ mod tests {
             pool.put(fake(run(1000 * (i + 1), 64), 0));
         }
         assert_eq!(pool.len(), MAX_CONVERSATIONS);
-        assert!(pool.take(&run(1000, 64)).is_none(), "the first one went");
-        assert!(pool.take(&run(2000, 64)).is_some());
+        assert!(
+            pool.take(me(), &run(1000, 64)).is_none(),
+            "the first one went"
+        );
+        assert!(pool.take(me(), &run(2000, 64)).is_some());
         // One alone above the budget stays: it is the one just put.
         let mut pool = Pool::new();
         pool.put(fake(run(1, 64), 0));
@@ -838,8 +1253,9 @@ mod tests {
             tokens: run(5000, 64),
             last_message: 0,
             bytes: DRAFT_CACHE_BUDGET + 1,
+            asker: None,
         });
         assert_eq!(pool.len(), 1);
-        assert!(pool.take(&run(5000, 64)).is_some());
+        assert!(pool.take(me(), &run(5000, 64)).is_some());
     }
 }

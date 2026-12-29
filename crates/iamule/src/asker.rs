@@ -25,32 +25,73 @@
 //! - **Its share**: [`MAX_PARALLEL`] questions asked at once, the share of one
 //!   PC on a coordinator; the others wait their turn here.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
+use iamule_control::CHANGING_MODELS;
 use iamule_model::GenStats;
 use iamule_net::{
     ChatChunk, ChatErrorKind, ChatMessage, ChatRequest, FinishReason, NodeConfig, NodeHandle,
-    PeerId,
+    NotSent, PeerId,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::chain::{ChainFinder, Cooling, POLL, Uncovered};
 use crate::client::{
-    ChatClient, Completion, ContextTooLong, DISCOVERY, Downloads, MAX_PARALLEL, Message, SETTLE,
-    join_as_client,
+    ChatClient, Completion, ContextTooLong, DEFAULT_MAX_TOKENS, DISCOVERY, Downloads, MAX_PARALLEL,
+    Message, SETTLE, join_as_client,
 };
 use crate::follow::NetworkModel;
 use crate::ladder::Ladder;
 use crate::models::ModelId;
 use crate::node::lock;
-use crate::peers::PeerTable;
+use crate::peers::{PeerTable, own_gpu_node};
+use crate::preference::{Arrival, Draw, Preference, Speed, Tier};
 use crate::remote::NoRoom;
 
+/// Makes of a conversation's id another for each peer that hears it, so that
+/// two of them cannot tell they serve one chat, nor when it was started (the
+/// app's ids are times). The same peer hears the same id on every turn, for as
+/// long as this lives.
+pub(crate) struct Aliases([u8; 32]);
+
+impl Aliases {
+    pub(crate) fn new() -> Self {
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).expect("the system's random source works");
+        Self(secret)
+    }
+
+    /// The id `peer` knows conversation `id` by.
+    pub(crate) fn of(&self, peer: &PeerId, id: u64) -> u64 {
+        let digest = Sha256::new()
+            .chain_update(self.0)
+            .chain_update(peer.to_bytes())
+            .chain_update(id.to_le_bytes())
+            .finalize();
+        u64::from_le_bytes(digest[..8].try_into().expect("8 of 32 bytes"))
+    }
+}
+
+/// The most a coordinator's answer comes to: this many bytes per token asked for,
+/// far above what tokens take, and a margin for notes. A chunk counts at least
+/// [`CHUNK_COST`], so empty ones end too.
+const MOST_BYTES_PER_TOKEN: usize = 64;
+const ANSWER_MARGIN: usize = 64 << 10;
+const CHUNK_COST: usize = 16;
+/// The longest answer there is room to count for, whatever was asked.
+const MOST_ASKED: usize = 1 << 18;
+/// How long a question waits for the coordinators that are changing models: what they
+/// give their answers under way, and a little more.
+const CHANGING_PATIENCE: Duration = Duration::from_secs(150);
 /// How long to wait before asking again when every coordinator was busy, each
 /// time; past the last, the question fails.
 const BUSY_WAITS: [Duration; 4] = [
@@ -98,8 +139,9 @@ pub struct Question<'a> {
     pub max_tokens: Option<usize>,
     /// Texts the answer is cut at, the first that comes.
     pub stop: &'a [String],
-    /// The id this conversation keeps on the nodes, so later turns go on from
-    /// the caches of this one. `None` when the client has no id to give.
+    /// The id of this conversation on this PC, so later turns go on from the
+    /// caches of this one: each coordinator hears another made of it
+    /// ([`Aliases`]). `None` when the client has no id to give.
     pub conversation: Option<u64>,
 }
 
@@ -136,6 +178,29 @@ impl std::fmt::Display for NoCoordinator {
 
 impl std::error::Error for NoCoordinator {}
 
+/// No connected node reads images for the model; what each one tried said.
+#[derive(Debug)]
+pub struct NobodySees {
+    pub model: ModelId,
+    pub failures: Vec<String>,
+}
+
+impl std::fmt::Display for NobodySees {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no connected node can read images for {} right now",
+            self.model
+        )?;
+        if !self.failures.is_empty() {
+            write!(f, " ({})", self.failures.join("; "))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NobodySees {}
+
 /// A question no node could take as it is: past the protocol's limits.
 #[derive(Debug)]
 pub struct BadQuestion(pub String);
@@ -158,25 +223,25 @@ pub struct Answered {
 
 /// How asking one coordinator ended.
 enum Outcome {
-    Done(Answered),
+    /// Answered, and the speed its answer showed, if long enough to tell.
+    Done(Box<Answered>, Option<Speed>),
     /// The conversation does not fit: no other node would take it either.
     TooLong(ContextTooLong),
-    /// It has no turn free now.
+    /// An image of it cannot be read: no other node would read it either.
+    BadImage(String),
+    /// It has no turn free now, or is changing models.
     Busy(String),
     /// A node of its chain had no room for the conversation: another
     /// coordinator, with another chain, may.
     NoRoom(NoRoom),
-    /// Its own PC has no memory to coordinate: no fault of the conversation, nor
-    /// of the node.
+    /// Its own PC has no memory to coordinate, or cannot read images: no fault
+    /// of the conversation, nor of the node.
     Unable(String),
     /// It waited for the nodes to cover the model and gave up: another coordinator,
     /// which reaches other nodes, may still cover it.
     Uncovered(String),
     /// It refused or failed, `said` text first.
-    Failed {
-        said: bool,
-        why: String,
-    },
+    Failed { said: bool, why: String },
 }
 
 pub struct Asker {
@@ -197,6 +262,14 @@ pub struct Asker {
     unreachable: Cooling,
     /// How long it waits each time every coordinator was busy.
     busy_waits: &'static [Duration],
+    /// The ids coordinators know conversations by.
+    aliases: Aliases,
+    /// Which coordinator to ask first.
+    preference: Preference,
+    /// The status file of the node on this PC, to know what it runs on its GPU.
+    node_status: Option<PathBuf>,
+    /// How long a coordinator changing models is waited for.
+    changing_patience: Duration,
     /// The client of before, made the first time no node coordinates. Made
     /// again if the panel changes the model, so it follows the choice.
     local: Mutex<Option<(Option<ModelId>, Arc<ChatClient>)>>,
@@ -257,8 +330,49 @@ impl Asker {
             discovering: Instant::now() + DISCOVERY,
             unreachable: Cooling::default(),
             busy_waits: &BUSY_WAITS,
+            aliases: Aliases::new(),
+            preference: Preference::default(),
+            node_status: None,
+            changing_patience: CHANGING_PATIENCE,
             local: Mutex::new(None),
         }
+    }
+
+    /// The same, asking first the node on this PC (the one whose status file
+    /// is `status`) when it has the whole model on its GPU.
+    pub(crate) fn on_node(self, status: &Path) -> Self {
+        Self {
+            node_status: Some(status.to_path_buf()),
+            ..self
+        }
+    }
+
+    /// `candidates`, coordinators of `model` as `finder` sees them, in the order
+    /// to ask them ([`Preference::order`]).
+    fn ordered(
+        &self,
+        model: ModelId,
+        finder: &ChainFinder,
+        candidates: &[(PeerId, Tier)],
+        draw: Draw,
+    ) -> Vec<PeerId> {
+        let own = self.node_status.as_deref().and_then(own_gpu_node);
+        let whole = own.filter(|(_, runs)| {
+            (0..finder.layers).all(|layer| runs.iter().any(|run| run.contains(&layer)))
+        });
+        let own = whole.map(|(peer, _)| peer);
+        self.preference.order(model, candidates, own, draw)
+    }
+
+    /// Takes the network as just joined, for `grace` more.
+    #[cfg(test)]
+    pub(crate) fn discovering_for(&mut self, grace: Duration) {
+        self.discovering = Instant::now() + grace;
+    }
+
+    /// Whether it joined just now: the network may still be showing up.
+    pub(crate) fn discovering(&self) -> bool {
+        Instant::now() < self.discovering
     }
 
     /// The model a question goes with: `asked`, or the one `--model-id` fixed,
@@ -317,10 +431,16 @@ impl Asker {
         self.node.peer_id()
     }
 
-    /// The model chosen now: the fixed one or the one the network serves already.
-    /// Unlike [`Asker::model`], it does not wait for a coordinator to appear.
+    /// The model chosen now: the fixed one; else the one Auto sends to (the first
+    /// ready one, [`Asker::ready_for`]), or with none ready the one the network
+    /// serves. Unlike [`Asker::model`], it does not wait for a coordinator to appear.
     pub(crate) fn chosen(&self) -> Option<ModelId> {
-        self.fixed().or_else(|| self.network.peek(&self.peers))
+        self.fixed()
+            .or_else(|| {
+                let ready = self.ready_for(&self.network.ladder.ids(), false);
+                ready.first().copied()
+            })
+            .or_else(|| self.network.peek(&self.peers))
     }
 
     /// The model fixed now, ignoring what the network serves.
@@ -340,29 +460,51 @@ impl Asker {
             .with_context(|| format!("this client does not ask for {model}"))
     }
 
-    /// The nodes that could coordinate with `finder` now, the best first,
-    /// but those that could not be reached lately.
-    fn reachable(&self, finder: &ChainFinder) -> Vec<PeerId> {
-        let mut found = finder.coordinators();
-        found.retain(|peer| !self.unreachable.contains(peer));
+    /// The nodes that could coordinate with `finder` now, the best first, but
+    /// those that could not be reached lately and those known to have no direct
+    /// connection to this one (a chat needs it). With `sees`, only those that say
+    /// they read images: a picture goes to no other node.
+    fn reachable(&self, finder: &ChainFinder, sees: bool) -> Vec<(PeerId, Tier)> {
+        let mut found = finder.coordinators_by_tier();
+        let table = lock(&self.peers);
+        found.retain(|(peer, _)| !self.unreachable.contains(peer) && !table.no_direct(peer));
+        if sees {
+            let says: HashSet<PeerId> = (table.chain_peers())
+                .filter(|(_, entry)| {
+                    matches!(&entry.holdings, Some(Some(h)) if h.vision && h.model == finder.model)
+                })
+                .map(|(peer, _)| *peer)
+                .collect();
+            found.retain(|(peer, _)| says.contains(peer));
+        }
+        drop(table);
         found
     }
 
-    /// The nodes that could coordinate `model` now, the best first. With none,
-    /// right after joining, waits for one up to [`DISCOVERY`] since then, and a
-    /// little longer for better ones.
-    pub async fn coordinators(&self, model: ModelId) -> Result<Vec<PeerId>> {
+    /// The nodes that could coordinate `model` now, the best first, each with
+    /// its [`Tier`]. With none, right after joining, waits for one up to
+    /// [`DISCOVERY`] since then, and a little longer for better ones.
+    pub async fn coordinators(&self, model: ModelId) -> Result<Vec<(PeerId, Tier)>> {
+        self.coordinators_for(model, false).await
+    }
+
+    /// [`Asker::coordinators`], only those that say they read images if `sees`.
+    pub async fn coordinators_for(
+        &self,
+        model: ModelId,
+        sees: bool,
+    ) -> Result<Vec<(PeerId, Tier)>> {
         let finder = self.finder(model)?;
-        let mut found = self.reachable(finder);
+        let mut found = self.reachable(finder, sees);
         let mut waited = false;
         while found.is_empty() && Instant::now() < self.discovering {
             waited = true;
             tokio::time::sleep(POLL).await;
-            found = self.reachable(finder);
+            found = self.reachable(finder, sees);
         }
         if waited && !found.is_empty() {
             tokio::time::sleep(SETTLE).await;
-            found = self.reachable(finder);
+            found = self.reachable(finder, sees);
         }
         Ok(found)
     }
@@ -370,17 +512,29 @@ impl Asker {
     /// Whether a node could coordinate `model` right now. Never waits.
     pub(crate) fn serves_now(&self, model: ModelId) -> bool {
         self.finder(model)
-            .is_ok_and(|finder| !self.reachable(finder).is_empty())
+            .is_ok_and(|finder| !self.reachable(finder, false).is_empty())
     }
 
-    /// Those of `among` the network serves whole right now, in the order given, but
-    /// those whose every node could not be reached lately. Never waits.
+    /// [`Asker::ready_for`] a question with no images.
+    #[cfg(test)]
     pub(crate) fn ready(&self, among: &[ModelId]) -> Vec<ModelId> {
+        self.ready_for(among, false)
+    }
+
+    /// Those of `among` the network serves whole right now, in the order given but
+    /// those that need layers from disk last, and none whose every node could not
+    /// be reached lately; with `sees`, only
+    /// counting nodes that say they read images. Never waits.
+    pub(crate) fn ready_for(&self, among: &[ModelId], sees: bool) -> Vec<ModelId> {
         let served = |model: &ModelId| {
             self.finder(*model)
-                .is_ok_and(|finder| finder.covered() && !self.reachable(finder).is_empty())
+                .is_ok_and(|finder| finder.covered() && !self.reachable(finder, sees).is_empty())
         };
-        among.iter().copied().filter(served).collect()
+        let mut ready: Vec<ModelId> = among.iter().copied().filter(served).collect();
+        ready.sort_by_cached_key(|model| {
+            !(self.finder(*model)).is_ok_and(ChainFinder::covered_in_memory)
+        });
+        ready
     }
 
     /// Whether no node is connected, not even this PC's: neither a question
@@ -403,7 +557,8 @@ impl Asker {
         restart: Restart,
         on: &mut impl FnMut(Heard<'_>),
     ) -> Result<Answered> {
-        let candidates = self.coordinators(question.model).await?;
+        let sees = question.messages.iter().any(|m| !m.images.is_empty());
+        let candidates = self.coordinators_for(question.model, sees).await?;
         self.ask_among(candidates, question, restart, on).await
     }
 
@@ -417,15 +572,24 @@ impl Asker {
     /// those that could stayed busy, with [`ContextTooLong`] or [`NoRoom`] when
     /// the conversation does not fit (in the model's context, or in the memory
     /// of every chain tried), and with [`BadQuestion`] when it cannot be sent.
+    ///
+    /// With images only nodes that say they read them are asked, and with none
+    /// left the error is [`NobodySees`], with what each one tried said.
     pub async fn ask_among(
         &self,
-        mut candidates: Vec<PeerId>,
+        mut candidates: Vec<(PeerId, Tier)>,
         question: Question<'_>,
         restart: Restart,
         on: &mut impl FnMut(Heard<'_>),
     ) -> Result<Answered> {
         let model = question.model;
         let finder = self.finder(model)?;
+        let sees = question.messages.iter().any(|m| !m.images.is_empty());
+        // Whoever chose them: a picture goes only to nodes that say they read it.
+        if sees {
+            let able = self.reachable(finder, sees);
+            candidates.retain(|(peer, _)| able.iter().any(|(sees, _)| sees == peer));
+        }
         let request = ChatRequest {
             model: finder.model.clone(),
             messages: question.messages.iter().map(ChatMessage::from).collect(),
@@ -435,10 +599,18 @@ impl Asker {
         };
         // No node could take it: none is to blame for it.
         request.check().map_err(|e| BadQuestion(format!("{e:#}")))?;
-        let _turn = self.asking.acquire().await?;
+        // Held while a coordinator is asked, not while waiting to ask again.
+        let mut turn = self.asking.acquire().await?;
+        let roll = getrandom::u64().expect("the system's random source works");
+        let draw = self.preference.draw(model, chat_key(&question), roll);
+        let mut candidates = self.ordered(model, finder, &candidates, draw);
         // Those asked already, and those busy since the last wait.
         let (mut tried, mut busy): (Vec<PeerId>, Vec<PeerId>) = Default::default();
         let mut waits = self.busy_waits.iter();
+        // Since when a coordinator says it is changing models, and whether one did
+        // in this round.
+        let mut changing_since: Option<Instant> = None;
+        let mut changing = false;
         let mut failures = Vec::new();
         // What the last node of a chain with no room for the conversation said.
         let mut no_room: Option<NoRoom> = None;
@@ -449,37 +621,67 @@ impl Asker {
             let Some(peer) = next else {
                 let wait = match busy.is_empty() {
                     true => None,
-                    false => waits.next(),
+                    false => waits.next().copied().or_else(|| {
+                        // Past the waits of a busy one: a change takes longer.
+                        let since = changing_since?;
+                        let goes_on = changing && since.elapsed() < self.changing_patience;
+                        goes_on.then(|| self.busy_waits.last().copied()).flatten()
+                    }),
                 };
                 let Some(wait) = wait else {
                     if let Some(no_room) = no_room {
                         return Err(no_room.into());
                     }
-                    if busy.is_empty() {
+                    // After a change of models this machine does not step in.
+                    if busy.is_empty() && changing_since.is_none() {
                         // Every one that answered said the model is not covered.
                         if let (true, Some(why)) = (failures.is_empty(), uncovered) {
                             return Err(Uncovered(why).into());
                         }
+                        // Never left to this machine: its picture stays unread.
+                        if sees {
+                            return Err(NobodySees { model, failures }.into());
+                        }
                         return Err(NoCoordinator { model, failures }.into());
                     }
-                    bail!("every node that can answer with {model} is busy: try again in a while");
+                    let why = match changing_since {
+                        Some(_) => format!(" ({CHANGING_MODELS})"),
+                        None => String::new(),
+                    };
+                    bail!(
+                        "every node that can answer with {model} is busy{why}: try again in a while"
+                    );
                 };
-                let note = format!(
-                    "every coordinator is busy: asking again in {} s",
-                    wait.as_secs_f64().ceil()
-                );
+                let why = match changing {
+                    true => CHANGING_MODELS,
+                    false => "every coordinator is busy",
+                };
+                let note = format!("{why}: asking again in {} s", wait.as_secs_f64().ceil());
                 on(Heard::Waiting(&note));
-                tokio::time::sleep(*wait).await;
+                drop(turn);
+                tokio::time::sleep(wait).await;
+                turn = self.asking.acquire().await?;
                 busy.clear();
-                candidates = self.reachable(finder);
+                changing = false;
+                candidates = self.ordered(model, finder, &self.reachable(finder, sees), draw);
                 continue;
             };
             on(Heard::Asking(peer));
-            let (said, why) = match self.ask_one(peer, model, request.clone(), on).await {
-                Outcome::Done(answered) => return Ok(answered),
+            let mut request = request.clone();
+            request.conversation = request.conversation.map(|id| self.aliases.of(&peer, id));
+            let (said, why) = match self.ask_one(peer, model, request, on).await {
+                Outcome::Done(answered, speed) => {
+                    self.preference.answered(model, draw, peer, speed);
+                    return Ok(*answered);
+                }
                 Outcome::TooLong(too_long) => return Err(too_long.into()),
+                Outcome::BadImage(why) => return Err(BadQuestion(why).into()),
                 Outcome::Busy(why) => {
                     busy.push(peer);
+                    if why.contains(CHANGING_MODELS) {
+                        changing = true;
+                        changing_since.get_or_insert_with(Instant::now);
+                    }
                     (false, why)
                 }
                 Outcome::NoRoom(room) => {
@@ -522,7 +724,7 @@ impl Asker {
                 ));
             }
             // What the network looks like now: who is gone, who came.
-            candidates = self.reachable(finder);
+            candidates = self.ordered(model, finder, &self.reachable(finder, sees), draw);
         }
     }
 
@@ -535,7 +737,14 @@ impl Asker {
         on: &mut impl FnMut(Heard<'_>),
     ) -> Outcome {
         let started = Instant::now();
-        let mut reply = match self.node.chat(peer, request).await {
+        // A coordinator sends no more than it was asked for: what an answer may come to.
+        let asked = (request.max_tokens).map_or(DEFAULT_MAX_TOKENS, |n| n as usize);
+        let most = asked.min(MOST_ASKED) * MOST_BYTES_PER_TOKEN + ANSWER_MARGIN;
+        // What it has sent counted against `most`, and whether any text chunk came.
+        let (mut heard, mut spoke) = (0usize, false);
+        // A node that just started over leaves a dead connection behind.
+        let sent = again_if_not_sent(RECONNECT_WAIT, || self.node.chat(peer, request.clone()));
+        let mut reply = match sent.await {
             Ok(reply) => reply,
             Err(e) => {
                 let why = format!("{e:#}");
@@ -543,6 +752,7 @@ impl Asker {
             }
         };
         let mut text = String::new();
+        let mut arrival = Arrival::default();
         loop {
             let next = reply.next().await;
             let said = !text.is_empty();
@@ -554,8 +764,23 @@ impl Asker {
                 }
                 None => unreachable!("the reply ends with its last chunk"),
             };
+            // Every chunk counts, empty ones and late notes too: they would keep the
+            // question open for ever.
+            match &chunk {
+                ChatChunk::Text(piece) => {
+                    spoke = true;
+                    heard += piece.len().max(CHUNK_COST);
+                }
+                ChatChunk::Waiting(_) if spoke => heard += CHUNK_COST,
+                _ => {}
+            }
+            if heard > most {
+                let why = "it wrote far more than was asked for".to_string();
+                return Outcome::Failed { said: spoke, why };
+            }
             match chunk {
                 ChatChunk::Text(piece) => {
+                    arrival.text(piece.len());
                     on(Heard::Text(&piece));
                     text.push_str(&piece);
                 }
@@ -582,18 +807,22 @@ impl Asker {
                         recomputed: None,
                         // The coordinator knows; it does not say.
                         whole: false,
+                        timing: Default::default(),
                     };
-                    return Outcome::Done(Answered {
-                        completion,
-                        by: peer,
-                    });
+                    let speed = arrival.speed(started);
+                    let by = peer;
+                    return Outcome::Done(Box::new(Answered { completion, by }), speed);
                 }
                 ChatChunk::Error {
                     kind: ChatErrorKind::ContextTooLong,
                     message,
                 } => return Outcome::TooLong(ContextTooLong(message)),
                 ChatChunk::Error {
-                    kind: ChatErrorKind::NoRoomCoordinator,
+                    kind: ChatErrorKind::BadImage,
+                    message,
+                } => return Outcome::BadImage(message),
+                ChatChunk::Error {
+                    kind: ChatErrorKind::NoRoomCoordinator | ChatErrorKind::CannotSee,
                     message,
                 } if !said => return Outcome::Unable(message),
                 ChatChunk::Error {
@@ -605,6 +834,12 @@ impl Asker {
                         None => Outcome::Busy(message),
                     };
                 }
+                // Layers that are only changing models will be there, or not, in a
+                // while: waited for as a busy coordinator.
+                ChatChunk::Error {
+                    kind: ChatErrorKind::NotCovered,
+                    message,
+                } if !said && message.contains(CHANGING_MODELS) => return Outcome::Busy(message),
                 ChatChunk::Error {
                     kind: ChatErrorKind::NotCovered,
                     message,
@@ -616,6 +851,40 @@ impl Asker {
             }
         }
     }
+}
+
+/// How long before asking again a node the question never reached.
+const RECONNECT_WAIT: Duration = Duration::from_secs(2);
+
+/// `send`, and once more after `wait` if the first time nothing was sent: a question
+/// that got to the node is never asked twice.
+async fn again_if_not_sent<T, F, Fut>(wait: Duration, mut send: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    match send().await {
+        Err(e) if e.is::<NotSent>() => {
+            tokio::time::sleep(wait).await;
+            send().await
+        }
+        sent => sent,
+    }
+}
+
+/// What tells a conversation apart to keep it with its coordinator: its id, or
+/// without one, how it starts, up to the first thing its user said.
+fn chat_key(question: &Question<'_>) -> u64 {
+    question.conversation.unwrap_or_else(|| {
+        let mut hasher = DefaultHasher::new();
+        for message in question.messages {
+            (&message.role, &message.content).hash(&mut hasher);
+            if message.role == "user" {
+                break;
+            }
+        }
+        hasher.finish()
+    })
 }
 
 /// The waits of a test's asker when every coordinator is busy.
@@ -641,6 +910,7 @@ impl Asker {
             models: vec![(model, finder)],
             discovering: Instant::now(),
             busy_waits: &TEST_BUSY_WAITS,
+            changing_patience: Duration::from_secs(2),
             ..asker
         })
     }
@@ -667,6 +937,7 @@ impl Asker {
             models: finders,
             discovering: Instant::now(),
             busy_waits: &TEST_BUSY_WAITS,
+            changing_patience: Duration::from_secs(2),
             ..asker
         })
     }
@@ -692,12 +963,48 @@ pub(crate) mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_coordinator_that_started_over_is_asked_again_once() {
+        // The first question finds the connection of before, dead; the next, the node.
+        let mut sent = 0;
+        let reply = again_if_not_sent(Duration::ZERO, || {
+            sent += 1;
+            let first = sent == 1;
+            async move {
+                match first {
+                    true => Err(NotSent::new("connection lost").into()),
+                    false => Ok("answer"),
+                }
+            }
+        });
+        assert_eq!(reply.await.unwrap(), "answer");
+        assert_eq!(sent, 2);
+        // One that may have arrived is not sent again.
+        let mut sent = 0;
+        let reply: Result<()> = again_if_not_sent(Duration::ZERO, || {
+            sent += 1;
+            async { Err(anyhow!("cut off")) }
+        })
+        .await;
+        assert!(reply.is_err());
+        assert_eq!(sent, 1);
+    }
     use crate::bench::{listening_addr, loopback};
     use crate::coordinate::tests::{Coordinating, ask, coordinating, one, question};
     use crate::node::tests::{TINY, tiny_file, tramo};
 
     /// The model the tiny GGUF stands for.
     pub(crate) const MODEL: ModelId = ModelId::Qwen3_4b;
+
+    /// The tier of a node holding the model whole.
+    const WHOLE: Tier = (0, 0, 0);
+
+    /// The nodes `asker` could ask about [`MODEL`], the best first.
+    async fn found(asker: &Asker) -> Vec<PeerId> {
+        let found = asker.coordinators(MODEL).await.unwrap();
+        found.into_iter().map(|(peer, _)| peer).collect()
+    }
 
     /// An asker of the tiny model at `path`, once it heard each of `nodes` (their
     /// peer and address) say what it serves.
@@ -774,6 +1081,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_with_no_direct_connection_is_no_coordinator() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let asker = asker_of(&[(node.peer, node.addr.clone())], &path).await;
+        // Not tried is not unreachable.
+        assert_eq!(found(&asker).await, [node.peer]);
+        lock(&asker.peers).apply(&NetEvent::Link {
+            peer: node.peer,
+            link: iamule_net::Link::RelayOnly { error: None },
+        });
+        assert!(found(&asker).await.is_empty());
+        assert!(!asker.serves_now(MODEL));
+        assert!(asker.ready(&[MODEL]).is_empty());
+        // A direct connection comes up.
+        lock(&asker.peers).apply(&NetEvent::PeerConnected(node.peer));
+        assert_eq!(asker.ready(&[MODEL]), [MODEL]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_model_half_covered_is_not_ready() {
         let dir = tempfile::tempdir().unwrap();
         let path = tiny_file(&dir);
@@ -833,13 +1160,20 @@ pub(crate) mod tests {
 
     /// How a fake coordinator answers.
     #[derive(Clone, Copy)]
-    enum Fake {
+    pub(crate) enum Fake {
         /// It writes a word, then drops the question.
         Drops,
         /// It writes a word, then its node stops: the connection goes.
         Dies,
         /// It has no turn for any question.
         Busy,
+        /// It is changing models for this many questions, then answers "hi".
+        Changes(usize),
+        /// The nodes of its chain are changing models.
+        UncoveredChanging,
+        /// It is changing models for this many questions, then its nodes do not cover
+        /// the model: the change is over and it serves another.
+        ChangesAway(usize),
         /// A node of its chain has no memory for any conversation.
         NoRoom,
         /// Its own PC has no memory to coordinate.
@@ -848,16 +1182,94 @@ pub(crate) mod tests {
         Uncovered,
         /// It says why it waits, then answers "hi".
         Notes,
+        /// It writes a long text all at once.
+        AtOnce,
+        /// It writes ten pieces, one every 40 ms, and says they were billions
+        /// of tokens.
+        Boasts,
+        /// It writes pieces of 1 KiB and never says it is done.
+        Endless,
+        /// The same with empty pieces.
+        Silent,
+        /// It cannot read images for the model.
+        CannotSee,
+        /// An image of the question cannot be read.
+        BadImage,
     }
 
     /// A node that says it holds the tiny model whole, faster than any (so it
     /// is asked first), and answers as `fake` says; the questions it got.
     async fn fake(fake: Fake) -> (PeerId, Multiaddr, Arc<AtomicUsize>) {
+        fake_saying(fake, false).await
+    }
+
+    /// As [`fake`], also noting the conversation id of each question.
+    async fn noting(fake: Fake) -> Noting {
+        noting_saying(fake, false).await
+    }
+
+    /// A node that says it reads images, and hands over every question as it
+    /// came off the network.
+    pub(crate) async fn recording() -> (
+        PeerId,
+        Multiaddr,
+        tokio::sync::mpsc::UnboundedReceiver<ChatRequest>,
+    ) {
         let mut config = loopback(vec![]);
         config.holdings = Some(Holdings {
             model: TINY.into(),
             tramos: vec![tramo(0..TINY_LAYERS, true, 0..TINY_EXPERTS)],
             layer_micros: 1,
+            vision: true,
+            ..Default::default()
+        });
+        let (node, mut events) = iamule_net::spawn(config).unwrap();
+        let addr = listening_addr(&mut events).await.unwrap();
+        let peer = node.peer_id();
+        let (questions, got) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _node = node;
+            while let Some(event) = events.recv().await {
+                let NetEvent::ChatRequest { request, reply, .. } = event else {
+                    continue;
+                };
+                let _ = questions.send(request);
+                let done = ChatChunk::Done {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    finish: iamule_net::FinishReason::Stop,
+                };
+                let _ = reply.send(done).await;
+            }
+        });
+        (peer, addr, got)
+    }
+
+    /// [`fake`], saying it reads images if `vision`.
+    pub(crate) async fn fake_saying(
+        fake: Fake,
+        vision: bool,
+    ) -> (PeerId, Multiaddr, Arc<AtomicUsize>) {
+        let (peer, addr, asked, _) = noting_saying(fake, vision).await;
+        (peer, addr, asked)
+    }
+
+    /// A fake coordinator, the questions it got and the conversation id of each.
+    type Noting = (
+        PeerId,
+        Multiaddr,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<Option<u64>>>>,
+    );
+
+    async fn noting_saying(fake: Fake, vision: bool) -> Noting {
+        let mut config = loopback(vec![]);
+        config.holdings = Some(Holdings {
+            model: TINY.into(),
+            tramos: vec![tramo(0..TINY_LAYERS, true, 0..TINY_EXPERTS)],
+            layer_micros: 1,
+            vision,
             ..Default::default()
         });
         let (node, mut events) = iamule_net::spawn(config).unwrap();
@@ -865,13 +1277,16 @@ pub(crate) mod tests {
         let peer = node.peer_id();
         let asked = Arc::new(AtomicUsize::new(0));
         let count = asked.clone();
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let noted = ids.clone();
         tokio::spawn(async move {
             let _node = node;
             while let Some(event) = events.recv().await {
-                let NetEvent::ChatRequest { reply, .. } = event else {
+                let NetEvent::ChatRequest { request, reply, .. } = event else {
                     continue;
                 };
-                count.fetch_add(1, Ordering::Relaxed);
+                lock(&noted).push(request.conversation);
+                let before = count.fetch_add(1, Ordering::Relaxed);
                 let busy = ChatChunk::Error {
                     kind: ChatErrorKind::NoRoom,
                     message: "busy".into(),
@@ -912,6 +1327,79 @@ pub(crate) mod tests {
                             let _ = reply.send(chunk).await;
                         }
                     }
+                    Fake::AtOnce | Fake::Boasts => {
+                        let (pieces, len) = match fake {
+                            Fake::AtOnce => (1, 400),
+                            _ => (10, 20),
+                        };
+                        for _ in 0..pieces {
+                            let _ = reply.send(ChatChunk::Text("x".repeat(len))).await;
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        let done = ChatChunk::Done {
+                            prompt_tokens: 1,
+                            completion_tokens: u32::MAX,
+                            cached_tokens: 0,
+                            finish: iamule_net::FinishReason::Stop,
+                        };
+                        let _ = reply.send(done).await;
+                    }
+                    Fake::Changes(n) | Fake::ChangesAway(n) if before < n => {
+                        let changing = ChatChunk::Error {
+                            kind: ChatErrorKind::NoRoom,
+                            message: iamule_control::CHANGING_MODELS.into(),
+                        };
+                        drop(reply.send(changing).await);
+                    }
+                    Fake::ChangesAway(_) => {
+                        let gone = ChatChunk::Error {
+                            kind: ChatErrorKind::NotCovered,
+                            message: "nobody holds layer 0".into(),
+                        };
+                        drop(reply.send(gone).await);
+                    }
+                    Fake::Changes(_) => {
+                        let done = ChatChunk::Done {
+                            prompt_tokens: 1,
+                            completion_tokens: 1,
+                            cached_tokens: 0,
+                            finish: iamule_net::FinishReason::Stop,
+                        };
+                        for chunk in [ChatChunk::Text("hi".into()), done] {
+                            let _ = reply.send(chunk).await;
+                        }
+                    }
+                    Fake::UncoveredChanging => {
+                        let uncovered = ChatChunk::Error {
+                            kind: ChatErrorKind::NotCovered,
+                            message: iamule_control::CHANGING_MODELS.into(),
+                        };
+                        drop(reply.send(uncovered).await);
+                    }
+                    Fake::Endless | Fake::Silent => {
+                        let len = if matches!(fake, Fake::Endless) {
+                            1024
+                        } else {
+                            0
+                        };
+                        for _ in 0..9000 {
+                            let piece = ChatChunk::Text("x".repeat(len));
+                            if reply.send(piece).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Fake::CannotSee | Fake::BadImage => {
+                        let kind = match fake {
+                            Fake::BadImage => ChatErrorKind::BadImage,
+                            _ => ChatErrorKind::CannotSee,
+                        };
+                        let refused = ChatChunk::Error {
+                            kind,
+                            message: "not this picture".into(),
+                        };
+                        drop(reply.send(refused).await);
+                    }
                     Fake::Drops => drop(reply.send(ChatChunk::Text("t9 ".into())).await),
                     Fake::Dies => {
                         let _ = reply.send(ChatChunk::Text("t9 ".into())).await;
@@ -922,7 +1410,55 @@ pub(crate) mod tests {
                 }
             }
         });
-        (peer, addr, asked)
+        (peer, addr, asked, ids)
+    }
+
+    /// A coordinator cannot make its answer grow, or go on, without end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_far_longer_than_asked_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        for how in [Fake::Endless, Fake::Silent] {
+            let (_node, _, _, asker, _) = with_fake(how, &path).await;
+            let (answered, heard) = asks(&asker, &one(), Restart::BeforeText).await;
+            assert!(answered.is_err());
+            let bytes: usize = heard.iter().map(String::len).sum();
+            assert!(bytes < 128 << 10, "{bytes} bytes heard");
+            assert!(heard.len() < 6000, "{} pieces heard", heard.len());
+        }
+    }
+
+    /// Coordinators cannot tell by the id that two of them serve one chat, nor
+    /// when the chat was started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_coordinator_knows_a_conversation_by_an_id_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (a, a_at, _, a_ids) = noting(Fake::Changes(0)).await;
+        let (b, b_at, _, b_ids) = noting(Fake::Changes(0)).await;
+        let asker = asker_of(&[(a, a_at), (b, b_at)], &path).await;
+        let messages = one();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: Some(7),
+        };
+        for peer in [a, a, b] {
+            let mut quiet = |_: Heard<'_>| {};
+            let asking =
+                asker.ask_among(vec![(peer, WHOLE)], question, Restart::Always, &mut quiet);
+            timeout(Duration::from_secs(60), asking)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let (a_ids, b_ids) = (lock(&a_ids).clone(), lock(&b_ids).clone());
+        assert_eq!(a_ids.len(), 2);
+        assert_eq!(a_ids[0], a_ids[1], "the next turn keeps its id");
+        assert_ne!(a_ids[0], b_ids[0]);
+        assert!(a_ids[0].is_some() && a_ids[0] != Some(7) && b_ids[0] != Some(7));
     }
 
     /// A coordinating node of the tiny model, a fake one that answers as `fake`
@@ -935,10 +1471,63 @@ pub(crate) mod tests {
         let (want, _) = ask(&node, question(TINY, &one(), &[])).await;
         let (fake_peer, fake_at, asked) = fake(fake_one).await;
         let nodes = [(fake_peer, fake_at), (node.peer, node.addr.clone())];
-        let asker = asker_of(&nodes, path).await;
-        let found = asker.coordinators(MODEL).await.unwrap();
-        assert_eq!(found, [fake_peer, node.peer], "the fake one looks the best");
+        let mut asker = asker_of(&nodes, path).await;
+        asker.preference.explore_every = u64::MAX;
+        let fast = Speed {
+            first_word: Duration::from_millis(1),
+            tokens_per_sec: 1e9,
+        };
+        let draw = asker.preference.draw(MODEL, u64::MAX, 1);
+        asker
+            .preference
+            .answered(MODEL, draw, fake_peer, Some(fast));
+        // As they are asked: `found` goes by the latency measured, a draw between two
+        // nodes of one busy PC.
+        let candidates = asker.coordinators(MODEL).await.unwrap();
+        let finder = asker.finder(MODEL).unwrap();
+        let another = asker.preference.draw(MODEL, 1, 1);
+        assert_eq!(
+            asker.ordered(MODEL, finder, &candidates, another),
+            [fake_peer, node.peer],
+            "the fake one looks the best"
+        );
         (node, fake_peer, asked, asker, want)
+    }
+
+    /// The speed this PC measured of a coordinator that answers as `how` says.
+    async fn measured(how: Fake) -> Option<Speed> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peer, at, _) = fake(how).await;
+        let asker = asker_of(&[(peer, at)], &path).await;
+        let messages = one();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: None,
+        };
+        let mut quiet = |_: Heard<'_>| {};
+        let asking = asker.ask_among(vec![(peer, WHOLE)], question, Restart::Always, &mut quiet);
+        timeout(Duration::from_secs(60), asking)
+            .await
+            .unwrap()
+            .unwrap();
+        asker.preference.speed_of(MODEL, peer)
+    }
+
+    /// 180 characters came after the first piece, over 360 ms or more: what the
+    /// coordinator says it generated counts for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_is_measured_from_what_arrives_not_from_what_is_declared() {
+        let speed = measured(Fake::Boasts).await.expect("measured");
+        assert!(speed.tokens_per_sec <= 130.0, "{}", speed.tokens_per_sec);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_in_one_piece_measures_nothing() {
+        assert_eq!(measured(Fake::AtOnce).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -967,11 +1556,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = tiny_file(&dir);
         let (node, failed, _, asker, _) = with_fake(Fake::Dies, &path).await;
-        assert!(asker.coordinators(MODEL).await.unwrap().contains(&failed));
+        assert!(found(&asker).await.contains(&failed));
 
         let (answered, _) = asks(&asker, &one(), Restart::Always).await;
         assert_eq!(answered.unwrap().by, node.peer);
-        assert!(!asker.coordinators(MODEL).await.unwrap().contains(&failed));
+        assert!(!found(&asker).await.contains(&failed));
 
         // The reserve the next request takes shares that cooling: it will not
         // chain through the node that just failed either.
@@ -1146,7 +1735,7 @@ pub(crate) mod tests {
             "asked once, not waited for"
         );
         assert!(
-            asker.coordinators(MODEL).await.unwrap().contains(&unable),
+            found(&asker).await.contains(&unable),
             "no node to blame: it is not cooled"
         );
         drop(node);
@@ -1173,11 +1762,7 @@ pub(crate) mod tests {
         assert_eq!((answered.by, answered.completion.text), (node.peer, want));
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         assert!(
-            asker
-                .coordinators(MODEL)
-                .await
-                .unwrap()
-                .contains(&uncovered),
+            found(&asker).await.contains(&uncovered),
             "no node to blame: it is not cooled"
         );
         drop(node);
@@ -1216,8 +1801,236 @@ pub(crate) mod tests {
             .err();
         let e = e.expect("too many stop texts");
         assert!(e.downcast_ref::<BadQuestion>().is_some(), "{e}");
-        assert_eq!(asker.coordinators(MODEL).await.unwrap(), [node.peer]);
+        assert_eq!(found(&asker).await, [node.peer]);
         let (answered, _) = asks(&asker, &one(), Restart::Always).await;
         assert_eq!(answered.unwrap().by, node.peer);
+    }
+
+    /// A change of models takes minutes: waited for past the waits of a busy one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinator_changing_models_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peer, at, asked) = fake(Fake::Changes(10)).await;
+        let asker = asker_of(&[(peer, at)], &path).await;
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(answered.expect("waited for").completion.text, "hi");
+        assert_eq!(asked.load(Ordering::Relaxed), 11);
+    }
+
+    /// Nodes changing models are waited for and, past that, said as such: this
+    /// machine does not try to answer in their place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn layers_lost_to_a_change_of_models_are_not_left_to_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peer, at, _) = fake(Fake::UncoveredChanging).await;
+        let asker = asker_of(&[(peer, at)], &path).await;
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        let e = answered.err().expect("nobody answers");
+        assert!(!is_left_to_this_machine(&e), "{e}");
+        let said = e.to_string();
+        assert!(said.contains(iamule_control::CHANGING_MODELS), "{said}");
+    }
+
+    /// The nodes end their change and serve something else: still a change of models to
+    /// whoever waited, never a question for this machine to answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_gone_after_a_change_is_not_left_to_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peer, at, _) = fake(Fake::ChangesAway(3)).await;
+        let asker = asker_of(&[(peer, at)], &path).await;
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        let e = answered.err().expect("nobody answers");
+        assert!(!is_left_to_this_machine(&e), "{e}");
+        let said = e.to_string();
+        assert!(said.contains(iamule_control::CHANGING_MODELS), "{said}");
+    }
+
+    /// Questions waiting for a node that changes models leave the asker's turns free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_for_a_change_of_models_holds_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peer, at, asked) = fake(Fake::Changes(MAX_PARALLEL)).await;
+        let mut asker = asker_of(&[(peer, at)], &path).await;
+        static LONG: [Duration; 1] = [Duration::from_secs(20)];
+        asker.busy_waits = &LONG;
+        let messages = one();
+        let waiting = futures::future::join_all((0..MAX_PARALLEL).map(|i| {
+            let (asker, messages, asked) = (&asker, &messages, &asked);
+            async move {
+                // One after another: a node takes only two arriving at once from one
+                // peer, and tells the others it is busy.
+                while asked.load(Ordering::Relaxed) < i {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                asks(asker, messages, Restart::Always).await
+            }
+        }));
+        let another = async {
+            while asked.load(Ordering::Relaxed) < MAX_PARALLEL {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            timeout(
+                Duration::from_secs(10),
+                asks(&asker, &messages, Restart::Always),
+            )
+            .await
+        };
+        tokio::select! {
+            another = another => {
+                let (answered, _) = another.expect("not held back by those waiting");
+                assert_eq!(answered.unwrap().completion.text, "hi");
+            }
+            _ = waiting => panic!("they were to be waiting still"),
+        }
+    }
+
+    fn with_picture() -> Vec<Message> {
+        vec![Message {
+            role: "user".into(),
+            content: iamule_net::IMAGE_MARK.to_string(),
+            reasoning_content: None,
+            images: vec![vec![1u8, 2, 3].into()],
+        }]
+    }
+
+    /// Fake coordinators, whether each says it reads images, and an asker that
+    /// heard them all.
+    async fn fakes(
+        saying: &[(Fake, bool)],
+        path: &Path,
+    ) -> (Vec<PeerId>, Vec<Arc<AtomicUsize>>, Asker) {
+        let (mut nodes, mut asked) = (Vec::new(), Vec::new());
+        for &(how, vision) in saying {
+            let (peer, at, count) = fake_saying(how, vision).await;
+            nodes.push((peer, at));
+            asked.push(count);
+        }
+        let asker = asker_of(&nodes, path).await;
+        (nodes.iter().map(|(peer, _)| *peer).collect(), asked, asker)
+    }
+
+    fn peers_of(coordinators: &[(PeerId, Tier)]) -> Vec<PeerId> {
+        coordinators.iter().map(|(peer, _)| *peer).collect()
+    }
+
+    fn count(asked: &[Arc<AtomicUsize>]) -> Vec<usize> {
+        asked.iter().map(|a| a.load(Ordering::Relaxed)).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_with_images_goes_only_to_nodes_that_say_they_read_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) =
+            fakes(&[(Fake::Notes, false), (Fake::Notes, true)], &path).await;
+        assert_eq!(
+            peers_of(&asker.coordinators_for(MODEL, true).await.unwrap()),
+            [peers[1]]
+        );
+        assert_eq!(asker.coordinators(MODEL).await.unwrap().len(), 2);
+        let (answered, _) = asks(&asker, &with_picture(), Restart::Always).await;
+        assert_eq!(answered.unwrap().by, peers[1]);
+        assert_eq!(count(&asked), [0, 1]);
+
+        // Nor when the one that reads them fails.
+        let (_, asked, asker) = fakes(&[(Fake::Notes, false), (Fake::Drops, true)], &path).await;
+        let (answered, _) = asks(&asker, &with_picture(), Restart::Always).await;
+        let e = answered.err().expect("nobody else reads images");
+        assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
+        assert!(!is_left_to_this_machine(&e));
+        assert_eq!(count(&asked), [0, 1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinator_that_cannot_read_images_leaves_them_to_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) =
+            fakes(&[(Fake::CannotSee, true), (Fake::Notes, true)], &path).await;
+        // Worse placed, the second is asked after the first: equals are drawn.
+        let later = (WHOLE.0, WHOLE.1 + 1, WHOLE.2);
+        let candidates = vec![(peers[0], WHOLE), (peers[1], later)];
+        let messages = with_picture();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: None,
+        };
+        let answered = asker
+            .ask_among(candidates, question, Restart::Always, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answered.by, peers[1]);
+        assert_eq!(count(&asked), [1, 1]);
+        // It is not to blame: it is asked again for what it can do.
+        assert!(!asker.unreachable.contains(&peers[0]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_nobody_to_read_images_the_question_fails_without_leaving_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        assert!(asker.ready_for(&[MODEL], true).is_empty());
+        assert_eq!(asker.ready(&[MODEL]), [MODEL]);
+        // Even given to a candidate that does not say it, it is not sent there.
+        for candidates in [Vec::new(), vec![(peers[0], WHOLE)]] {
+            let messages = with_picture();
+            let question = Question {
+                model: MODEL,
+                messages: &messages,
+                max_tokens: Some(12),
+                stop: &[],
+                conversation: None,
+            };
+            let e = asker
+                .ask_among(candidates, question, Restart::Always, &mut |_| {})
+                .await
+                .err()
+                .expect("nobody reads images");
+            assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
+        }
+        assert_eq!(count(&asked), [0]);
+        assert!(!asker.made_local());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_question_goes_to_any_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(answered.unwrap().by, peers[0]);
+        assert_eq!(count(&asked), [1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_nobody_left_to_read_images_it_says_what_each_one_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, _, asker) = fakes(&[(Fake::CannotSee, true)], &path).await;
+        let (answered, _) = asks(&asker, &with_picture(), Restart::Always).await;
+        let e = answered.err().expect("it cannot see");
+        assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
+        let said = format!("({}: not this picture)", peers[0]);
+        assert!(e.to_string().ends_with(&said), "{e:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_image_is_not_asked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (_, asked, asker) =
+            fakes(&[(Fake::BadImage, true), (Fake::BadImage, true)], &path).await;
+        let (answered, _) = asks(&asker, &with_picture(), Restart::Always).await;
+        let e = answered.err().expect("a broken image");
+        assert!(e.downcast_ref::<BadQuestion>().is_some(), "{e:#}");
+        assert_eq!(count(&asked).iter().sum::<usize>(), 1);
     }
 }

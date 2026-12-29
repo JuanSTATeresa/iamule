@@ -24,8 +24,9 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::Entry::Vacant},
     error::Error,
     hash::Hash,
-    net::{self, IpAddr, SocketAddr, SocketAddrV4},
+    net::{self, IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -50,10 +51,10 @@ type MappingKey = (PortMappingProtocol, u16);
 /// The duration in seconds of a port mapping on the gateway.
 const MAPPING_DURATION: u32 = 3600;
 
-/// Renew the Mapping every half of `MAPPING_DURATION` to avoid the port being unmapped.
-const MAPPING_TIMEOUT: u64 = MAPPING_DURATION as u64 / 2;
+/// Ask again this often: a mapping deleted on the router, or lost when it restarts, comes back.
+const MAPPING_TIMEOUT: u64 = 300;
 
-/// Maximum number of retry attempts for failed mappings.
+/// Maximum number of attempts for a mapping that has never succeeded, and for a removal.
 const MAX_RETRY_ATTEMPTS: u32 = 5;
 
 /// Base delay in seconds for exponential backoff (will be multiplied by 2^retry_count).
@@ -61,6 +62,29 @@ const BASE_RETRY_DELAY_SECS: u64 = 30;
 
 /// Maximum delay in seconds between retry attempts.
 const MAX_RETRY_DELAY_SECS: u64 = 1800;
+
+/// Refusals in a row, with no mapping left working, after which the router is
+/// looked for again: it may have a new control URL, or be another one.
+const SEARCH_AFTER_REFUSALS: u32 = 3;
+
+/// Wait before sending again a request the gateway task had no room for.
+const SEND_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Says the local networks, (this PC's address, the router's), before each search.
+pub(crate) type Lans = Arc<dyn Fn() -> Vec<(Ipv4Addr, Ipv4Addr)> + Send + Sync>;
+
+/// How long to wait before asking again after a refusal. A mapping that had
+/// succeeded (`renewal`) is never given up, so it must not wait longer than a
+/// renewal would.
+fn retry_delay(retry_count: u32, renewal: bool) -> Duration {
+    let max = if renewal {
+        MAPPING_TIMEOUT
+    } else {
+        MAX_RETRY_DELAY_SECS
+    };
+    let delay = BASE_RETRY_DELAY_SECS.saturating_mul(2_u64.saturating_pow(retry_count));
+    Duration::from_secs(delay.min(max))
+}
 
 /// A [`Gateway`] Request.
 #[derive(Debug)]
@@ -72,8 +96,6 @@ pub(crate) enum GatewayRequest {
 /// State of an in-flight [`GatewayRequest::AddMapping`] request.
 #[derive(Debug)]
 enum AddRequestState {
-    /// Gateway not yet found; AddMapping will be sent once it becomes available.
-    WaitingForGateway,
     /// Request has been sent to the gateway, awaiting response.
     AwaitingResponse {
         /// Number of prior failed attempts for this port.
@@ -88,6 +110,15 @@ enum AddRequestState {
     },
 }
 
+/// What is known of a listen address, whatever the router of the moment.
+#[derive(Debug, Default)]
+struct Listened {
+    /// Whether it was ever mapped: if so it is never given up.
+    mapped: bool,
+    /// The last refusal reported.
+    refused: Option<String>,
+}
+
 /// A [`Gateway`] event.
 #[derive(Debug)]
 pub(crate) enum GatewayEvent {
@@ -99,6 +130,8 @@ pub(crate) enum GatewayEvent {
     Removed(Mapping),
     /// There was a failure removing the mapped port.
     RemovalFailure(Mapping, Box<dyn Error + Send + Sync + 'static>),
+    /// The router's public address changed.
+    ExternalAddr(IpAddr),
 }
 
 /// Mapping of a Protocol and Port on the gateway.
@@ -128,8 +161,12 @@ impl Mapping {
 enum GatewayState {
     Searching(oneshot::Receiver<Result<Gateway, Box<dyn std::error::Error + Send + Sync>>>),
     Available(Gateway),
-    GatewayNotFound,
-    NonRoutableGateway(IpAddr),
+    /// Why the search failed, and when to search again.
+    GatewayNotFound(String, Delay),
+    /// When to search again.
+    NonRoutableGateway(Delay),
+    /// Every mapping was given up: when to search again.
+    Refused(Delay),
 }
 
 /// The event produced by `Behaviour`.
@@ -149,10 +186,19 @@ pub enum Event {
         /// The external address that is no longer reachable.
         external_addr: Multiaddr,
     },
-    /// The IGD gateway was not found.
+    /// The IGD gateway was not found. It is searched for again, and this is
+    /// emitted again only if the reason changes.
     GatewayNotFound,
-    /// The Gateway is not exposed directly to the public network.
+    /// The Gateway is not exposed directly to the public network. It is searched
+    /// for again.
     NonRoutableGateway,
+    /// The router refused to map a listen address, for a reason not reported
+    /// before. It is asked again: a few times for a new mapping, and for as long
+    /// as the address is listened on for one that had succeeded.
+    MappingFailed {
+        local_addr: Multiaddr,
+        error: String,
+    },
 }
 
 /// A [`NetworkBehaviour`] for UPnP port mapping. Automatically tries to map the external port
@@ -173,17 +219,385 @@ pub struct Behaviour {
     remove_requests: HashMap<Mapping, u32>,
 
     /// Pending behaviour events to be emitted.
-    pending_events: VecDeque<Event>,
+    pending_events: VecDeque<ToSwarm<Event, libp2p_swarm::THandlerInEvent<Behaviour>>>,
+
+    /// The local networks, read again before each search.
+    lans: Lans,
+
+    /// Every listen address that can be mapped, to ask a router found later.
+    listening: HashMap<Mapping, Listened>,
+
+    /// Waits to search again since a mapping last succeeded, for the back-off.
+    failed_searches: u32,
+
+    /// Why there was no usable router, as last reported.
+    reported: Option<String>,
+
+    /// Whether any mapping ever succeeded: if the router then refuses everything
+    /// it is no longer the one to ask.
+    has_mapped: bool,
 }
 
 impl Default for Behaviour {
     fn default() -> Self {
+        Self::searching(Vec::new)
+    }
+}
+
+impl Behaviour {
+    /// Looks for the router of each of `lans`, (this PC's address, the router's)
+    /// per local network, before searching by multicast alone. `lans` runs on a
+    /// blocking thread before every search: asking the system may take a while.
+    pub fn searching(lans: impl Fn() -> Vec<(Ipv4Addr, Ipv4Addr)> + Send + Sync + 'static) -> Self {
+        let lans: Lans = Arc::new(lans);
+        let search = crate::tokio::search_gateway(lans.clone());
+        Self::new(lans, GatewayState::Searching(search))
+    }
+
+    fn new(lans: Lans, state: GatewayState) -> Self {
         Self {
-            state: GatewayState::Searching(crate::tokio::search_gateway()),
+            state,
             mappings: Default::default(),
             add_requests: Default::default(),
             remove_requests: Default::default(),
             pending_events: VecDeque::new(),
+            lans,
+            listening: Default::default(),
+            failed_searches: 0,
+            reported: None,
+            has_mapped: false,
+        }
+    }
+
+    /// Why no router was found, once `Event::GatewayNotFound` was emitted.
+    pub fn search_error(&self) -> Option<&str> {
+        match &self.state {
+            GatewayState::GatewayNotFound(error, _) => Some(error),
+            _ => None,
+        }
+    }
+
+    fn search(&mut self) {
+        self.state = GatewayState::Searching(crate::tokio::search_gateway(self.lans.clone()));
+    }
+
+    fn searched(&mut self, result: Result<Gateway, Box<dyn Error + Send + Sync>>) {
+        match result {
+            Ok(gateway) if is_addr_global(gateway.external_addr) => {
+                self.reported = None;
+                // What this router refuses is news again, after having said there was none.
+                for listened in self.listening.values_mut() {
+                    listened.refused = None;
+                }
+                self.state = GatewayState::Available(gateway);
+                let listened: Vec<Mapping> = self.listening.keys().cloned().collect();
+                for mapping in listened {
+                    let retry_count = match self.add_requests.remove(&mapping) {
+                        Some(
+                            AddRequestState::AwaitingResponse { retry_count }
+                            | AddRequestState::Failed { retry_count, .. },
+                        ) => retry_count,
+                        None => 0,
+                    };
+                    self.ask(mapping, retry_count);
+                }
+            }
+            Ok(gateway) => self.off_the_internet(gateway.external_addr),
+            Err(err) => {
+                tracing::debug!("could not find gateway: {err}");
+                let why = err.to_string();
+                self.report(&why, Event::GatewayNotFound);
+                let retry = self.next_search();
+                self.state = GatewayState::GatewayNotFound(why, retry);
+            }
+        }
+    }
+
+    fn off_the_internet(&mut self, address: IpAddr) {
+        tracing::debug!(gateway_address=%address, "the gateway is not routable");
+        self.report(&address.to_string(), Event::NonRoutableGateway);
+        let retry = self.next_search();
+        self.state = GatewayState::NonRoutableGateway(retry);
+    }
+
+    /// Emits `event` unless `why` there is no usable router was already reported.
+    fn report(&mut self, why: &str, event: Event) {
+        if self.reported.as_deref() != Some(why) {
+            self.reported = Some(why.to_owned());
+            self.pending_events.push_back(ToSwarm::GenerateEvent(event));
+        }
+    }
+
+    fn next_search(&mut self) -> Delay {
+        let delay = retry_delay(self.failed_searches, true);
+        self.failed_searches = self.failed_searches.saturating_add(1);
+        Delay::new(delay)
+    }
+
+    /// Asks the router, if there is one, for `mapping`.
+    fn ask(&mut self, mapping: Mapping, retry_count: u32) {
+        let GatewayState::Available(gateway) = &mut self.state else {
+            return;
+        };
+        if let Err(err) = gateway.sender.try_send(GatewayRequest::AddMapping {
+            mapping: mapping.clone(),
+            duration: MAPPING_DURATION,
+        }) {
+            tracing::debug!(
+                multiaddress=%mapping.multiaddr,
+                "could not request port mapping for multiaddress on the gateway: {}",
+                err
+            );
+            // `renew_mappings` sends it later.
+            self.add_requests.insert(
+                mapping,
+                AddRequestState::Failed {
+                    retry_count,
+                    next_retry: Delay::new(SEND_RETRY_DELAY),
+                },
+            );
+        } else {
+            self.add_requests
+                .insert(mapping, AddRequestState::AwaitingResponse { retry_count });
+        }
+    }
+
+    /// Asks the router to remove `mapping`, after `attempts` failed removals.
+    fn unmap(&mut self, mapping: Mapping, attempts: u32) {
+        let GatewayState::Available(gateway) = &mut self.state else {
+            return;
+        };
+        if let Err(err) = gateway
+            .sender
+            .try_send(GatewayRequest::RemoveMapping(mapping.clone()))
+        {
+            tracing::debug!(
+                multiaddress=%mapping.multiaddr,
+                "could not request port removal for multiaddress on the gateway: {}",
+                err
+            );
+        } else {
+            self.remove_requests.insert(mapping, attempts);
+        }
+    }
+
+    /// Tells that `mapping` no longer reaches this node at the address `gateway`.
+    fn expired(&mut self, mapping: &Mapping, gateway: IpAddr) {
+        let external_addr = mapping.external_addr(gateway);
+        self.pending_events
+            .push_back(ToSwarm::ExternalAddrExpired(external_addr.clone()));
+        self.pending_events
+            .push_back(ToSwarm::GenerateEvent(Event::ExpiredExternalAddr {
+                local_addr: mapping.multiaddr.clone(),
+                external_addr,
+            }));
+    }
+
+    /// Tells that `mapping` reaches this node at the address `gateway`.
+    fn confirmed(&mut self, mapping: &Mapping, gateway: IpAddr) {
+        let external_addr = mapping.external_addr(gateway);
+        self.pending_events
+            .push_back(ToSwarm::ExternalAddrConfirmed(external_addr.clone()));
+        self.pending_events
+            .push_back(ToSwarm::GenerateEvent(Event::NewExternalAddr {
+                local_addr: mapping.multiaddr.clone(),
+                external_addr,
+            }));
+    }
+
+    fn on_gateway_event(&mut self, event: GatewayEvent) {
+        let GatewayState::Available(gateway) = &mut self.state else {
+            return;
+        };
+        let external = gateway.external_addr;
+        match event {
+            GatewayEvent::Mapped(mapping) => {
+                self.add_requests.remove(&mapping);
+
+                let key = (mapping.protocol, mapping.internal_addr.port());
+                let same_port = |m: &Mapping| (m.protocol, m.internal_addr.port()) == key;
+
+                let Some(listened) = self.listening.get_mut(&mapping) else {
+                    // It stopped being listened on while the request was in flight.
+                    if !self.mappings.contains_key(&key)
+                        && !self.listening.keys().any(same_port)
+                        && !self.remove_requests.keys().any(same_port)
+                    {
+                        self.unmap(mapping, 0);
+                    }
+                    return;
+                };
+                *listened = Listened {
+                    mapped: true,
+                    refused: None,
+                };
+                self.has_mapped = true;
+                self.failed_searches = 0;
+
+                if let Vacant(e) = self.mappings.entry(key) {
+                    // New mapping or retry success: insert the active entry.
+                    e.insert((
+                        mapping.clone(),
+                        Delay::new(Duration::from_secs(MAPPING_TIMEOUT)),
+                    ));
+                    tracing::debug!(
+                        address=%mapping.internal_addr,
+                        protocol=%mapping.protocol,
+                        "successfully mapped UPnP for protocol"
+                    );
+                    self.confirmed(&mapping, external);
+                } else {
+                    // Renewal: refresh the timeout in-place.
+                    if let Some((_, timeout)) = self.mappings.get_mut(&key) {
+                        *timeout = Delay::new(Duration::from_secs(MAPPING_TIMEOUT));
+                    }
+                    tracing::debug!(
+                        address=%mapping.internal_addr,
+                        protocol=%mapping.protocol,
+                        "successfully renewed UPnP mapping for protocol"
+                    );
+                }
+            }
+            GatewayEvent::MapFailure(mapping, err) => {
+                let retry_count = match self.add_requests.remove(&mapping) {
+                    Some(AddRequestState::AwaitingResponse { retry_count }) => retry_count,
+                    other => {
+                        tracing::debug!(
+                            mapping=?mapping,
+                            existing_state=?other,
+                            "received MapFailure for mapping not in AwaitingResponse state, ignoring"
+                        );
+                        return;
+                    }
+                };
+
+                let key = (mapping.protocol, mapping.internal_addr.port());
+                let new_retry_count = retry_count.saturating_add(1);
+                // The router still holds the mapping of a renewal that failed (its lease is
+                // far longer than the wait between renewals): one slow answer does not
+                // close the port. Refused again and again, it is taken for gone.
+                let was_active = self.mappings.contains_key(&key);
+                let gone = was_active && new_retry_count >= SEARCH_AFTER_REFUSALS;
+                if gone {
+                    self.mappings.remove(&key);
+                }
+
+                let error = err.to_string();
+                let (mut renewal, mut news) = (was_active, true);
+                if let Some(listened) = self.listening.get_mut(&mapping) {
+                    listened.mapped |= was_active;
+                    renewal = listened.mapped;
+                    news = listened.refused.as_ref() != Some(&error);
+                    listened.refused = Some(error.clone());
+                }
+
+                if renewal || new_retry_count < MAX_RETRY_ATTEMPTS {
+                    self.add_requests.insert(
+                        mapping.clone(),
+                        AddRequestState::Failed {
+                            retry_count: new_retry_count,
+                            next_retry: Delay::new(retry_delay(retry_count, renewal)),
+                        },
+                    );
+                } else {
+                    tracing::warn!(
+                        address=%mapping.internal_addr,
+                        protocol=%mapping.protocol,
+                        "giving up on UPnP mapping after {new_retry_count} attempts"
+                    );
+                    // In-flight gateway requests entry already removed; leave it
+                    // gone.
+                }
+
+                tracing::debug!(
+                    address=%mapping.internal_addr,
+                    protocol=%mapping.protocol,
+                    retry_count=%new_retry_count,
+                    "failed to map UPnP mapped for protocol: {error}"
+                );
+                if gone {
+                    self.expired(&mapping, external);
+                }
+                // Nor is it news while the port is still open; it is once it is gone.
+                if gone || (news && !was_active) {
+                    self.pending_events
+                        .push_back(ToSwarm::GenerateEvent(Event::MappingFailed {
+                            local_addr: mapping.multiaddr,
+                            error,
+                        }));
+                }
+                if (renewal || self.has_mapped)
+                    && new_retry_count % SEARCH_AFTER_REFUSALS == 0
+                    && self.mappings.is_empty()
+                {
+                    self.search();
+                } else if self.mappings.is_empty() && self.add_requests.is_empty() {
+                    // All given up: this router, or one that replaces it, is
+                    // searched for after a wait that grows each time.
+                    let retry = self.next_search();
+                    self.state = GatewayState::Refused(retry);
+                }
+            }
+            GatewayEvent::Removed(mapping) => {
+                tracing::debug!(
+                    address=%mapping.internal_addr,
+                    protocol=%mapping.protocol,
+                    "successfully removed UPnP mapping for protocol"
+                );
+                self.remove_requests.remove(&mapping);
+            }
+            GatewayEvent::RemovalFailure(mapping, err) => {
+                let Some(retry_count) = self.remove_requests.remove(&mapping) else {
+                    tracing::warn!(
+                        mapping=?mapping,
+                        "received RemovalFailure for unknown mapping, ignoring"
+                    );
+                    return;
+                };
+                let key = (mapping.protocol, mapping.internal_addr.port());
+                let same_port = |m: &Mapping| (m.protocol, m.internal_addr.port()) == key;
+                if self.mappings.contains_key(&key) || self.listening.keys().any(same_port) {
+                    // The port was asked for again meanwhile, at another address: removing
+                    // it now would close it.
+                    return;
+                }
+                let new_retry_count = retry_count + 1;
+                if new_retry_count < MAX_RETRY_ATTEMPTS {
+                    tracing::debug!(
+                        address=%mapping.internal_addr,
+                        protocol=%mapping.protocol,
+                        retry_count=%new_retry_count,
+                        "could not remove UPnP mapping for protocol, retrying: {err}"
+                    );
+                    self.unmap(mapping, new_retry_count);
+                } else {
+                    tracing::warn!(
+                        address=%mapping.internal_addr,
+                        protocol=%mapping.protocol,
+                        "giving up on UPnP removal after {new_retry_count} attempts: {err}"
+                    );
+                    // Entry already removed; leave it gone.
+                }
+            }
+            GatewayEvent::ExternalAddr(address) => {
+                if address == external {
+                    return;
+                }
+                let active: Vec<Mapping> = self.mappings.values().map(|(m, _)| m.clone()).collect();
+                if is_addr_global(address) {
+                    gateway.external_addr = address;
+                    for mapping in &active {
+                        self.expired(mapping, external);
+                        self.confirmed(mapping, address);
+                    }
+                } else {
+                    self.mappings.clear();
+                    for mapping in &active {
+                        self.expired(mapping, external);
+                    }
+                    self.off_the_internet(address);
+                }
+            }
         }
     }
 }
@@ -226,6 +640,14 @@ impl NetworkBehaviour for Behaviour {
                     return;
                 };
 
+                let mapping = Mapping {
+                    listener_id,
+                    protocol,
+                    internal_addr: addr,
+                    multiaddr: multiaddr.clone(),
+                };
+                self.listening.entry(mapping.clone()).or_default();
+
                 if self.mappings.contains_key(&(protocol, addr.port())) {
                     tracing::debug!(
                         multiaddress=%multiaddr,
@@ -233,54 +655,7 @@ impl NetworkBehaviour for Behaviour {
                     );
                     return;
                 }
-
-                let mapping = Mapping {
-                    listener_id,
-                    protocol,
-                    internal_addr: addr,
-                    multiaddr: multiaddr.clone(),
-                };
-
-                match &mut self.state {
-                    GatewayState::Searching(_) => {
-                        // Gateway not yet found; remember this mapping so it can be sent once the
-                        // gateway becomes available.
-                        self.add_requests
-                            .insert(mapping, AddRequestState::WaitingForGateway);
-                    }
-                    GatewayState::Available(gateway) => {
-                        let duration = MAPPING_DURATION;
-                        if let Err(err) = gateway.sender.try_send(GatewayRequest::AddMapping {
-                            mapping: mapping.clone(),
-                            duration,
-                        }) {
-                            tracing::debug!(
-                                multiaddress=%mapping.multiaddr,
-                                "could not request port mapping for multiaddress on the gateway: {}",
-                                err
-                            );
-                        } else {
-                            self.add_requests.insert(
-                                mapping,
-                                AddRequestState::AwaitingResponse { retry_count: 0 },
-                            );
-                        }
-                    }
-                    GatewayState::GatewayNotFound => {
-                        tracing::debug!(
-                            multiaddres=%multiaddr,
-                            "network gateway not found, UPnP port mapping of multiaddres discarded"
-                        );
-                    }
-                    GatewayState::NonRoutableGateway(addr) => {
-                        tracing::debug!(
-                            multiaddress=%multiaddr,
-                            network_gateway_ip=%addr,
-                            "the network gateway is not exposed to the public network. /
-                             UPnP port mapping of multiaddress discarded"
-                        );
-                    }
-                };
+                self.ask(mapping, 0);
             }
             FromSwarm::ExpiredListenAddr(ExpiredListenAddr {
                 listener_id,
@@ -292,36 +667,33 @@ impl NetworkBehaviour for Behaviour {
                     return;
                 };
 
-                match &mut self.state {
-                    GatewayState::Searching(_) => {
-                        // Gateway not yet found; cancel the pending AddMapping if present.
-                        let mapping = Mapping {
-                            listener_id,
-                            protocol,
-                            internal_addr: addr,
-                            multiaddr: multiaddr.clone(),
-                        };
-                        self.add_requests.remove(&mapping);
+                let mapping = Mapping {
+                    listener_id,
+                    protocol,
+                    internal_addr: addr,
+                    multiaddr: multiaddr.clone(),
+                };
+                self.listening.remove(&mapping);
+                self.add_requests.remove(&mapping);
+                if let GatewayState::Available(gateway) = &self.state
+                    && let external = gateway.external_addr
+                    && let Some((mapping, _timeout)) =
+                        self.mappings.remove(&(protocol, addr.port()))
+                {
+                    // Mappings are one per protocol and port, so no other one
+                    // provides this external address.
+                    self.expired(&mapping, external);
+                    let key = (mapping.protocol, mapping.internal_addr.port());
+                    self.unmap(mapping, 0);
+                    // The port may still be listened on at another address.
+                    let other = self
+                        .listening
+                        .keys()
+                        .find(|m| (m.protocol, m.internal_addr.port()) == key)
+                        .cloned();
+                    if let Some(other) = other {
+                        self.ask(other, 0);
                     }
-                    GatewayState::Available(gateway) => {
-                        if let Some((mapping, _state)) =
-                            self.mappings.remove(&(protocol, addr.port()))
-                        {
-                            if let Err(err) = gateway
-                                .sender
-                                .try_send(GatewayRequest::RemoveMapping(mapping.clone()))
-                            {
-                                tracing::debug!(
-                                    multiaddress=%mapping.multiaddr,
-                                    "could not request port removal for multiaddress on the gateway: {}",
-                                    err
-                                );
-                            } else {
-                                self.remove_requests.insert(mapping, 0);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
             _ => {}
@@ -342,237 +714,41 @@ impl NetworkBehaviour for Behaviour {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, libp2p_swarm::THandlerInEvent<Self>>> {
-        // If there are pending addresses to be emitted we emit them.
-        if let Some(event) = self.pending_events.pop_front() {
-            return Poll::Ready(ToSwarm::GenerateEvent(event));
-        }
-
         // Loop through the gateway state so that if it changes from `Searching` to `Available`
         // we poll the pending mapping requests.
         loop {
+            // If there are pending addresses to be emitted we emit them.
+            if let Some(event) = self.pending_events.pop_front() {
+                return Poll::Ready(event);
+            }
+
             match self.state {
                 GatewayState::Searching(ref mut fut) => match Pin::new(fut).poll(cx) {
-                    Poll::Ready(Ok(result)) => match result {
-                        Ok(mut gateway) => {
-                            if !is_addr_global(gateway.external_addr) {
-                                self.state =
-                                    GatewayState::NonRoutableGateway(gateway.external_addr);
-                                tracing::debug!(
-                                    gateway_address=%gateway.external_addr,
-                                    "the gateway is not routable"
-                                );
-                                return Poll::Ready(ToSwarm::GenerateEvent(
-                                    Event::NonRoutableGateway,
-                                ));
-                            }
-                            // Send AddMapping for all addresses that were waiting for
-                            // the gateway to become available.
-                            let waiting: Vec<Mapping> = self
-                                .add_requests
-                                .iter()
-                                .filter(|(_, s)| matches!(s, AddRequestState::WaitingForGateway))
-                                .map(|(m, _)| m.clone())
-                                .collect();
-                            for mapping in waiting {
-                                let duration = MAPPING_DURATION;
-                                if let Err(err) =
-                                    gateway.sender.try_send(GatewayRequest::AddMapping {
-                                        mapping: mapping.clone(),
-                                        duration,
-                                    })
-                                {
-                                    tracing::debug!(
-                                        multiaddress=%mapping.multiaddr,
-                                        "could not request port mapping for multiaddress on the gateway: {}",
-                                        err
-                                    );
-                                    self.add_requests.remove(&mapping);
-                                } else {
-                                    self.add_requests.insert(
-                                        mapping,
-                                        AddRequestState::AwaitingResponse { retry_count: 0 },
-                                    );
-                                }
-                            }
-                            self.state = GatewayState::Available(gateway);
-                        }
-                        Err(err) => {
-                            tracing::debug!("could not find gateway: {err}");
-                            self.state = GatewayState::GatewayNotFound;
-                            return Poll::Ready(ToSwarm::GenerateEvent(Event::GatewayNotFound));
-                        }
-                    },
-                    Poll::Ready(Err(err)) => {
-                        // The sender channel has been dropped. This typically indicates a shutdown
-                        // process is underway.
-                        tracing::debug!("sender has been dropped: {err}");
-                        self.state = GatewayState::GatewayNotFound;
-                        return Poll::Ready(ToSwarm::GenerateEvent(Event::GatewayNotFound));
+                    // An error here means the sender was dropped, typically on shutdown.
+                    Poll::Ready(result) => {
+                        self.searched(result.unwrap_or_else(|err| Err(err.into())));
                     }
                     Poll::Pending => return Poll::Pending,
                 },
                 GatewayState::Available(ref mut gateway) => {
                     // Poll pending mapping requests.
-                    if let Poll::Ready(Some(result)) = gateway.receiver.poll_next_unpin(cx) {
-                        match result {
-                            GatewayEvent::Mapped(mapping) => {
-                                self.add_requests.remove(&mapping);
-
-                                let key = (mapping.protocol, mapping.internal_addr.port());
-
-                                if let Vacant(e) = self.mappings.entry(key) {
-                                    // New mapping or retry success: insert the active entry.
-                                    e.insert((
-                                        mapping.clone(),
-                                        Delay::new(Duration::from_secs(MAPPING_TIMEOUT)),
-                                    ));
-                                    let external_multiaddr =
-                                        mapping.external_addr(gateway.external_addr);
-                                    self.pending_events.push_back(Event::NewExternalAddr {
-                                        local_addr: mapping.multiaddr,
-                                        external_addr: external_multiaddr.clone(),
-                                    });
-                                    tracing::debug!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        "successfully mapped UPnP for protocol"
-                                    );
-                                    return Poll::Ready(ToSwarm::ExternalAddrConfirmed(
-                                        external_multiaddr,
-                                    ));
-                                } else {
-                                    // Renewal: refresh the timeout in-place.
-                                    if let Some((_, timeout)) = self.mappings.get_mut(&key) {
-                                        *timeout = Delay::new(Duration::from_secs(MAPPING_TIMEOUT));
-                                    }
-                                    tracing::debug!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        "successfully renewed UPnP mapping for protocol"
-                                    );
-                                }
-                            }
-                            GatewayEvent::MapFailure(mapping, err) => {
-                                let retry_count = match self.add_requests.remove(&mapping) {
-                                    Some(AddRequestState::AwaitingResponse { retry_count }) => {
-                                        retry_count
-                                    }
-                                    other => {
-                                        tracing::warn!(
-                                            mapping=?mapping,
-                                            existing_state=?other,
-                                            "received MapFailure for mapping not in AwaitingResponse state, ignoring"
-                                        );
-                                        continue;
-                                    }
-                                };
-
-                                let key = (mapping.protocol, mapping.internal_addr.port());
-                                // Remove the Active entry if present (renewal failure).
-                                let was_active = self.mappings.remove(&key).is_some();
-
-                                let new_retry_count = retry_count + 1;
-                                if new_retry_count < MAX_RETRY_ATTEMPTS {
-                                    let delay_secs = std::cmp::min(
-                                        BASE_RETRY_DELAY_SECS
-                                            .saturating_mul(2_u64.pow(retry_count)),
-                                        MAX_RETRY_DELAY_SECS,
-                                    );
-                                    self.add_requests.insert(
-                                        mapping.clone(),
-                                        AddRequestState::Failed {
-                                            retry_count: new_retry_count,
-                                            next_retry: Delay::new(Duration::from_secs(delay_secs)),
-                                        },
-                                    );
-                                } else {
-                                    tracing::warn!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        "giving up on UPnP mapping after {new_retry_count} attempts"
-                                    );
-                                    // In-flight gateway requests entry already removed; leave it
-                                    // gone.
-                                }
-
-                                if was_active {
-                                    tracing::debug!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        "failed to remap UPnP mapped for protocol: {err}"
-                                    );
-                                    let external_multiaddr =
-                                        mapping.external_addr(gateway.external_addr);
-                                    self.pending_events.push_back(Event::ExpiredExternalAddr {
-                                        local_addr: mapping.multiaddr,
-                                        external_addr: external_multiaddr.clone(),
-                                    });
-                                    return Poll::Ready(ToSwarm::ExternalAddrExpired(
-                                        external_multiaddr,
-                                    ));
-                                } else {
-                                    tracing::debug!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        retry_count=%new_retry_count,
-                                        "failed to map UPnP mapped for protocol: {err}"
-                                    );
-                                }
-                            }
-                            GatewayEvent::Removed(mapping) => {
-                                tracing::debug!(
-                                    address=%mapping.internal_addr,
-                                    protocol=%mapping.protocol,
-                                    "successfully removed UPnP mapping for protocol"
-                                );
-                                self.remove_requests.remove(&mapping);
-                            }
-                            GatewayEvent::RemovalFailure(mapping, err) => {
-                                let Some(retry_count) = self.remove_requests.remove(&mapping)
-                                else {
-                                    tracing::warn!(
-                                        mapping=?mapping,
-                                        "received RemovalFailure for unknown mapping, ignoring"
-                                    );
-                                    continue;
-                                };
-                                let new_retry_count = retry_count + 1;
-                                if new_retry_count < MAX_RETRY_ATTEMPTS {
-                                    tracing::debug!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        retry_count=%new_retry_count,
-                                        "could not remove UPnP mapping for protocol, retrying: {err}"
-                                    );
-                                    if let Err(err) = gateway
-                                        .sender
-                                        .try_send(GatewayRequest::RemoveMapping(mapping.clone()))
-                                    {
-                                        tracing::debug!(
-                                            multiaddress=%mapping.multiaddr,
-                                            "could not request port removal for multiaddress on the gateway: {}",
-                                            err
-                                        );
-                                    } else {
-                                        self.remove_requests.insert(mapping, new_retry_count);
-                                    }
-                                } else {
-                                    tracing::warn!(
-                                        address=%mapping.internal_addr,
-                                        protocol=%mapping.protocol,
-                                        "giving up on UPnP removal after {new_retry_count} attempts: {err}"
-                                    );
-                                    // Entry already removed; leave it gone.
-                                }
-                            }
-                        }
+                    if let Poll::Ready(Some(event)) = gateway.receiver.poll_next_unpin(cx) {
+                        self.on_gateway_event(event);
+                        continue;
                     }
 
                     // Renew expired and request inactive mappings.
                     renew_mappings(&mut self.mappings, &mut self.add_requests, gateway, cx);
                     return Poll::Pending;
                 }
-                _ => return Poll::Pending,
+                GatewayState::GatewayNotFound(_, ref mut retry)
+                | GatewayState::NonRoutableGateway(ref mut retry)
+                | GatewayState::Refused(ref mut retry) => {
+                    if Pin::new(retry).poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.search();
+                }
             }
         }
     }
@@ -633,7 +809,16 @@ fn renew_mappings(
                     "could not retry port mapping for multiaddress on the gateway: {}",
                     err
                 );
-                // Entry already removed; drop it rather than re-inserting.
+                let mut next_retry = Delay::new(SEND_RETRY_DELAY);
+                // Not ready yet: polled to be woken when it is.
+                let _ = Pin::new(&mut next_retry).poll(cx);
+                add_requests.insert(
+                    mapping,
+                    AddRequestState::Failed {
+                        retry_count,
+                        next_retry,
+                    },
+                );
             } else {
                 add_requests.insert(mapping, AddRequestState::AwaitingResponse { retry_count });
             }
@@ -679,27 +864,36 @@ mod tests {
 
     use super::*;
 
-    fn build_behaviour_with_gateway() -> (
-        Behaviour,
+    /// A gateway with public address `external`, and the two ends a test holds.
+    fn gateway(
+        external: &str,
+    ) -> (
+        Gateway,
         mpsc::Sender<GatewayEvent>,
         mpsc::Receiver<GatewayRequest>,
     ) {
         let (req_tx, req_rx) = mpsc::channel(10);
         let (event_tx, event_rx) = mpsc::channel(10);
-        let gateway = crate::tokio::Gateway {
+        let gateway = Gateway {
             sender: req_tx,
             receiver: event_rx,
-            external_addr: "203.0.113.1".parse().unwrap(), /* TEST-NET-3 (RFC 5737), passes
-                                                            * is_addr_global() */
+            external_addr: external.parse().unwrap(),
         };
-        let behaviour = Behaviour {
-            state: GatewayState::Available(gateway),
-            mappings: Default::default(),
-            add_requests: Default::default(),
-            remove_requests: Default::default(),
-            pending_events: VecDeque::new(),
-        };
-        (behaviour, event_tx, req_rx)
+        (gateway, event_tx, req_rx)
+    }
+
+    fn build_behaviour_with_gateway() -> (
+        Behaviour,
+        mpsc::Sender<GatewayEvent>,
+        mpsc::Receiver<GatewayRequest>,
+    ) {
+        // Any address that passes is_addr_global().
+        let (gateway, event_tx, req_rx) = gateway("1.1.1.1");
+        (
+            Behaviour::new(Arc::new(Vec::new), GatewayState::Available(gateway)),
+            event_tx,
+            req_rx,
+        )
     }
 
     fn build_mapping(listener_id: ListenerId, ip: Ipv4Addr, port: u16) -> Mapping {
@@ -1010,5 +1204,688 @@ mod tests {
         assert!(behaviour.mappings.is_empty());
         assert!(behaviour.add_requests.is_empty());
         assert!(behaviour.remove_requests.is_empty());
+    }
+
+    /// Every event the behaviour has ready.
+    fn events(behaviour: &mut Behaviour, cx: &mut Context<'_>) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Poll::Ready(to_swarm) = behaviour.poll(cx) {
+            if let ToSwarm::GenerateEvent(event) = to_swarm {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_refused_mapping_is_reported() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let listener_id = ListenerId::next();
+        let ip: Ipv4Addr = "192.168.1.100".parse().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let addr: Multiaddr = format!("/ip4/{ip}/tcp/9000").parse().unwrap();
+        behaviour.on_swarm_event(FromSwarm::NewListenAddr(NewListenAddr {
+            listener_id,
+            addr: &addr,
+        }));
+        assert!(req_rx.poll_next_unpin(&mut cx).is_ready());
+
+        event_tx
+            .try_send(GatewayEvent::MapFailure(
+                build_mapping(listener_id, ip, 9000),
+                Box::new(Error::other("mock failure")),
+            ))
+            .unwrap();
+        let events = events(&mut behaviour, &mut cx);
+        assert!(
+            matches!(&events[..], [Event::MappingFailed { local_addr, error }]
+                if *local_addr == addr && error.contains("mock failure")),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_router_found_again_that_refuses_the_same_is_reported_again() {
+        let (mut behaviour, _event_tx, _req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        behaviour.listening.insert(
+            mapping.clone(),
+            Listened {
+                mapped: false,
+                refused: Some("mock failure".into()),
+            },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let (found, mut event_tx, _requests) = gateway("1.1.1.1");
+        behaviour.searched(Ok(found));
+        event_tx
+            .try_send(GatewayEvent::MapFailure(
+                mapping,
+                Box::new(Error::other("mock failure")),
+            ))
+            .unwrap();
+        let events = events(&mut behaviour, &mut cx);
+        assert!(
+            matches!(&events[..], [Event::MappingFailed { .. }]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_renewal_that_fails_once_keeps_the_port_open() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = renewing(&mut behaviour, &mut req_rx);
+        let mut cx = Context::from_waker(Waker::noop());
+        event_tx
+            .try_send(GatewayEvent::MapFailure(
+                mapping.clone(),
+                Box::new(Error::other("timed out")),
+            ))
+            .unwrap();
+        assert!(events(&mut behaviour, &mut cx).is_empty());
+        assert!(behaviour.mappings.contains_key(&(mapping.protocol, 9000)));
+        assert!(matches!(
+            behaviour.add_requests.get(&mapping),
+            Some(AddRequestState::Failed { retry_count: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_failed_removal_is_not_repeated_over_a_port_wanted_again() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mut cx = Context::from_waker(Waker::noop());
+        let listener_id = ListenerId::next();
+        let old = build_mapping(listener_id, Ipv4Addr::new(192, 168, 1, 100), 9000);
+        let new = build_mapping(listener_id, Ipv4Addr::new(192, 168, 1, 101), 9000);
+        behaviour
+            .listening
+            .insert(new.clone(), Listened::default());
+        behaviour.remove_requests.insert(old.clone(), 0);
+        event_tx
+            .try_send(GatewayEvent::RemovalFailure(
+                old.clone(),
+                Box::new(Error::other("timed out")),
+            ))
+            .unwrap();
+        events(&mut behaviour, &mut cx);
+        assert!(req_rx.poll_next_unpin(&mut cx).is_pending());
+        assert!(behaviour.remove_requests.is_empty());
+
+        // Nobody listens on the port any more: the removal is repeated.
+        behaviour.listening.clear();
+        behaviour.remove_requests.insert(old.clone(), 0);
+        event_tx
+            .try_send(GatewayEvent::RemovalFailure(
+                old,
+                Box::new(Error::other("timed out")),
+            ))
+            .unwrap();
+        events(&mut behaviour, &mut cx);
+        assert!(matches!(
+            req_rx.poll_next_unpin(&mut cx),
+            Poll::Ready(Some(GatewayRequest::RemoveMapping(_)))
+        ));
+    }
+
+    #[test]
+    fn a_renewal_refused_again_and_again_is_reported_after_the_address_expires() {
+        let (mut behaviour, mut event_tx, _req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        let mut cx = Context::from_waker(Waker::noop());
+        behaviour.mappings.insert(
+            (mapping.protocol, 9000),
+            (
+                mapping.clone(),
+                Delay::new(Duration::from_secs(MAPPING_TIMEOUT)),
+            ),
+        );
+        // Another mapping still works, so the router is not looked for again.
+        let other = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9001);
+        behaviour.mappings.insert(
+            (other.protocol, 9001),
+            (other, Delay::new(Duration::from_secs(MAPPING_TIMEOUT))),
+        );
+        behaviour.add_requests.insert(
+            mapping.clone(),
+            AddRequestState::AwaitingResponse {
+                retry_count: SEARCH_AFTER_REFUSALS - 1,
+            },
+        );
+
+        event_tx
+            .try_send(GatewayEvent::MapFailure(
+                mapping,
+                Box::new(Error::other("mock failure")),
+            ))
+            .unwrap();
+        let events = events(&mut behaviour, &mut cx);
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    Event::ExpiredExternalAddr { .. },
+                    Event::MappingFailed { .. }
+                ]
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_mapping_is_asked_for_again_when_its_timer_ends() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        let mut cx = Context::from_waker(Waker::noop());
+        behaviour.mappings.insert(
+            (mapping.protocol, 9000),
+            (mapping.clone(), Delay::new(Duration::ZERO)),
+        );
+        behaviour
+            .listening
+            .insert(mapping.clone(), Listened::default());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(events(&mut behaviour, &mut cx).is_empty());
+        assert!(matches!(
+            req_rx.poll_next_unpin(&mut cx),
+            Poll::Ready(Some(GatewayRequest::AddMapping { mapping: asked, duration: 3600 }))
+                if asked == mapping
+        ));
+
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        assert!(events(&mut behaviour, &mut cx).is_empty());
+        assert!(behaviour.mappings.contains_key(&(mapping.protocol, 9000)));
+        assert!(behaviour.add_requests.is_empty());
+    }
+
+    #[test]
+    fn a_vanished_mapping_is_back_within_five_minutes() {
+        assert_eq!(MAPPING_TIMEOUT, 300);
+        assert_eq!(MAPPING_DURATION, 3600);
+    }
+
+    /// Refuses the request in flight for `mapping`, then lets its back-off elapse.
+    /// Returns whether the mapping was asked for again.
+    fn refuse_and_wait(
+        behaviour: &mut Behaviour,
+        event_tx: &mut mpsc::Sender<GatewayEvent>,
+        req_rx: &mut mpsc::Receiver<GatewayRequest>,
+        mapping: &Mapping,
+    ) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        event_tx
+            .try_send(GatewayEvent::MapFailure(
+                mapping.clone(),
+                Box::new(Error::other("mock failure")),
+            ))
+            .unwrap();
+        events(behaviour, &mut cx);
+        if let Some(AddRequestState::Failed { next_retry, .. }) =
+            behaviour.add_requests.get_mut(mapping)
+        {
+            *next_retry = Delay::new(Duration::ZERO);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        events(behaviour, &mut cx);
+        matches!(
+            req_rx.poll_next_unpin(&mut cx),
+            Poll::Ready(Some(GatewayRequest::AddMapping { .. }))
+        )
+    }
+
+    /// A mapping that had succeeded and whose renewal has just been asked for.
+    fn renewing(behaviour: &mut Behaviour, req_rx: &mut mpsc::Receiver<GatewayRequest>) -> Mapping {
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        let mut cx = Context::from_waker(Waker::noop());
+        behaviour
+            .listening
+            .insert(mapping.clone(), Listened::default());
+        behaviour.mappings.insert(
+            (mapping.protocol, 9000),
+            (mapping.clone(), Delay::new(Duration::ZERO)),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        events(behaviour, &mut cx);
+        assert!(req_rx.poll_next_unpin(&mut cx).is_ready());
+        mapping
+    }
+
+    #[test]
+    fn a_renewal_is_never_given_up() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = renewing(&mut behaviour, &mut req_rx);
+        // Another mapping still works, so the router is not looked for again.
+        let other = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9001);
+        behaviour.mappings.insert(
+            (other.protocol, 9001),
+            (other, Delay::new(Duration::from_secs(MAPPING_TIMEOUT))),
+        );
+        for attempt in 1..=20 {
+            assert!(
+                refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &mapping),
+                "given up after {attempt} refusals"
+            );
+        }
+
+        // The router comes back: the mapping is active again.
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        events(&mut behaviour, &mut Context::from_waker(Waker::noop()));
+        assert!(behaviour.mappings.contains_key(&(mapping.protocol, 9000)));
+        assert!(behaviour.add_requests.is_empty());
+    }
+
+    #[test]
+    fn a_mapping_that_never_succeeded_is_given_up() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        behaviour.on_swarm_event(FromSwarm::NewListenAddr(NewListenAddr {
+            listener_id: mapping.listener_id,
+            addr: &mapping.multiaddr,
+        }));
+        assert!(
+            req_rx
+                .poll_next_unpin(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        let asked = (1..=20)
+            .take_while(|_| refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &mapping))
+            .count();
+        assert_eq!(asked, MAX_RETRY_ATTEMPTS as usize - 1);
+        assert!(behaviour.add_requests.is_empty());
+    }
+
+    #[test]
+    fn an_expired_listen_address_is_not_retried() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = renewing(&mut behaviour, &mut req_rx);
+        assert!(refuse_and_wait(
+            &mut behaviour,
+            &mut event_tx,
+            &mut req_rx,
+            &mapping
+        ));
+        behaviour.on_swarm_event(FromSwarm::ExpiredListenAddr(ExpiredListenAddr {
+            listener_id: mapping.listener_id,
+            addr: &mapping.multiaddr,
+        }));
+        assert!(behaviour.add_requests.is_empty());
+    }
+
+    #[test]
+    fn renewals_are_retried_at_least_every_five_minutes() {
+        let secs = |retry_count, renewal| retry_delay(retry_count, renewal).as_secs();
+        assert_eq!(
+            [secs(0, true), secs(3, true), secs(4, true)],
+            [30, 240, 300]
+        );
+        assert_eq!(secs(u32::MAX, true), 300);
+        assert_eq!([secs(3, false), secs(10, false)], [240, 1800]);
+    }
+
+    fn listen(behaviour: &mut Behaviour, mapping: &Mapping) {
+        behaviour.on_swarm_event(FromSwarm::NewListenAddr(NewListenAddr {
+            listener_id: mapping.listener_id,
+            addr: &mapping.multiaddr,
+        }));
+    }
+
+    fn expire(behaviour: &mut Behaviour, mapping: &Mapping) {
+        behaviour.on_swarm_event(FromSwarm::ExpiredListenAddr(ExpiredListenAddr {
+            listener_id: mapping.listener_id,
+            addr: &mapping.multiaddr,
+        }));
+    }
+
+    /// The requests sent to the gateway and not read yet.
+    fn requests(req_rx: &mut mpsc::Receiver<GatewayRequest>) -> Vec<GatewayRequest> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut requests = Vec::new();
+        while let Poll::Ready(Some(request)) = req_rx.poll_next_unpin(&mut cx) {
+            requests.push(request);
+        }
+        requests
+    }
+
+    #[test]
+    fn a_reply_for_an_address_that_is_gone_is_removed_from_the_router() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+        requests(&mut req_rx);
+
+        expire(&mut behaviour, &mapping);
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        assert!(events(&mut behaviour, &mut Context::from_waker(Waker::noop())).is_empty());
+        assert!(behaviour.mappings.is_empty());
+        assert!(matches!(
+            &requests(&mut req_rx)[..],
+            [GatewayRequest::RemoveMapping(removed)] if *removed == mapping
+        ));
+    }
+
+    /// Makes the search in progress end with `result`.
+    fn searched(behaviour: &mut Behaviour, result: Result<Gateway, &str>) -> Vec<Event> {
+        let (sender, receiver) = oneshot::channel();
+        behaviour.state = GatewayState::Searching(receiver);
+        assert!(sender.send(result.map_err(Into::into)).is_ok());
+        events(behaviour, &mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A runtime that is never driven: a search started in it stays pending and
+    /// sends nothing to any network.
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    /// Ends the wait before the next search, which must then start.
+    fn search_again_now(behaviour: &mut Behaviour) {
+        match &mut behaviour.state {
+            GatewayState::GatewayNotFound(_, retry)
+            | GatewayState::NonRoutableGateway(retry)
+            | GatewayState::Refused(retry) => *retry = Delay::new(Duration::ZERO),
+            _ => panic!("not waiting to search again"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        events(behaviour, &mut Context::from_waker(Waker::noop()));
+        assert!(matches!(behaviour.state, GatewayState::Searching(_)));
+    }
+
+    #[test]
+    fn a_router_not_found_is_searched_again_and_the_addresses_are_kept() {
+        let runtime = idle_runtime();
+        let _guard = runtime.enter();
+        let (mut behaviour, _event_tx, _req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+
+        let found = searched(&mut behaviour, Err("no network"));
+        assert!(matches!(&found[..], [Event::GatewayNotFound]));
+        // Listened on while there is no router.
+        listen(&mut behaviour, &mapping);
+        search_again_now(&mut behaviour);
+        // The same reason is not reported twice.
+        assert!(searched(&mut behaviour, Err("no network")).is_empty());
+        search_again_now(&mut behaviour);
+        let found = searched(&mut behaviour, Err("no answer"));
+        assert!(matches!(&found[..], [Event::GatewayNotFound]));
+        search_again_now(&mut behaviour);
+
+        let (router, _event_tx, mut req_rx) = gateway("1.1.1.1");
+        assert!(searched(&mut behaviour, Ok(router)).is_empty());
+        assert!(matches!(
+            &requests(&mut req_rx)[..],
+            [GatewayRequest::AddMapping { mapping: asked, .. }] if *asked == mapping
+        ));
+    }
+
+    #[test]
+    fn a_router_off_the_internet_is_searched_again() {
+        let runtime = idle_runtime();
+        let _guard = runtime.enter();
+        let (mut behaviour, _event_tx, _req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+
+        let found = searched(&mut behaviour, Ok(gateway("10.0.0.2").0));
+        assert!(matches!(&found[..], [Event::NonRoutableGateway]));
+        search_again_now(&mut behaviour);
+        assert!(searched(&mut behaviour, Ok(gateway("10.0.0.2").0)).is_empty());
+        search_again_now(&mut behaviour);
+        let (router, _event_tx, mut req_rx) = gateway("1.1.1.1");
+        assert!(searched(&mut behaviour, Ok(router)).is_empty());
+        assert_eq!(requests(&mut req_rx).len(), 1);
+    }
+
+    #[test]
+    fn refused_renewals_make_the_router_be_searched_again() {
+        let runtime = idle_runtime();
+        let _guard = runtime.enter();
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = renewing(&mut behaviour, &mut req_rx);
+        for _ in 1..SEARCH_AFTER_REFUSALS {
+            assert!(refuse_and_wait(
+                &mut behaviour,
+                &mut event_tx,
+                &mut req_rx,
+                &mapping
+            ));
+        }
+        refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &mapping);
+        assert!(matches!(behaviour.state, GatewayState::Searching(_)));
+
+        // The router that now answers is asked for the mapping.
+        let (router, mut event_tx, mut req_rx) = gateway("1.1.1.1");
+        assert!(searched(&mut behaviour, Ok(router)).is_empty());
+        assert_eq!(requests(&mut req_rx).len(), 1);
+        // Still a mapping that had succeeded: it is not given up.
+        for _ in 0..MAX_RETRY_ATTEMPTS {
+            if matches!(behaviour.state, GatewayState::Searching(_)) {
+                let (router, tx, rx) = gateway("1.1.1.1");
+                (event_tx, req_rx) = (tx, rx);
+                searched(&mut behaviour, Ok(router));
+                requests(&mut req_rx);
+            }
+            refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &mapping);
+        }
+        assert!(behaviour.add_requests.contains_key(&mapping));
+    }
+
+    #[test]
+    fn a_refusal_is_reported_when_its_reason_changes() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+
+        let mut refused = |behaviour: &mut Behaviour, why: &str| {
+            behaviour.add_requests.insert(
+                mapping.clone(),
+                AddRequestState::AwaitingResponse { retry_count: 0 },
+            );
+            event_tx
+                .try_send(GatewayEvent::MapFailure(
+                    mapping.clone(),
+                    Box::new(Error::other(why.to_owned())),
+                ))
+                .unwrap();
+            events(behaviour, &mut Context::from_waker(Waker::noop())).len()
+        };
+        assert_eq!(refused(&mut behaviour, "conflict"), 1);
+        assert_eq!(refused(&mut behaviour, "conflict"), 0);
+        assert_eq!(refused(&mut behaviour, "not allowed"), 1);
+        requests(&mut req_rx);
+    }
+
+    #[test]
+    fn a_new_network_the_old_router_refuses_makes_it_be_searched_again() {
+        let runtime = idle_runtime();
+        let _guard = runtime.enter();
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let old = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &old);
+        event_tx
+            .try_send(GatewayEvent::Mapped(old.clone()))
+            .unwrap();
+        events(&mut behaviour, &mut Context::from_waker(Waker::noop()));
+
+        // The laptop moves: the address on the old network goes, another comes.
+        expire(&mut behaviour, &old);
+        let new = build_mapping(old.listener_id, Ipv4Addr::new(10, 0, 0, 5), 9000);
+        listen(&mut behaviour, &new);
+        requests(&mut req_rx);
+        for _ in 0..SEARCH_AFTER_REFUSALS {
+            refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &new);
+        }
+        assert!(matches!(behaviour.state, GatewayState::Searching(_)));
+    }
+
+    #[test]
+    fn a_port_still_listened_on_is_mapped_again_when_one_of_its_addresses_goes() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let old = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &old);
+        event_tx
+            .try_send(GatewayEvent::Mapped(old.clone()))
+            .unwrap();
+        events(&mut behaviour, &mut Context::from_waker(Waker::noop()));
+        // The new address is there before the old one goes.
+        let new = build_mapping(old.listener_id, Ipv4Addr::new(10, 0, 0, 5), 9000);
+        listen(&mut behaviour, &new);
+        requests(&mut req_rx);
+
+        expire(&mut behaviour, &old);
+        assert!(matches!(
+            &requests(&mut req_rx)[..],
+            [
+                GatewayRequest::RemoveMapping(removed),
+                GatewayRequest::AddMapping { mapping: asked, .. }
+            ] if *removed == old && *asked == new
+        ));
+    }
+
+    #[test]
+    fn the_public_address_goes_with_the_listen_address_that_held_it() {
+        let (mut behaviour, mut event_tx, _req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        told(&mut behaviour);
+
+        expire(&mut behaviour, &mapping);
+        assert_eq!(
+            told(&mut behaviour),
+            [
+                "expired /ip4/1.1.1.1/tcp/9000",
+                "gone /ip4/1.1.1.1/tcp/9000"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_router_that_never_mapped_anything_is_searched_again_ever_less_often() {
+        let runtime = idle_runtime();
+        let _guard = runtime.enter();
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+        requests(&mut req_rx);
+
+        for round in 1..=3 {
+            while refuse_and_wait(&mut behaviour, &mut event_tx, &mut req_rx, &mapping) {}
+            // Given up on this router: it is searched for, after a wait.
+            search_again_now(&mut behaviour);
+            assert_eq!(behaviour.failed_searches, round);
+            let (router, tx, rx) = gateway("1.1.1.1");
+            (event_tx, req_rx) = (tx, rx);
+            assert!(searched(&mut behaviour, Ok(router)).is_empty());
+            assert_eq!(requests(&mut req_rx).len(), 1);
+        }
+
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        told(&mut behaviour);
+        assert_eq!(behaviour.failed_searches, 0);
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_sent_is_kept_for_later() {
+        let (mut behaviour, _event_tx, _req_rx) = build_behaviour_with_gateway();
+        behaviour.state = GatewayState::Searching(oneshot::channel().1);
+        for port in [9000, 9001, 9002] {
+            let ip = Ipv4Addr::new(192, 168, 1, 100);
+            listen(&mut behaviour, &build_mapping(ListenerId::next(), ip, port));
+        }
+
+        // A gateway with room for one request only.
+        let (sender, mut req_rx) = mpsc::channel(0);
+        let (mut router, _event_tx, _) = gateway("1.1.1.1");
+        router.sender = sender;
+        searched(&mut behaviour, Ok(router));
+        assert_eq!(requests(&mut req_rx).len(), 1);
+        assert_eq!(behaviour.add_requests.len(), 3);
+    }
+
+    /// Everything the behaviour hands to the swarm, one word each.
+    fn told(behaviour: &mut Behaviour) -> Vec<String> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut told = Vec::new();
+        while let Poll::Ready(to_swarm) = behaviour.poll(&mut cx) {
+            told.push(match to_swarm {
+                ToSwarm::ExternalAddrConfirmed(addr) => format!("confirmed {addr}"),
+                ToSwarm::ExternalAddrExpired(addr) => format!("expired {addr}"),
+                ToSwarm::GenerateEvent(Event::NewExternalAddr { external_addr, .. }) => {
+                    format!("new {external_addr}")
+                }
+                ToSwarm::GenerateEvent(Event::ExpiredExternalAddr { external_addr, .. }) => {
+                    format!("gone {external_addr}")
+                }
+                ToSwarm::GenerateEvent(event) => format!("{event:?}"),
+                _ => "other".to_owned(),
+            });
+        }
+        told
+    }
+
+    #[test]
+    fn a_changed_public_address_replaces_the_old_one() {
+        let (mut behaviour, mut event_tx, mut req_rx) = build_behaviour_with_gateway();
+        let mapping = build_mapping(ListenerId::next(), Ipv4Addr::new(192, 168, 1, 100), 9000);
+        listen(&mut behaviour, &mapping);
+        requests(&mut req_rx);
+        event_tx
+            .try_send(GatewayEvent::Mapped(mapping.clone()))
+            .unwrap();
+        told(&mut behaviour);
+        let mut now = |behaviour: &mut Behaviour, address: &str| {
+            event_tx
+                .try_send(GatewayEvent::ExternalAddr(address.parse().unwrap()))
+                .unwrap();
+            told(behaviour)
+        };
+
+        assert_eq!(
+            now(&mut behaviour, "1.0.0.1"),
+            [
+                "expired /ip4/1.1.1.1/tcp/9000",
+                "gone /ip4/1.1.1.1/tcp/9000",
+                "confirmed /ip4/1.0.0.1/tcp/9000",
+                "new /ip4/1.0.0.1/tcp/9000",
+            ]
+        );
+        assert!(now(&mut behaviour, "1.0.0.1").is_empty());
+        assert_eq!(
+            now(&mut behaviour, "10.0.0.2"),
+            [
+                "expired /ip4/1.0.0.1/tcp/9000",
+                "gone /ip4/1.0.0.1/tcp/9000",
+                "NonRoutableGateway",
+            ]
+        );
+        assert!(behaviour.mappings.is_empty());
+    }
+
+    #[test]
+    fn why_no_router_was_found_is_kept() {
+        let (mut behaviour, _event_tx, _req_rx) = build_behaviour_with_gateway();
+        let (sender, receiver) = oneshot::channel();
+        behaviour.state = GatewayState::Searching(receiver);
+        assert_eq!(behaviour.search_error(), None);
+        assert!(sender.send(Err("nobody at home".into())).is_ok());
+
+        let events = events(&mut behaviour, &mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(&events[..], [Event::GatewayNotFound]),
+            "{events:?}"
+        );
+        assert_eq!(behaviour.search_error(), Some("nobody at home"));
     }
 }

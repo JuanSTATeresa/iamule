@@ -1,7 +1,7 @@
 #!/bin/sh
 # Removes IAMule for the current user: the program (only what the installer and IAMule put
-# in its folder, which goes if nothing else is in it), the command link, the panel launcher
-# and the PATH block of the shell profiles. The models and the configuration stay unless
+# in its folder, which goes if nothing else is in it), the command link, the panel launcher,
+# starting on login and the PATH block of the shell profiles. The models and the configuration stay unless
 # --purge-models is given, which deletes only the files IAMule downloaded into the
 # models folder.
 #
@@ -82,6 +82,29 @@ for sz in 16 24 32 48 64 128 256 512; do
 done
 rm -f "$data_home/icons/hicolor/scalable/apps/iamule.svg"
 
+# Starting on login, only if it starts this installation; the marker goes too, so that a
+# new installation turns it on again.
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/iamule"
+if [ "$system" = Darwin ]; then
+    entry="$HOME/Library/LaunchAgents/org.iamule.app.plist"
+    program=$(printf '%s' "$bin_dir/iamule-app" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+    started="<string>$program</string>"
+else
+    case "${XDG_CONFIG_HOME:-}" in
+        /*) entry="$XDG_CONFIG_HOME/autostart/iamule.desktop" ;;
+        *) entry="$HOME/.config/autostart/iamule.desktop" ;;
+    esac
+    started="\"$bin_dir/iamule-app\""
+fi
+if [ -f "$entry" ] && grep -qF "$started" "$entry"; then
+    rm -f "$entry"
+fi
+marker="$config_dir/autostart-set"
+# Another installation took it over: what the person turned off there stays off.
+if [ ! -s "$marker" ] || [ "$(cat "$marker")" = "$bin_dir/iamule-app" ]; then
+    rm -f "$marker"
+fi
+
 # The marked block of each profile: awk to a temporary, then write it back into the
 # original (not a move: a profile that is a symlink stays one). A profile whose block is
 # not closed (edited by hand) is left alone.
@@ -115,7 +138,6 @@ if [ -d "$bin_dir" ]; then
         say "$bin_dir tiene otros archivos y se conserva." "$bin_dir holds other files and is kept."
 fi
 
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/iamule"
 say "IAMule se ha quitado de $bin_dir." "IAMule removed from $bin_dir."
 say "Se conserva: tu configuración en $config_dir" "Kept: your configuration in $config_dir"
 if [ "$purge" = 0 ]; then

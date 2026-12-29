@@ -42,6 +42,10 @@ pub struct Entry {
     /// How Auto chose the model; `None` when it did not (a model was named or fixed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
+    /// Taken off the list of programs without a key by the person: it no
+    /// longer lists its kind of client, and it still counts in the totals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted: bool,
 }
 
 /// How Auto chose the model of a request.
@@ -85,7 +89,28 @@ impl Activity {
         let mut entries = self.entries();
         entries.push_back(entry);
         trim(&mut entries);
-        let written = serde_json::to_string(&*entries)
+        self.save(&entries);
+    }
+
+    /// Takes the requests made without a key by `kind` of client off the list;
+    /// the next one puts it back. `false` if there was none listed.
+    pub fn unlist(&self, kind: ClientKind) -> bool {
+        let mut entries = self.entries();
+        let mut any = false;
+        for entry in entries.iter_mut() {
+            if entry.agent.is_none() && entry.kind == kind && !entry.unlisted {
+                entry.unlisted = true;
+                any = true;
+            }
+        }
+        if any {
+            self.save(&entries);
+        }
+        any
+    }
+
+    fn save(&self, entries: &VecDeque<Entry>) {
+        let written = serde_json::to_string(entries)
             .map_err(anyhow::Error::from)
             .and_then(|text| crate::write_atomic(&self.file, &text));
         if let Err(e) = written {
@@ -120,6 +145,7 @@ mod tests {
             tokens_per_sec: 1.5,
             nodes: 2,
             route: None,
+            unlisted: false,
         }
     }
 

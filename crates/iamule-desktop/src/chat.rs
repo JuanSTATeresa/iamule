@@ -11,11 +11,13 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::chats::{Message, Usage};
-use crate::search;
+use crate::{attach, search};
 
 /// Tokens an answer may take. Without a limit the node reserves the whole context
 /// of the model for the turn, more memory than a small PC frees.
-pub const MAX_TOKENS: u32 = 1024;
+pub const MAX_TOKENS: u32 = 4096;
+/// What is asked for when the nodes have no memory for [`MAX_TOKENS`].
+pub const SHORT_MAX_TOKENS: u32 = 1024;
 
 pub(crate) const NO_ANSWER: &str = "the API did not answer";
 /// Texts a node or the API gives when it refuses a turn only because it is still
@@ -28,6 +30,9 @@ pub(crate) const STARTING: [&str; 4] = [
     "no node is connected yet",
 ];
 pub(crate) const CUT_OFF: &str = "the answer was cut off";
+/// In the API's refusal while the node that answers gets what reads images (see
+/// `Preparing` in the `iamule` crate's `image_encoder.rs`).
+pub(crate) const PREPARING_IMAGES: &str = "still preparing to read images";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -40,6 +45,10 @@ pub struct Request {
     pub conversation: u64,
     /// The system message of the chat; empty for none.
     pub system: String,
+    /// The tokens the answer may take.
+    pub max_tokens: u32,
+    /// Whether the model asked sees images: if not, none is sent.
+    pub sees: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +59,8 @@ pub enum Event {
     /// Why the answer waits, as the API says it (`iamule.notice`).
     Notice(String),
     Usage(Usage),
+    /// The answer stopped because it reached its length limit.
+    Cut,
     /// The answer failed: the API's message, or "the API did not answer".
     Failed(Failure),
     Done,
@@ -88,10 +99,28 @@ impl From<&str> for Failure {
     }
 }
 
+/// What the API says when no node that is connected can read images, with the model
+/// after it or not.
+pub const NOBODY_SEES: &str = "no connected node can read images";
+
+/// What the API says when the nodes did not answer and the model is not ready here.
+pub const STILL_LOADING: &str = "the model is still loading";
+
+/// Whether `why` is a refusal for lack of memory on the nodes or on this PC.
+pub fn no_memory(why: &str) -> bool {
+    let [_, no_room, no_pc, _] = STARTING;
+    !changing(why) && (why.starts_with(no_room) || why.starts_with(no_pc))
+}
+
+/// Whether `why` says that the node asked is changing models.
+pub fn changing(why: &str) -> bool {
+    why.contains(iamule_control::CHANGING_MODELS)
+}
+
 /// Whether `why` (a `Failed` text) is a refusal that goes away once the node has loaded
 /// the model, so the app waits and asks again instead of failing.
 pub fn loading(why: &str) -> bool {
-    why == NO_ANSWER || STARTING.iter().any(|prefix| why.starts_with(prefix))
+    why == NO_ANSWER || changing(why) || STARTING.iter().any(|prefix| why.starts_with(prefix))
 }
 
 /// What the model is told at the start of a chat: where it is, which model it is and,
@@ -104,8 +133,14 @@ pub fn system_prompt(model: Option<&str>, hardware: Option<&str>, search: bool) 
     );
     let mut prompt = format!(
         "You are the assistant in the chat of IAMule, a peer-to-peer network that runs open AI \
-         models on the PCs of the people who share them. {model} Answer in the language the \
-         person writes in."
+         models on the PCs of the people who share them. {model} Answer in the language of the \
+         person's latest message, even if an attached file, audio or video is in another one, \
+         unless they ask for a different language. The person can attach text, code, PDF, image, audio and video files \
+         to this chat: text, and what is said in audio and video, reaches you between marker \
+         lines; images and video frames come with a message only if you can see them. You \
+         cannot hear audio itself. Never make up names, facts or accusations about people: if \
+         something is not in the chat or you are not sure, say so, and when corrected do not \
+         repeat the same answer."
     );
     if let Some(hardware) = hardware {
         prompt.push_str(&format!(" This PC: {hardware}."));
@@ -116,28 +151,84 @@ pub fn system_prompt(model: Option<&str>, hardware: Option<&str>, search: bool) 
     prompt
 }
 
-/// The JSON body of `request`: `stream: true`, `max_tokens: MAX_TOKENS`. A saved search
+/// The JSON body of `request`: `stream: true` and its `max_tokens`. A saved search
 /// goes as the call the model made and the results it got, in plain turns: the API does
 /// not write `tools` into the template, so the text is the same for every model.
 pub fn body(request: &Request) -> String {
     let system = (!request.system.is_empty())
         .then(|| serde_json::json!({ "role": "system", "content": request.system }));
-    let turns = request.messages.iter().flat_map(|m| match &m.search {
+    let kept = kept_images(&request.messages, request.sees);
+    let turns = (request.messages.iter().zip(kept)).flat_map(|(m, keep)| match &m.search {
         Some(found) => vec![
             serde_json::json!({ "role": "assistant", "content": search::call_text(&found.query) }),
             serde_json::json!({ "role": "user", "content": search::tool_response(found) }),
         ],
-        _ => vec![serde_json::json!({ "role": m.role, "content": m.content })],
+        _ => {
+            let content = content_of(m, keep);
+            vec![serde_json::json!({ "role": m.role, "content": content })]
+        }
     });
     let messages: Vec<Value> = system.into_iter().chain(turns).collect();
     serde_json::json!({
         "model": request.model,
         "messages": messages,
         "stream": true,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": request.max_tokens,
         "conversation": request.conversation,
     })
     .to_string()
+}
+
+/// Which messages keep their pictures: the last question always, then the latest ones
+/// while they fit in what a request carries. The same on the next turn while they fit, so
+/// the nodes' cache of the conversation still serves.
+fn kept_images(messages: &[Message], sees: bool) -> Vec<bool> {
+    let mut kept = vec![false; messages.len()];
+    if !sees {
+        return kept;
+    }
+    let asked = (messages.iter()).rposition(|m| m.role == "user" && m.search.is_none());
+    let (mut count, mut bytes) =
+        asked.map_or((0, 0), |at| attach::images_of(&messages[at].attachments));
+    if let Some(at) = asked {
+        kept[at] = true;
+    }
+    for at in (0..messages.len()).rev() {
+        let (more, size) = attach::images_of(&messages[at].attachments);
+        if Some(at) == asked || more == 0 {
+            continue;
+        }
+        if count + more > attach::MAX_IMAGES || bytes + size > attach::MAX_IMAGES_BYTES {
+            break;
+        }
+        (count, bytes) = (count + more, bytes + size);
+        kept[at] = true;
+    }
+    kept
+}
+
+/// The `content` of a message: a text, or with pictures a list of them and the text.
+fn content_of(message: &Message, keep: bool) -> Value {
+    let mut text = attach::framed(&message.attachments, &message.content);
+    if !keep {
+        let unsent = attach::unsent_images(&message.attachments);
+        if !unsent.is_empty() {
+            text.insert_str(0, &unsent);
+        }
+        return text.into();
+    }
+    let mut parts: Vec<Value> = (message.attachments.iter())
+        .flat_map(|file| &file.images)
+        .map(|image| {
+            let url = format!("data:image/jpeg;base64,{image}");
+            serde_json::json!({ "type": "image_url", "image_url": { "url": url } })
+        })
+        .collect();
+    if parts.is_empty() {
+        return text.into();
+    }
+    parts.push(serde_json::json!({ "type": "text", "text": text }));
+    parts.into()
 }
 
 /// Reads the lines of an SSE answer into events.
@@ -198,6 +289,9 @@ impl Reader {
         {
             events.push(Event::Text(text.to_string()));
         }
+        if json["choices"][0]["finish_reason"] == "length" {
+            events.push(Event::Cut);
+        }
         if json["usage"].is_object() {
             let count = |value: &Value| value.as_u64().unwrap_or(0);
             events.push(Event::Usage(Usage {
@@ -221,6 +315,8 @@ fn http() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(3)))
+        // The API is on this PC: a proxy of the environment would read the chat.
+        .proxy(None)
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -296,6 +392,26 @@ mod tests {
     const PANEL: &str = "http://127.0.0.1:4666";
     /// The local token of the tests: never the real one.
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[test]
+    fn a_proxy_in_the_environment_is_not_used_for_the_api() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat::tests::proxy_probe", "--ignored"])
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "run by a_proxy_in_the_environment_is_not_used_for_the_api"]
+    fn proxy_probe() {
+        assert!(super::http().config().proxy().is_none());
+        assert!(crate::client::agent().config().proxy().is_none());
+    }
 
     fn request() -> Request {
         Request {
@@ -308,7 +424,61 @@ mod tests {
             }],
             conversation: 1765000000000,
             system: String::new(),
+            max_tokens: MAX_TOKENS,
+            sees: false,
         }
+    }
+
+    fn pictured(question: &str, pictures: usize) -> Message {
+        let file = crate::chats::Attachment {
+            name: "cat.png".into(),
+            images: vec!["AAAA".into(); pictures],
+            ..Default::default()
+        };
+        Message {
+            role: "user".into(),
+            content: question.into(),
+            attachments: if pictures == 0 { vec![] } else { vec![file] },
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn pictures_go_before_the_text_and_only_to_a_model_that_sees() {
+        let mut request = request();
+        request.messages = vec![pictured("what?", 1)];
+        request.sees = true;
+        let sent: Value = serde_json::from_str(&body(&request)).unwrap();
+        let content = &sent["messages"][0]["content"];
+        assert_eq!(
+            content[0]["image_url"]["url"],
+            "data:image/jpeg;base64,AAAA"
+        );
+        assert_eq!(
+            content[1],
+            serde_json::json!({"type": "text", "text": "what?"})
+        );
+        request.sees = false;
+        let sent: Value = serde_json::from_str(&body(&request)).unwrap();
+        let content = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("cat.png") && content.ends_with("what?"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn the_oldest_pictures_leave_when_they_do_not_fit() {
+        let messages = [
+            pictured("a", 1),
+            pictured("b", 6),
+            pictured("c", 0),
+            pictured("d", 2),
+        ];
+        assert_eq!(kept_images(&messages, true), [false, true, false, true]);
+        assert_eq!(kept_images(&messages, false), [false; 4]);
+        let all = [pictured("a", 6), pictured("b", 2)];
+        assert_eq!(kept_images(&all, true), [true, true]);
     }
 
     fn events_of(addr: &str) -> Vec<Event> {
@@ -413,10 +583,10 @@ mod tests {
     }
 
     #[test]
-    fn the_body_streams_caps_the_answer_and_names_the_conversation() {
+    fn the_body_asks_for_4096_tokens() {
         let body: Value = serde_json::from_str(&body(&request())).unwrap();
         assert_eq!(body["stream"], true);
-        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["conversation"], 1765000000000u64);
         assert_eq!(body["model"], "auto");
         assert_eq!(
@@ -576,5 +746,56 @@ mod tests {
             visible("a <think> in the text"),
             ("a <think> in the text", false)
         );
+    }
+
+    #[test]
+    fn an_attachment_goes_before_the_question_on_every_turn() {
+        let mut request = request();
+        let file = crate::chats::Attachment {
+            name: "a.txt".into(),
+            text: "one".into(),
+            ..Default::default()
+        };
+        request.messages[0].attachments.push(file.clone());
+        let framed = crate::attach::framed(&[file], "hi");
+        let content = |request: &Request| {
+            let body: Value = serde_json::from_str(&body(request)).unwrap();
+            body["messages"][0]["content"].as_str().unwrap().to_string()
+        };
+        assert_eq!(content(&request), framed);
+        for (role, text) in [("assistant", "ok"), ("user", "more")] {
+            request.messages.push(Message {
+                role: role.into(),
+                content: text.into(),
+                ..Message::default()
+            });
+        }
+        assert_eq!(content(&request), framed);
+    }
+
+    #[test]
+    fn the_system_prompt_says_what_can_be_attached() {
+        let prompt = system_prompt(None, None, false);
+        assert!(
+            prompt.contains("text, code, PDF, image, audio and video files"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("cannot hear audio"), "{prompt}");
+        assert!(
+            prompt.contains("language of the person's latest message"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_length_finish_marks_the_answer_as_cut() {
+        let last = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        assert_eq!(Reader::default().line(last), [Event::Cut]);
+    }
+
+    #[test]
+    fn a_stop_finish_does_not() {
+        let last = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        assert!(Reader::default().line(last).is_empty());
     }
 }

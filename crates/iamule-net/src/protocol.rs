@@ -1,4 +1,4 @@
-//! `/iamule/stage/0.4.0`: run a range of transformer layers on a peer.
+//! `/iamule/stage/0.5.0`: run a range of transformer layers on a peer.
 //!
 //! The client sends the hidden states entering a stage and gets back the hidden
 //! states leaving it. Every message is length-prefixed little-endian binary:
@@ -7,6 +7,8 @@
 //! request:  asker_len u16 | asker bytes | session u64 | visit u8 | offset u32 | until u32
 //!           | model_len u16 | model utf-8
 //!           | layers_start u32 | layers_end u32 | rows u32 | cols u32 | rows*cols f32
+//!           | positions: 0u8 | base u32                        (text)
+//!           |            1u8 | rows × (t u32 | h u32 | w u32)  (media)
 //! response: 0u8 | rows u32 | cols u32 | rows*cols f32 | compute_micros u32   (ok)
 //!           1u8 | len u32 | utf-8 message                 (error)
 //! ```
@@ -25,29 +27,36 @@
 //! coordinator's calls for several PCs share its quota). Only calls this node
 //! makes to itself keep the `asker` its own coordinator set.
 //!
-//! `offset` is how many positions of `session` the stage must already hold in
-//! its KV cache. The stage drops anything beyond it before running, which is how
-//! a client rolls back tokens a draft model proposed and the target rejected.
+//! `offset` is only how many positions of `session` the stage must already hold
+//! in its KV cache. The stage drops anything beyond it before running, which is
+//! how a client rolls back tokens a draft model proposed and the target rejected.
+//!
+//! `positions` say where each row sits for the rotary embedding, which after a
+//! picture is no longer its place in the cache. Text is `0u8` and the position of
+//! the first row. A node older than this format would ignore them and compute
+//! wrong, hence the protocol's name. A request is read to its last byte.
 //!
 //! A request with `rows == 0` and no values tells the node a turn is over (the client
-//! finished it, or cut it): `offset == 0` means nothing of the session is wanted any
-//! more and the node forgets it; `offset > 0` means the conversation goes on, and the
-//! node only gives back the room reserved for the turn. The node answers it with an
-//! empty `Activations`. A node that predates it answers `bad activations: no rows`,
-//! which the client ignores.
+//! finished it, or cut it), its positions a run from 0: `offset == 0` means nothing
+//! of the session is wanted any more and the node forgets it; `offset > 0` means the
+//! conversation goes on, and the node only gives back the room reserved for the turn.
+//! The node answers it with an empty `Activations`. A node that predates it answers
+//! `bad activations: no rows`, which the client ignores.
 //!
 //! `until` is the position the conversation will reach in this turn (prompt plus
 //! requested answer). The client sends it with the first call of a turn to each
 //! stage, so the node can refuse a turn it has no room for before computing it;
 //! it is 0 in the other calls.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, io};
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use libp2p::{PeerId, StreamProtocol};
 
-pub const STAGE_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/stage/0.4.0");
+pub const STAGE_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/stage/0.5.0");
 
 /// Prefix of the stage error that says the session's KV cache is gone (the
 /// node restarted, or dropped it after `SESSION_TTL`). A client that sees it
@@ -109,7 +118,7 @@ pub fn node_said(err: &anyhow::Error) -> Option<&str> {
 
 /// Far more than a message carries: a client sends a prefill in chunks of a
 /// few hundred positions (`iamule_model::CHUNK`, 512 × 8192 dims × f32 = 16 MiB).
-pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 /// A model's name is a file name: anything longer is garbage.
 pub const MAX_MODEL_BYTES: usize = 256;
 
@@ -122,6 +131,19 @@ pub struct Activations {
     /// In a response, how long the stage spent computing it, in microseconds.
     /// Zero when unknown: requests, and answers from nodes that do not say.
     pub compute_micros: u32,
+}
+
+/// Rows a grid of positions may have. Our clients send `iamule_model::CHUNK` at
+/// most; a longer grid is refused before any memory is set apart for it.
+pub const MAX_GRID_ROWS: usize = 4096;
+
+/// Where the rows of a stage call sit for the rotary embedding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagePositions {
+    /// Row `i` at `base + i` on every axis: text.
+    Run(u32),
+    /// One `[t, h, w]` per row.
+    Grid(Vec<[u32; 3]>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,12 +163,14 @@ pub struct StageRequest {
     /// answer), sent with the first call of a turn to each stage; 0 in the others.
     pub until: u32,
     pub hidden: Activations,
+    /// As many as `hidden` has rows, when they are a grid.
+    pub positions: StagePositions,
 }
 
 pub type StageResponse = Result<Activations, String>;
 
 #[derive(Debug, Clone, Default)]
-pub struct StageCodec;
+pub struct StageCodec(Share);
 
 impl request_response::Codec for StageCodec {
     type Protocol = StreamProtocol;
@@ -157,8 +181,11 @@ impl request_response::Codec for StageCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
-        Reader(&buf).stage_request()
+        let buf = read_request_frame(&self.0, io, MAX_MESSAGE_BYTES).await?;
+        let mut r = Reader(&buf);
+        let request = r.stage_request()?;
+        whole(&r)?;
+        Ok(request)
     }
 
     async fn read_response<T>(
@@ -169,7 +196,7 @@ impl request_response::Codec for StageCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_answer_frame(io, MAX_MESSAGE_BYTES).await?;
         Reader(&buf).stage_response()
     }
 
@@ -212,6 +239,29 @@ pub(crate) fn put_stage_request(buf: &mut Vec<u8>, req: &StageRequest) -> io::Re
     put_model(buf, &req.model)?;
     put_layers(buf, &req.layers)?;
     put_activations(buf, &req.hidden);
+    put_positions(buf, &req.positions, req.hidden.rows)
+}
+
+/// The positions of the `rows` rows just written, which the grid does not repeat.
+fn put_positions(buf: &mut Vec<u8>, positions: &StagePositions, rows: u32) -> io::Result<()> {
+    match positions {
+        StagePositions::Run(base) => {
+            buf.push(0);
+            buf.extend_from_slice(&base.to_le_bytes());
+        }
+        StagePositions::Grid(grid) => {
+            if grid.len() != rows as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} positions for {rows} rows", grid.len()),
+                ));
+            }
+            buf.push(1);
+            for x in grid.iter().flatten() {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -271,10 +321,132 @@ pub(crate) fn put_activations(buf: &mut Vec<u8>, a: &Activations) {
     }
 }
 
-/// How much more of a frame is made room for at a time.
-const FRAME_STEP: usize = 16 * 1024 * 1024;
+/// What a frame takes before it counts against any budget: announcing a length
+/// costs no more than this, and a small message never waits for room.
+const FREE_BYTES: usize = 64 * 1024;
+/// The most a frame is made room for at once.
+const FRAME_STEP: usize = 4 * 1024 * 1024;
 
+/// The bytes all the frames arriving at once may take.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    limit: AtomicUsize,
+    used: AtomicUsize,
+}
+
+impl Budget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            limit: AtomicUsize::new(limit),
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+/// The most [`limit_frame_memory`] gives, and what holds before it is called.
+const MOST_FRAME_BYTES: usize = 512 << 20;
+/// The least: the widest message of any protocol still fits.
+const LEAST_FRAME_BYTES: usize = 64 << 20;
+
+/// What others ask of this node.
+static REQUESTS: Budget = Budget::new(MOST_FRAME_BYTES);
+/// The answers to what this node asked: others' requests leave them their room.
+static ANSWERS: Budget = Budget::new(MOST_FRAME_BYTES);
+
+/// Keeps the requests arriving at once, and the answers, each within an eighth
+/// of this PC's `ram`.
+pub fn limit_frame_memory(ram: u64) {
+    let eighth = usize::try_from(ram / 8).unwrap_or(usize::MAX);
+    let limit = eighth.clamp(LEAST_FRAME_BYTES, MOST_FRAME_BYTES);
+    REQUESTS.limit.store(limit, Ordering::Relaxed);
+    ANSWERS.limit.store(limit, Ordering::Relaxed);
+}
+
+/// The room the requests arriving on one connection may take, so that a peer
+/// that sends slowly cannot fill [`REQUESTS`] by itself (it has few
+/// connections). request_response clones its codec once for each connection,
+/// then once more for each stream: the first clone starts a share, the rest
+/// keep it.
+#[derive(Debug, Default)]
+pub(crate) struct Share(Option<Arc<Budget>>);
+
+impl Clone for Share {
+    fn clone(&self) -> Self {
+        Self(Some(self.0.clone().unwrap_or_else(|| {
+            let quarter = REQUESTS.limit.load(Ordering::Relaxed) / 4;
+            Arc::new(Budget::new(quarter.max(MAX_MESSAGE_BYTES)))
+        })))
+    }
+}
+
+/// What one arriving frame took of a [`Budget`], given back when it has
+/// arrived or failed.
+struct Taken<'a> {
+    budget: &'a Budget,
+    bytes: usize,
+}
+
+impl<'a> Taken<'a> {
+    fn of(budget: &'a Budget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    /// Takes what a frame of `held` bytes counts and has not taken yet, or
+    /// fails at once if there is no room for it.
+    fn hold(&mut self, held: usize) -> io::Result<()> {
+        let more = held.saturating_sub(FREE_BYTES) - self.bytes;
+        if more == 0 {
+            return Ok(());
+        }
+        let limit = self.budget.limit.load(Ordering::Relaxed);
+        let within = |used: usize| used.checked_add(more).filter(|&all| all <= limit);
+        (self.budget.used)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, within)
+            .map_err(|_| invalid("too many large messages are arriving at once".into()))?;
+        self.bytes += more;
+        Ok(())
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// A frame a peer sends unasked, outside request_response.
 pub(crate) async fn read_frame<T: AsyncRead + Unpin>(
+    io: &mut T,
+    max: usize,
+) -> io::Result<Vec<u8>> {
+    read_frame_within(&REQUESTS, None, io, max).await
+}
+
+/// A request_response request, within its connection's `share` too.
+pub(crate) async fn read_request_frame<T: AsyncRead + Unpin>(
+    share: &Share,
+    io: &mut T,
+    max: usize,
+) -> io::Result<Vec<u8>> {
+    read_frame_within(&REQUESTS, share.0.as_deref(), io, max).await
+}
+
+/// The answer to something this node asked.
+pub(crate) async fn read_answer_frame<T: AsyncRead + Unpin>(
+    io: &mut T,
+    max: usize,
+) -> io::Result<Vec<u8>> {
+    read_frame_within(&ANSWERS, None, io, max).await
+}
+
+async fn read_frame_within<T: AsyncRead + Unpin>(
+    budget: &Budget,
+    share: Option<&Budget>,
     io: &mut T,
     max: usize,
 ) -> io::Result<Vec<u8>> {
@@ -284,12 +456,20 @@ pub(crate) async fn read_frame<T: AsyncRead + Unpin>(
     if len > max {
         return Err(invalid(format!("message of {len} bytes exceeds the limit")));
     }
-    // Grows by steps as the bytes arrive: a frame that only claims a large
-    // size costs at most a step beyond what was sent.
+    // Room is made for no more than has already arrived, so that taking it
+    // costs sending: a frame that only claims a large size costs FREE_BYTES.
     let mut buf = Vec::new();
+    let mut taken = Taken::of(budget);
+    let mut shared = share.map(Taken::of);
     while buf.len() < len {
         let start = buf.len();
-        buf.resize(start + (len - start).min(FRAME_STEP), 0);
+        let more = start.clamp(FREE_BYTES, FRAME_STEP).min(len - start);
+        if let Some(shared) = &mut shared {
+            shared.hold(start + more)?;
+        }
+        taken.hold(start + more)?;
+        buf.reserve_exact(more);
+        buf.resize(start + more, 0);
         io.read_exact(&mut buf[start..]).await?;
     }
     Ok(buf)
@@ -306,6 +486,17 @@ pub(crate) async fn send_frame<T: AsyncWrite + Unpin>(io: &mut T, buf: &[u8]) ->
     io.write_all(&(buf.len() as u32).to_le_bytes()).await?;
     io.write_all(buf).await?;
     io.flush().await
+}
+
+/// The most of another node's error message that is kept. Honest ones may list
+/// many layers and experts.
+const MAX_SAID_BYTES: usize = 1024;
+
+/// Another node's error message, cut and on one line: it goes to the log and to
+/// whoever asked.
+pub(crate) fn said(bytes: &[u8]) -> String {
+    let kept = &bytes[..bytes.len().min(MAX_SAID_BYTES)];
+    String::from_utf8_lossy(kept).replace(char::is_control, " ")
 }
 
 pub(crate) fn invalid(msg: String) -> io::Error {
@@ -342,6 +533,20 @@ pub(crate) fn put_text(buf: &mut Vec<u8>, text: &str, max: usize, what: &str) ->
     buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
     buf.extend_from_slice(text.as_bytes());
     Ok(())
+}
+
+/// A message is read to its last byte: anything left over means it was not
+/// what the reader took it for. A stage response cut short included, which
+/// alone would pass for one of an older node.
+pub(crate) fn whole(r: &Reader) -> io::Result<()> {
+    if r.0.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{} bytes left over in a message",
+            r.0.len()
+        )))
+    }
 }
 
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
@@ -420,6 +625,7 @@ impl<'a> Reader<'a> {
         let model = self.model()?;
         let layers = self.layers()?;
         let hidden = self.activations()?;
+        let positions = self.positions(&hidden)?;
         Ok(StageRequest {
             asker,
             model,
@@ -429,7 +635,30 @@ impl<'a> Reader<'a> {
             offset,
             until,
             hidden,
+            positions,
         })
+    }
+
+    /// What [`put_positions`] wrote.
+    fn positions(&mut self, hidden: &Activations) -> io::Result<StagePositions> {
+        match self.u8()? {
+            0 => Ok(StagePositions::Run(self.u32()?)),
+            1 => {
+                let rows = hidden.rows as usize;
+                // Without activations, rows cost their sender nothing.
+                if hidden.cols == 0 || rows > MAX_GRID_ROWS {
+                    return Err(invalid(format!(
+                        "a grid of {rows} rows of {} values is refused",
+                        hidden.cols
+                    )));
+                }
+                let (words, _) = self.take(rows * 12)?.as_chunks::<4>();
+                let (rows, _) = words.as_chunks::<3>();
+                let grid = rows.iter().map(|row| row.map(u32::from_le_bytes));
+                Ok(StagePositions::Grid(grid.collect()))
+            }
+            tag => Err(invalid(format!("unknown positions tag {tag}"))),
+        }
     }
 
     /// What [`put_stage_response`] wrote. It runs to the end of the buffer:
@@ -446,7 +675,7 @@ impl<'a> Reader<'a> {
             }
             1 => {
                 let len = self.u32()? as usize;
-                Ok(Err(String::from_utf8_lossy(self.take(len)?).into_owned()))
+                Ok(Err(said(self.take(len)?)))
             }
             tag => Err(invalid(format!("unknown response tag {tag}"))),
         }
@@ -474,6 +703,156 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     use libp2p::request_response::Codec;
+
+    #[tokio::test]
+    async fn a_stage_frame_past_40_mib_is_refused_by_its_length() {
+        let mut wire = futures::io::Cursor::new((41u32 << 20).to_le_bytes().to_vec());
+        let err = StageCodec::default()
+            .read_request(&STAGE_PROTOCOL, &mut wire)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds the limit"), "{err}");
+    }
+
+    /// A peer that sends all of a frame but its last byte, then nothing.
+    struct Stalled {
+        left: usize,
+        header: Vec<u8>,
+    }
+
+    impl AsyncRead for Stalled {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if !self.header.is_empty() {
+                let n = buf.len().min(self.header.len());
+                buf[..n].copy_from_slice(&self.header[..n]);
+                self.header.drain(..n);
+                return std::task::Poll::Ready(Ok(n));
+            }
+            let n = buf.len().min(self.left - 1);
+            if n == 0 {
+                return std::task::Poll::Pending;
+            }
+            self.left -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+    }
+
+    /// Twenty peers at once, each with the largest frame: what they take stays
+    /// within the budget, the rest are refused, and all of it is given back.
+    #[tokio::test]
+    async fn frames_arriving_at_once_stay_within_their_budget() {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let max = MAX_MESSAGE_BYTES;
+        let budget = Budget::new(3 * max);
+        let mut wires: Vec<Stalled> = (0..20)
+            .map(|_| Stalled {
+                left: max,
+                header: (max as u32).to_le_bytes().to_vec(),
+            })
+            .collect();
+        let mut reading: FuturesUnordered<_> = (wires.iter_mut())
+            .map(|wire| read_frame_within(&budget, None, wire, max))
+            .collect();
+        let mut refused = 0;
+        while let std::task::Poll::Ready(Some(done)) = futures::poll!(reading.next()) {
+            done.unwrap_err();
+            refused += 1;
+        }
+        assert!(refused >= 17, "{refused} refused");
+        assert!(budget.used() <= 3 * max, "{} bytes", budget.used());
+        drop(reading);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// A frame whose length arrives and nothing else.
+    struct Announced(Vec<u8>);
+
+    impl AsyncRead for Announced {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let n = buf.len().min(self.0.len());
+            if n == 0 {
+                return std::task::Poll::Pending;
+            }
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            std::task::Poll::Ready(Ok(n))
+        }
+    }
+
+    /// A peer that opens many streams and only says how long each frame is
+    /// going to be takes none of the room of the others.
+    #[tokio::test]
+    async fn streams_that_only_claim_a_large_frame_leave_room_for_others() {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let max = MAX_MESSAGE_BYTES;
+        let budget = Budget::new(LEAST_FRAME_BYTES);
+        let mut wires: Vec<Announced> = (0..192)
+            .map(|_| Announced((max as u32).to_le_bytes().to_vec()))
+            .collect();
+        let mut reading: FuturesUnordered<_> = (wires.iter_mut())
+            .map(|wire| read_frame_within(&budget, None, wire, max))
+            .collect();
+        assert!(
+            futures::poll!(reading.next()).is_pending(),
+            "one was refused"
+        );
+        for len in [100, 8 << 20] {
+            let mut honest = futures::io::Cursor::new(Vec::new());
+            send_frame(&mut honest, &vec![7; len]).await.unwrap();
+            honest.set_position(0);
+            let got = read_frame_within(&budget, None, &mut honest, max).await;
+            assert_eq!(got.unwrap().len(), len);
+        }
+    }
+
+    /// What a peer sends on one connection, however slowly and on however many
+    /// streams, leaves room for the requests of the others.
+    #[tokio::test]
+    async fn one_connection_cannot_take_all_the_room_of_the_requests() {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let max = MAX_MESSAGE_BYTES;
+        // As request_response clones it: for the connection, then per stream.
+        let codec = StageCodec::default();
+        let [connection, other] = [(); 2].map(|_| codec.clone());
+        let mut streams: Vec<_> = (0..8)
+            .map(|_| {
+                let wire = Stalled {
+                    left: max,
+                    header: (max as u32).to_le_bytes().to_vec(),
+                };
+                (connection.clone(), wire)
+            })
+            .collect();
+        let protocol = STAGE_PROTOCOL;
+        let mut reading: FuturesUnordered<_> = (streams.iter_mut())
+            .map(|(codec, wire)| codec.read_request(&protocol, wire))
+            .collect();
+        let mut refused = 0;
+        while let std::task::Poll::Ready(Some(done)) = futures::poll!(reading.next()) {
+            done.unwrap_err();
+            refused += 1;
+        }
+        // A quarter of the room holds three of the widest frames.
+        assert_eq!(refused, 5);
+        let (stream, mut wire) = (other.clone(), frame_of(30 << 20).await);
+        let mine = read_request_frame(&stream.0, &mut wire, max).await;
+        assert_eq!(mine.unwrap().len(), 30 << 20);
+    }
+
+    async fn frame_of(len: usize) -> futures::io::Cursor<Vec<u8>> {
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        send_frame(&mut wire, &vec![7; len]).await.unwrap();
+        wire.set_position(0);
+        wire
+    }
 
     #[tokio::test]
     async fn a_frame_that_claims_the_most_and_sends_little_is_cut_short() {
@@ -514,6 +893,7 @@ mod tests {
                 data: vec![1.0, -2.5, 0.0, 3.25, f32::MIN_POSITIVE, 1e9],
                 compute_micros: 0,
             },
+            positions: StagePositions::Run(42),
         }
     }
 
@@ -524,12 +904,12 @@ mod tests {
         notice.until = 0;
         notice.hidden = Activations::default();
         let mut wire = futures::io::Cursor::new(Vec::new());
-        StageCodec
+        StageCodec::default()
             .write_request(&STAGE_PROTOCOL, &mut wire, notice.clone())
             .await
             .unwrap();
         wire.set_position(0);
-        let back = StageCodec
+        let back = StageCodec::default()
             .read_request(&STAGE_PROTOCOL, &mut wire)
             .await
             .unwrap();
@@ -539,12 +919,12 @@ mod tests {
     #[tokio::test]
     async fn request_roundtrips() {
         let mut wire = futures::io::Cursor::new(Vec::new());
-        StageCodec
+        StageCodec::default()
             .write_request(&STAGE_PROTOCOL, &mut wire, sample_request())
             .await
             .unwrap();
         wire.set_position(0);
-        let back = StageCodec
+        let back = StageCodec::default()
             .read_request(&STAGE_PROTOCOL, &mut wire)
             .await
             .unwrap();
@@ -566,16 +946,86 @@ mod tests {
             compute_micros: 0,
         };
         let mut wire = futures::io::Cursor::new(Vec::new());
-        StageCodec
+        StageCodec::default()
             .write_request(&STAGE_PROTOCOL, &mut wire, request.clone())
             .await
             .unwrap();
         wire.set_position(0);
-        let back = StageCodec
+        let back = StageCodec::default()
             .read_request(&STAGE_PROTOCOL, &mut wire)
             .await
             .unwrap();
         assert!(back == request, "the wide rows changed on the way");
+    }
+
+    #[tokio::test]
+    async fn media_positions_round_trip() {
+        let grid = StagePositions::Grid(vec![[10, 10, 10], [10, 10, 11]]);
+        for (offset, positions) in [(42, grid), (290, StagePositions::Run(30))] {
+            let request = StageRequest {
+                offset,
+                positions,
+                ..sample_request()
+            };
+            let wire = encode(request.clone()).await.unwrap();
+            assert_eq!(decode(&wire).await.unwrap(), request);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grid_of_other_rows_is_never_sent() {
+        let request = StageRequest {
+            positions: StagePositions::Grid(vec![[0; 3]; 3]),
+            ..sample_request()
+        };
+        let err = encode(request).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// A grid is the only part of a request that takes memory apart from its
+    /// activations: it must come with them, and within a cap of its own.
+    #[tokio::test]
+    async fn a_grid_without_activations_or_too_long_is_refused() {
+        let grid = |rows: usize, cols: u32| StageRequest {
+            hidden: Activations {
+                rows: rows as u32,
+                cols,
+                data: vec![0.0; rows * cols as usize],
+                compute_micros: 0,
+            },
+            positions: StagePositions::Grid(vec![[0; 3]; rows]),
+            ..sample_request()
+        };
+        let longest = encode(grid(MAX_GRID_ROWS, 1)).await.unwrap();
+        assert!(decode(&longest).await.is_ok());
+        for bad in [grid(2, 0), grid(MAX_GRID_ROWS + 1, 1)] {
+            let wire = encode(bad).await.unwrap();
+            let err = decode(&wire).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_bytes_left_over_or_an_unknown_tag_is_refused() {
+        let good = encode(sample_request()).await.unwrap();
+        let mut longer = good.clone();
+        longer.push(0);
+        // `Run` is the last thing: its tag, then its base.
+        let mut unknown = good.clone();
+        unknown[good.len() - 5] = 7;
+        for bad in [longer, unknown] {
+            let err = decode(&bad).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_of_the_old_protocol_is_refused() {
+        // Stage 0.4.0 ended at the activations.
+        let new = raw(b"m", (0, 1));
+        assert!(decode(&new).await.is_ok());
+        let err = decode(&new[..new.len() - 5]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
@@ -585,12 +1035,12 @@ mod tests {
             Err("layer 3 exploded".to_string()),
         ] {
             let mut wire = futures::io::Cursor::new(Vec::new());
-            StageCodec
+            StageCodec::default()
                 .write_response(&STAGE_PROTOCOL, &mut wire, res.clone())
                 .await
                 .unwrap();
             wire.set_position(0);
-            let back = StageCodec
+            let back = StageCodec::default()
                 .read_response(&STAGE_PROTOCOL, &mut wire)
                 .await
                 .unwrap();
@@ -604,7 +1054,7 @@ mod tests {
             "{CACHE_LOST}: session 7 has no cache"
         )));
         assert!(!is_cache_lost("layer 3 exploded"));
-        assert_eq!(STAGE_PROTOCOL.as_ref(), "/iamule/stage/0.4.0");
+        assert_eq!(STAGE_PROTOCOL.as_ref(), "/iamule/stage/0.5.0");
     }
 
     #[test]
@@ -665,12 +1115,14 @@ mod tests {
         let mut wire = futures::io::Cursor::new(Vec::new());
         write_frame(&mut wire, buf).await.unwrap();
         wire.set_position(0);
-        StageCodec.read_request(&STAGE_PROTOCOL, &mut wire).await
+        StageCodec::default()
+            .read_request(&STAGE_PROTOCOL, &mut wire)
+            .await
     }
 
     async fn encode(req: StageRequest) -> io::Result<Vec<u8>> {
         let mut wire = futures::io::Cursor::new(Vec::new());
-        StageCodec
+        StageCodec::default()
             .write_request(&STAGE_PROTOCOL, &mut wire, req)
             .await?;
         Ok(wire.into_inner()[4..].to_vec())
@@ -689,6 +1141,8 @@ mod tests {
         buf.extend_from_slice(&layers.0.to_le_bytes());
         buf.extend_from_slice(&layers.1.to_le_bytes());
         buf.extend_from_slice(&[0u8; 8]);
+        buf.push(0); // positions: a run
+        buf.extend_from_slice(&0u32.to_le_bytes());
         buf
     }
 
@@ -739,10 +1193,30 @@ mod tests {
         let mut wire = futures::io::Cursor::new(Vec::new());
         write_frame(&mut wire, &buf).await.unwrap();
         wire.set_position(0);
-        let err = StageCodec
+        let err = StageCodec::default()
             .read_request(&STAGE_PROTOCOL, &mut wire)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A refusal as a hostile node would write it: forged log lines and a flood.
+    fn long_refusal() -> Vec<u8> {
+        let said = format!("{NO_ROOM_MEMORY}: \r\n\x1b[2J{}", "x".repeat(2 << 20));
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(said.len() as u32).to_le_bytes());
+        body.extend_from_slice(said.as_bytes());
+        body
+    }
+
+    #[test]
+    fn what_a_node_says_is_cut_and_kept_on_one_line() {
+        let said = Reader(&long_refusal())
+            .stage_response()
+            .unwrap()
+            .unwrap_err();
+        assert!(said.len() <= 1100, "{}", said.len());
+        assert!(!said.chars().any(char::is_control), "{said:?}");
+        assert!(is_no_room_memory(&said));
     }
 }

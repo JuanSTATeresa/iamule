@@ -11,7 +11,12 @@ use crate::files::write_atomic;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "kebab-case")]
 pub enum Startup {
+    /// Finishing the answers under way before serving another model.
+    Switching,
     Starting,
+    /// Reading the models already on this PC, to review them or to load the one
+    /// chosen; a node with nothing else to serve waits for it.
+    Reviewing,
     /// Fetching pieces: it takes long, so nothing waits for it.
     Downloading,
     Loading {
@@ -74,6 +79,14 @@ mod tests {
             read_startup(&dir.path().join("identity.status")),
             Some(loading)
         );
+    }
+
+    #[test]
+    fn the_review_phase_is_written_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("identity.key");
+        write_startup(&base, &Startup::Reviewing);
+        assert_eq!(read_startup(&base), Some(Startup::Reviewing));
     }
 
     #[test]

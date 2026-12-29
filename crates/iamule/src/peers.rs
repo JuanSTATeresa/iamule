@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use iamule_net::{
-    Account, Holdings, Ledger, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo,
-    UpnpFailure,
+    Account, Holdings, Ledger, Link, Multiaddr, NetEvent, Offline, PeerId, Protocol, Reachability,
+    Tramo, UpnpFailure,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,7 @@ use crate::node::CacheStatus;
 use crate::remembered::Remembered;
 use crate::ui_status::Counters;
 
+use crate::drain::Drain;
 use iamule_control::{STALE_AFTER, Startup, human_age, status_age, write_startup};
 pub use iamule_control::{read_status_json, status_json_file};
 
@@ -37,6 +38,10 @@ pub use iamule_control::{read_status_json, status_json_file};
 fn control_token() -> Option<String> {
     std::env::var(iamule_control::CONTROL_ENV).ok()
 }
+/// Peers whose link is kept, and the characters of why one failed.
+const MAX_LINKS: usize = 1024;
+const MAX_LINK_ERROR: usize = 200;
+
 /// How often a running node rewrites its status file when nothing happens.
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -82,6 +87,8 @@ pub struct PeerTable {
     peers: HashMap<PeerId, PeerEntry>,
     /// How others can reach this node, as the network last said.
     reach: Option<Reachability>,
+    /// Whether this PC lost its network or its internet.
+    offline: Option<Offline>,
     /// The port this node listens on, once it has said.
     port: Option<u16>,
     /// What came of hole punching with each peer.
@@ -115,6 +122,8 @@ pub struct PeerTable {
     piece_ledger: Ledger,
     /// The last startup phase said, for the app's startup screen.
     startup: Option<Startup>,
+    /// What the node is answering, shared with its work loop and its coordinator.
+    drain: Arc<Drain>,
 }
 
 struct Published {
@@ -130,6 +139,7 @@ impl PeerTable {
         Self {
             peers: HashMap::new(),
             reach: None,
+            offline: None,
             port: None,
             links: HashMap::new(),
             caches: None,
@@ -144,6 +154,7 @@ impl PeerTable {
             ledger: Ledger::default(),
             piece_ledger: Ledger::default(),
             startup: None,
+            drain: Arc::default(),
         }
     }
 
@@ -153,10 +164,26 @@ impl PeerTable {
         if self.startup.as_ref() == Some(&phase) {
             return;
         }
-        if let Some(publish) = &self.publish {
-            write_startup(&publish.file, &phase);
-        }
         self.startup = Some(phase);
+        self.publish_startup();
+    }
+
+    /// Writes the phase for the app: while the node lets the turns under way finish
+    /// before starting over, that, whatever else it says it does.
+    pub(crate) fn publish_startup(&self) {
+        let Some(publish) = &self.publish else {
+            return;
+        };
+        let phase = match &self.startup {
+            _ if self.drain.changing_model() => Startup::Switching,
+            Some(phase) => phase.clone(),
+            None => Startup::Ready,
+        };
+        write_startup(&publish.file, &phase);
+    }
+
+    pub(crate) fn drain(&self) -> Arc<Drain> {
+        self.drain.clone()
     }
 
     /// The last phase said.
@@ -217,11 +244,10 @@ impl PeerTable {
         self.peers.get(peer)?.rtt
     }
 
-    /// Whether `peer` runs on this machine: it announced addresses and every one
-    /// is loopback. A peer that said nothing is not assumed local.
-    pub fn is_local(&self, peer: &PeerId) -> bool {
-        (self.peers.get(peer))
-            .is_some_and(|e| !e.addrs.is_empty() && e.addrs.iter().all(is_loopback))
+    /// Whether `peer` can be asked nothing but stage calls: only a relay or the
+    /// node on this PC reaches it, or a dial to it failed.
+    pub(crate) fn no_direct(&self, peer: &PeerId) -> bool {
+        matches!(self.links.get(peer), Some(Link::RelayOnly { .. }))
     }
 
     /// The nodes a chain may go through: the peers, and this node itself once it
@@ -476,6 +502,25 @@ impl PeerTable {
         (self.own_gpu.clone(), self.own_gpu_trunk.clone())
     }
 
+    /// Keeps how `peer` is reached. A node may be said to be out of reach and
+    /// never connect nor leave, so both their number and what each says are capped.
+    fn note_link(&mut self, peer: PeerId, link: &Link) {
+        if self.links.len() >= MAX_LINKS && !self.links.contains_key(&peer) {
+            let absent = (self.links.keys()).find(|p| !self.peers.contains_key(p));
+            match absent.copied() {
+                Some(absent) => self.links.remove(&absent),
+                None => return,
+            };
+        }
+        let mut link = link.clone();
+        if let Link::RelayOnly { error: Some(error) } = &mut link
+            && let Some((end, _)) = error.char_indices().nth(MAX_LINK_ERROR)
+        {
+            error.truncate(end);
+        }
+        self.links.insert(peer, link);
+    }
+
     pub fn apply(&mut self, event: &NetEvent) {
         let announce = self.publish.is_some();
         match event {
@@ -491,9 +536,7 @@ impl PeerTable {
             }
             NetEvent::PeerDisconnected(peer) => {
                 self.peers.remove(peer);
-                if self.links.get(peer) == Some(&Link::Punched) {
-                    self.links.remove(peer);
-                }
+                self.links.remove(peer);
                 if announce {
                     info!(%peer, "peer disconnected ({} now)", self.peers.len());
                 }
@@ -543,9 +586,17 @@ impl PeerTable {
                 }
             }
             NetEvent::Reachability(reach) => self.reach = Some(reach.clone()),
-            NetEvent::Link { peer, link } => {
-                self.links.insert(*peer, link.clone());
+            NetEvent::Offline(offline) => {
+                if announce {
+                    match offline {
+                        Some(Offline::NoNetwork) => info!("this PC has no network"),
+                        Some(Offline::NoInternet) => info!("this PC has no internet"),
+                        None => info!("this PC is online again"),
+                    }
+                }
+                self.offline = *offline;
             }
+            NetEvent::Link { peer, link } => self.note_link(*peer, link),
             // Not loopback's, and not the relay's of a circuit address.
             NetEvent::Listening(addr) if !is_loopback(addr) => {
                 if addr.iter().any(|p| p == Protocol::P2pCircuit) {
@@ -591,6 +642,21 @@ impl PeerTable {
         self.write();
     }
 
+    /// How others can reach this node now: not at all while this PC is offline,
+    /// whatever was last seen.
+    fn reach_now(&self) -> Option<Reachability> {
+        let mut reach = self.reach.clone()?;
+        if self.offline.is_some() {
+            reach.public = Some(false);
+            reach.upnp = None;
+            reach.relays.clear();
+            if let Some(amino) = &mut reach.amino {
+                amino.connected = false;
+            }
+        }
+        Some(reach)
+    }
+
     fn write(&self) {
         // A published table knows its node.
         let (Some(p), Some((node, own))) = (&self.publish, &self.own) else {
@@ -610,7 +676,7 @@ impl PeerTable {
                 self.caches.as_ref(),
                 &network,
                 &self.peers,
-                self.reach.as_ref(),
+                self.reach_now().as_ref(),
                 &self.links,
                 &self.own_gpu,
                 &self.own_gpu_trunk
@@ -659,16 +725,21 @@ impl PeerTable {
                 })
             })
             .collect();
+        let reach = self.reach_now();
         let json = json!({
             "updated": now,
             "control": control_token(),
             "node": self.own.as_ref().map(|(peer, _)| peer.to_string()),
-            "reach": self.reach.as_ref().and_then(|reach| reach.public),
-            "upnp": self.reach.as_ref().and_then(upnp_outcome),
-            "public_dht": self.reach.as_ref().and_then(|reach| reach.amino.as_ref()).map(|amino| {
+            "offline": self.offline.map(|offline| match offline {
+                Offline::NoNetwork => "network",
+                Offline::NoInternet => "internet",
+            }),
+            "reach": reach.as_ref().and_then(|reach| reach.public),
+            "upnp": reach.as_ref().and_then(upnp_outcome),
+            "public_dht": reach.as_ref().and_then(|reach| reach.amino.as_ref()).map(|amino| {
                 json!({ "connected": amino.connected, "found": amino.found, "searches": amino.searches })
             }),
-            "relays": self.reach.as_ref().map_or_else(Vec::new, |reach| {
+            "relays": reach.as_ref().map_or_else(Vec::new, |reach| {
                 reach.relays.iter().map(ToString::to_string).collect::<Vec<_>>()
             }),
             "port": self.port,
@@ -691,6 +762,8 @@ impl PeerTable {
             "newer_app": self.newer_app,
             // Where this node's engine computes, for the API (another process).
             "gpu": crate::ui_status::engine_gpu(),
+            // The runs of layers this node runs whole on a GPU, for the API.
+            "gpu_layers": self.own_gpu,
             "caches": self.caches.as_ref().map(|caches| json!({
                 "held": caches.held,
                 "memory": caches.cache_memory,
@@ -760,6 +833,15 @@ fn dialable(peers: &HashMap<PeerId, PeerEntry>) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// The node using the status file `status`, and the runs of layers it runs
+/// whole on a GPU. `None` when that node is not running.
+pub(crate) fn own_gpu_node(status: &Path) -> Option<(PeerId, Vec<Range<u32>>)> {
+    let json = read_status_json(&status_json_file(status)).ok()?;
+    let node = json.get("node")?.as_str()?.parse().ok()?;
+    let runs = serde_json::from_value(json.get("gpu_layers")?.clone()).ok()?;
+    Some((node, runs))
 }
 
 /// The serving peers the node using the status file `status` is connected to,
@@ -863,6 +945,10 @@ pub fn describe_with_gpu(
         };
         parts.push(format!("{}{speed}", tramos.join("; ")));
     }
+    if !h.taking.is_empty() {
+        let tramos: Vec<String> = h.taking.iter().map(describe_tramo).collect();
+        parts.push(format!("taking {}", tramos.join("; ")));
+    }
     if h.cannot_run_disk() {
         parts.push("cannot run disk layers".into());
     }
@@ -912,6 +998,7 @@ fn upnp_outcome(reach: &Reachability) -> Option<&'static str> {
         _ if reach.upnp.is_some() => Some("opened"),
         Some(UpnpFailure::NoRouter) => Some("no_router"),
         Some(UpnpFailure::NotOnInternet) => Some("not_on_internet"),
+        Some(UpnpFailure::Refused) => Some("refused"),
         None => None,
     }
 }
@@ -995,6 +1082,23 @@ pub fn render_network(
     offers: &[Offer],
     pending: Option<(usize, Duration)>,
 ) -> String {
+    // With the network split, each side decides on its own offers: only those of
+    // the side on `rung` are added up here.
+    let split = ladder.split(offers);
+    let apart = |fast: bool| -> Vec<Offer> {
+        let side = offers.iter().copied();
+        side.filter(|o| split.fast_keys.contains(&o.key) == fast)
+            .collect()
+    };
+    let (counted, other) = match split.fast {
+        Some(fast) => {
+            let on_fast = fast == rung;
+            let theirs = if on_fast { split.capable } else { split.fast };
+            (apart(on_fast), theirs.map(|i| (i, apart(!on_fast).len())))
+        }
+        None => (offers.to_vec(), None),
+    };
+    let offers = &counted[..];
     let with = |i: usize, margin: f64| human(ladder.needed(i, margin) as u64);
     // What a rung needs includes its reserve: say so, in real bytes as the user
     // reads RAM, and when only the RAM to coordinate it is lacking.
@@ -1032,6 +1136,12 @@ pub fn render_network(
             reserve(up),
             human(ladder.offered(offers, up)),
             lacking(up, LADDER_UP_MARGIN),
+        ));
+    }
+    if let Some((other, computers)) = other {
+        out.push_str(&format!(
+            "  apart: {computers} computer(s) on the {} side decide on their own; not counted above\n",
+            ladder.rungs[other].id,
         ));
     }
     if let Some((to, wait)) = pending {
@@ -1222,6 +1332,7 @@ fn same_pieces(a: &Option<Holdings>, b: &Option<Holdings>) -> bool {
                 ram: _,
                 accepts: _,
                 would: _,
+                vision: _,
             } = a;
             *model == b.model
                 && *tramos == b.tramos
@@ -1259,6 +1370,7 @@ mod tests {
         for (failed, said) in [
             (UpnpFailure::NoRouter, "no_router"),
             (UpnpFailure::NotOnInternet, "not_on_internet"),
+            (UpnpFailure::Refused, "refused"),
         ] {
             let reach = Reachability {
                 upnp_failed: Some(failed),
@@ -1677,6 +1789,15 @@ mod tests {
             "m.gguf: trunk layers 0..36"
         );
         assert_eq!(describe(None), "nothing");
+        let loading = Holdings {
+            model: "m.gguf".into(),
+            taking: dense(0..32).unwrap().tramos,
+            ..Default::default()
+        };
+        assert_eq!(
+            describe(Some(&loading)),
+            "m.gguf: taking trunk layers 0..32"
+        );
         // The disk tramo is shown apart, with or without a trunk.
         let disk_only = Holdings {
             model: "m.gguf".into(),
@@ -1837,6 +1958,36 @@ mod tests {
         fs::write(&json_file, old.to_string()).unwrap();
         let err = read_status_json(&json_file).unwrap_err().to_string();
         assert!(err.contains("no IAMule node is running"), "{err}");
+    }
+
+    #[test]
+    fn a_pc_without_internet_is_not_said_to_be_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.status");
+        let mut table = PeerTable::published(file.clone(), PeerId::random(), None);
+        table.apply(&NetEvent::Reachability(Reachability {
+            public: Some(true),
+            amino: Some(AminoState {
+                connected: true,
+                found: 3,
+                searches: 2,
+            }),
+            ..Default::default()
+        }));
+        table.apply(&NetEvent::Offline(Some(Offline::NoInternet)));
+        let read = || {
+            let text = fs::read_to_string(&file).unwrap();
+            (text, read_status_json(&status_json_file(&file)).unwrap())
+        };
+        let (text, json) = read();
+        assert!(!text.contains("Reachable: yes"), "{text}");
+        assert!(text.contains("Public DHT: not connected"), "{text}");
+        assert_eq!(json["offline"], "internet");
+        assert_eq!(json["reach"], false);
+        table.apply(&NetEvent::Offline(None));
+        let (text, json) = read();
+        assert!(text.contains("Reachable: yes"), "{text}");
+        assert!(json["offline"].is_null());
     }
 
     #[test]
@@ -2050,6 +2201,41 @@ mod tests {
         assert!(
             up.ends_with("\n  moving up to glm-4.7-flash in 45 s if it stays so\n"),
             "{up}"
+        );
+    }
+
+    #[test]
+    fn the_network_model_adds_up_only_the_offers_of_the_side_that_decides() {
+        const GB: u64 = 1 << 30;
+        let ladder = Ladder::builtin();
+        let rung = |id| ladder.rungs.iter().position(|r| r.id == id).unwrap();
+        let (nine, four) = (rung(ModelId::Qwen35_9b), rung(ModelId::Qwen3_4b));
+        // One computer holds the 9B alone, so the other two serve the 4B apart.
+        let offer = |key, bytes, accepts| Offer {
+            rung: Some(nine),
+            bytes,
+            key,
+            accepts,
+            ram: u64::MAX,
+        };
+        let all = 0xff;
+        let offers = [
+            offer(1, 13 * GB / 10, all),
+            offer(2, 72 * GB / 10, all),
+            offer(3, 55 * GB / 10, 1 << four),
+        ];
+        assert_eq!(ladder.split(&offers).fast_keys.len(), 2);
+        let small = render_network(ladder, four, &offers, None);
+        assert!(small.contains("(offered 6.80 GB of pieces"), "{small}");
+        assert!(
+            small.contains("apart: 1 computer(s) on the qwen3.5-9b side"),
+            "{small}"
+        );
+        let big = render_network(ladder, nine, &offers, None);
+        assert!(big.contains("(offered 7.20 GB of pieces"), "{big}");
+        assert!(
+            big.contains("apart: 2 computer(s) on the qwen3-4b side"),
+            "{big}"
         );
     }
 
@@ -2440,6 +2626,34 @@ mod tests {
             &[],
         );
         assert!(out.contains("Reachable: yes (81.2.3.4:4664)\n"), "{out}");
+    }
+
+    #[test]
+    fn what_is_known_of_links_does_not_outlive_or_outnumber_peers() {
+        let relay_only = |peer| NetEvent::Link {
+            peer,
+            link: Link::RelayOnly {
+                error: Some("x".repeat(10_000)),
+            },
+        };
+        let mut table = PeerTable::new();
+        let peer = PeerId::random();
+        table.apply(&NetEvent::PeerConnected(peer));
+        table.apply(&relay_only(peer));
+        let Some(Link::RelayOnly { error: Some(error) }) = table.links.get(&peer) else {
+            panic!("not noted");
+        };
+        assert!(error.len() <= 200, "{}", error.len());
+        table.apply(&NetEvent::PeerDisconnected(peer));
+        assert!(table.links.is_empty());
+        for _ in 0..2000 {
+            table.apply(&relay_only(PeerId::random()));
+        }
+        assert_eq!(table.links.len(), 1024);
+        // A connected peer still gets its entry.
+        table.apply(&NetEvent::PeerConnected(peer));
+        table.apply(&relay_only(peer));
+        assert!(table.no_direct(&peer));
     }
 
     #[test]

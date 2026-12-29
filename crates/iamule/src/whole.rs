@@ -50,6 +50,12 @@ pub(crate) fn room_for(meter: &dyn Meter, bytes: u64) -> Result<(), String> {
     ))
 }
 
+/// Whether the GPU has room for a session of `need` bytes once the one of `kept` bytes its
+/// conversation has (0 with none) goes: always if that one will do.
+fn room_instead(meter: &dyn Meter, kept: u64, need: u64) -> bool {
+    need <= kept || room_for(meter, need - kept).is_ok()
+}
+
 /// A node's whole model in llama.cpp.
 pub(crate) struct WholeLocal {
     model: Arc<LlamaModel>,
@@ -112,42 +118,36 @@ impl WholeLocal {
         self.session_bytes(context_for_turn(until, lookup, self.max_positions) as usize)
     }
 
-    /// Whether the GPU has room now for a session of a turn that reaches `until` positions.
-    pub(crate) fn has_room(&self, until: usize, lookup: usize) -> bool {
-        room_for(&*self.meter, self.turn_bytes(until, lookup)).is_ok()
+    /// Whether the GPU has room now for a turn that reaches `until` positions, of a
+    /// conversation whose session takes `kept` bytes (0 with none).
+    pub(crate) fn has_room(&self, kept: u64, until: usize, lookup: usize) -> bool {
+        room_instead(&*self.meter, kept, self.turn_bytes(until, lookup))
     }
 
     /// Makes `seat` a session with room for a turn that reaches `until` positions (and the
-    /// lookup rows past it): the first one, or a bigger context for the one it has. `false`
-    /// if its cache does not fit the GPU now: the turn goes in candle, and `seat` is empty.
+    /// lookup rows past it): the one it has, or a new one, empty, that reads the conversation
+    /// again. `false` if its cache does not fit the GPU now: the turn goes in candle, and
+    /// `seat` is empty.
     pub(crate) fn fit(&self, seat: &mut Option<LlamaSession>, until: usize, lookup: usize) -> bool {
         let n_ctx = context_for_turn(until, lookup, self.max_positions);
         if seat.as_ref().is_some_and(|seat| seat.n_ctx() >= n_ctx) {
             return true;
         }
-        match self.grown(seat, n_ctx) {
-            Ok(()) => true,
+        // The small one goes first: the two at once often do not fit.
+        *seat = None;
+        let made = room_for(&*self.meter, self.session_bytes(n_ctx as usize)).and_then(|()| {
+            (self.model.session(n_ctx, SERVED_UBATCH)).map_err(|e| format!("{e:#}"))
+        });
+        match made {
+            Ok(session) => {
+                *seat = Some(session);
+                true
+            }
             Err(why) => {
-                *seat = None;
                 self.say(&why, n_ctx);
                 false
             }
         }
-    }
-
-    fn grown(&self, seat: &mut Option<LlamaSession>, n_ctx: u32) -> Result<(), String> {
-        // A bigger context is made while the old one is still there.
-        let old_bytes = seat
-            .as_ref()
-            .map_or(0, |seat| self.session_bytes(seat.n_ctx() as usize));
-        room_for(&*self.meter, self.session_bytes(n_ctx as usize) + old_bytes)?;
-        match seat {
-            Some(seat) => seat.reserve(n_ctx as usize),
-            None => self.model.session(n_ctx, SERVED_UBATCH).map(|session| {
-                *seat = Some(session);
-            }),
-        }
-        .map_err(|e| format!("{e:#}"))
     }
 
     /// Warns, at most once a minute, that a conversation goes on in candle.
@@ -197,6 +197,19 @@ mod tests {
         assert!(room_for(&Free(Some(need + VALVE_FREE)), need).is_ok());
         // A meter that cannot read says yes: a refusal would be worse than a try.
         assert!(room_for(&Free(None), need).is_ok());
+    }
+
+    #[test]
+    fn a_conversation_that_goes_on_needs_only_what_its_session_lacks() {
+        let none = Free(Some(0));
+        assert!(!room_instead(&none, 0, 100), "a new one");
+        assert!(room_instead(&none, 100, 100), "its session will do");
+        assert!(room_instead(&none, 200, 100), "a bigger one too");
+        assert!(!room_instead(&none, 100, 200), "it has to grow");
+        // The old one goes before the new one is made.
+        let free = Free(Some(VALVE_FREE + 100));
+        assert!(room_instead(&free, 500, 600));
+        assert!(!room_instead(&free, 500, 601));
     }
 
     #[test]

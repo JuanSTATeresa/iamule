@@ -28,6 +28,8 @@ pub fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(3)))
+        // The API is on this PC: a proxy of the environment would only read the token.
+        .proxy(None)
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -60,9 +62,17 @@ impl<T> Reply<T> {
     }
 }
 
-/// `GET url`, parsed as `T` if it is a 200.
-fn get_json<T: DeserializeOwned>(agent: &ureq::Agent, url: String) -> Reply<T> {
-    let Ok(mut response) = agent.get(url).call() else {
+/// `request` as the panel: the API asks it for the agents and the model orders.
+fn as_panel<B>(request: ureq::RequestBuilder<B>, local_token: &str) -> ureq::RequestBuilder<B> {
+    (request.header("origin", iamule_control::PANEL_ORIGIN))
+        .header(iamule_control::LOCAL_TOKEN_HEADER, local_token)
+}
+
+/// `request`, parsed as `T` if it is a 200.
+fn get_json<T: DeserializeOwned>(
+    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> Reply<T> {
+    let Ok(mut response) = request.call() else {
         return Reply::Down;
     };
     if response.status().as_u16() != 200 {
@@ -76,7 +86,7 @@ fn get_json<T: DeserializeOwned>(agent: &ureq::Agent, url: String) -> Reply<T> {
 
 /// `GET http://{api}/api/status`.
 pub fn fetch(agent: &ureq::Agent, api: &str) -> Fetch {
-    match get_json(agent, format!("http://{api}/api/status")) {
+    match get_json(agent.get(format!("http://{api}/api/status"))) {
         Reply::Ok(status) => Fetch::Ok(Box::new(status)),
         Reply::Odd => Fetch::Starting,
         Reply::Down => Fetch::Down,
@@ -84,25 +94,27 @@ pub fn fetch(agent: &ureq::Agent, api: &str) -> Fetch {
 }
 
 /// `GET http://{api}/api/agents`; `None` if the API is down, starting or not JSON.
-pub fn agents(agent: &ureq::Agent, api: &str) -> Option<AgentsReply> {
-    get_json(agent, format!("http://{api}/api/agents")).ok()
+pub fn agents(agent: &ureq::Agent, api: &str, local_token: &str) -> Option<AgentsReply> {
+    let request = agent.get(format!("http://{api}/api/agents"));
+    get_json(as_panel(request, local_token)).ok()
 }
 
 /// `GET http://{api}/api/agents/activity`, the newest first.
-pub fn activity(agent: &ureq::Agent, api: &str) -> Option<Vec<Entry>> {
-    let reply: ActivityReply = get_json(agent, format!("http://{api}/api/agents/activity")).ok()?;
+pub fn activity(agent: &ureq::Agent, api: &str, local_token: &str) -> Option<Vec<Entry>> {
+    let request = agent.get(format!("http://{api}/api/agents/activity"));
+    let reply: ActivityReply = get_json(as_panel(request, local_token)).ok()?;
     Some(reply.entries)
 }
 
 /// `GET http://{api}/api/models`, the catalogue; `None` if the API is down, starting or not JSON.
 pub fn library(agent: &ureq::Agent, api: &str) -> Option<Library> {
-    get_json(agent, format!("http://{api}/api/models")).ok()
+    get_json(agent.get(format!("http://{api}/api/models"))).ok()
 }
 
 /// `GET http://{api}/api/downloads`, every transfer; `None` if the API is down, still
 /// starting or older than this app (it has no such route).
 pub fn downloads(agent: &ureq::Agent, api: &str) -> Option<Downloads> {
-    get_json(agent, format!("http://{api}/api/downloads")).ok()
+    get_json(agent.get(format!("http://{api}/api/downloads"))).ok()
 }
 
 /// An order of the person for the API.
@@ -149,7 +161,11 @@ impl Order {
                 Some(serde_json::json!({ "name": name }).to_string()),
             ),
             Self::Revoke(id) => (format!("/api/agents/{id}/revoke"), None),
-            Self::DeleteAgent(id) => (format!("/api/agents/{id}"), None),
+            // A `?<kind>` row is the programs without a key of that kind.
+            Self::DeleteAgent(id) => match id.strip_prefix('?') {
+                Some(kind) => (format!("/api/agents/_unknown/{kind}"), None),
+                None => (format!("/api/agents/{id}"), None),
+            },
             Self::Rename { id, name } => (
                 format!("/api/agents/{id}/name"),
                 Some(serde_json::json!({ "name": name }).to_string()),
@@ -182,8 +198,7 @@ impl Order {
         }
     }
 
-    /// Whether this is an order of the model screens: the API only takes those from
-    /// the panel (its origin and the installation's local token).
+    /// Whether this is an order of the model screens: the library is read again after it.
     pub fn is_for_the_models(&self) -> bool {
         matches!(
             self,
@@ -199,7 +214,7 @@ impl Order {
 const NO_ANSWER: &str = "the API did not answer";
 
 /// Sends `order`: the agent it created or changed, or why not (the API's own
-/// message, or "the API did not answer"). The model orders go as the panel, with
+/// message, or "the API did not answer"). Every order goes as the panel, with
 /// `local_token`.
 pub fn send(
     agent: &ureq::Agent,
@@ -210,14 +225,10 @@ pub fn send(
     let (path, body) = order.request();
     let url = format!("http://{api}{path}");
     let mut response = if matches!(order, Order::DeleteAgent(_)) {
-        agent.delete(url).call()
+        as_panel(agent.delete(url), local_token).call()
     } else {
-        let mut request = agent.post(url).header("content-type", "application/json");
-        if order.is_for_the_models() {
-            request = (request.header("origin", iamule_control::PANEL_ORIGIN))
-                .header(iamule_control::LOCAL_TOKEN_HEADER, local_token);
-        }
-        request.send(body.unwrap_or_default())
+        let request = agent.post(url).header("content-type", "application/json");
+        as_panel(request, local_token).send(body.unwrap_or_default())
     }
     .map_err(|_| NO_ANSWER.to_string())?;
     let status = response.status();
@@ -310,7 +321,7 @@ mod tests {
     #[test]
     fn the_agents_reply_parses_the_fixture() {
         let addr = serve(http("200 OK", fixture("agents.json")));
-        let reply = agents(&agent(), &addr).unwrap();
+        let reply = agents(&agent(), &addr, TOKEN).unwrap();
         assert_eq!(reply.agents.len(), 2);
         assert_eq!(reply.unknown[0].kind, "opencode");
         assert_eq!(reply.agents[0].requests, 3);
@@ -328,7 +339,7 @@ mod tests {
     #[test]
     fn the_activity_reply_parses_the_fixture() {
         let addr = serve(http("200 OK", fixture("activity.json")));
-        let entries = activity(&agent(), &addr).unwrap();
+        let entries = activity(&agent(), &addr, TOKEN).unwrap();
         assert_eq!(entries.len(), 6);
         assert_eq!(entries[0].unavailable.as_deref(), Some("qwen3-14b"));
         assert_eq!(entries[3].agent, None);
@@ -337,9 +348,9 @@ mod tests {
     #[test]
     fn a_503_or_a_closed_port_gives_no_agents() {
         let addr = serve(http("503 Service Unavailable", "starting"));
-        assert_eq!(agents(&agent(), &addr), None);
-        assert_eq!(activity(&agent(), &closed_port()), None);
-        assert_eq!(agents(&agent(), &closed_port()), None);
+        assert_eq!(agents(&agent(), &addr, TOKEN), None);
+        assert_eq!(activity(&agent(), &closed_port(), TOKEN), None);
+        assert_eq!(agents(&agent(), &closed_port(), TOKEN), None);
     }
 
     #[test]
@@ -401,7 +412,7 @@ mod tests {
     #[test]
     fn an_agent_from_an_older_api_still_parses() {
         let addr = serve(http("200 OK", r#"{"agents":[{"id":"a"}]}"#));
-        let reply = agents(&agent(), &addr).unwrap();
+        let reply = agents(&agent(), &addr, TOKEN).unwrap();
         assert_eq!(reply.agents[0].id, "a");
         assert_eq!(reply.agents[0].key, "");
         assert!(!reply.require_key);
@@ -449,6 +460,17 @@ mod tests {
     }
 
     #[test]
+    fn taking_programs_without_a_key_off_the_list_is_a_delete_of_their_kind() {
+        let (addr, seen) = serve_seen(http("200 OK", r#"{"kind":"other","deleted":true}"#));
+        send(&agent(), &addr, &Order::DeleteAgent("?other".into()), TOKEN).unwrap();
+        let request = seen.recv().unwrap();
+        assert!(
+            request.starts_with("DELETE /api/agents/_unknown/other "),
+            "{request}"
+        );
+    }
+
+    #[test]
     fn deleting_an_agent_is_a_delete_and_renaming_posts_the_name() {
         let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a","deleted":true}"#));
         send(&agent(), &addr, &Order::DeleteAgent("a".into()), TOKEN).unwrap();
@@ -466,13 +488,17 @@ mod tests {
         assert!(request.ends_with(r#"{"name":"Work PC"}"#), "{request}");
     }
 
+    /// The API gives the keys and takes changes only from the panel and the app.
     #[test]
-    fn an_agent_order_carries_no_origin() {
-        let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a","revoked":true}"#));
-        send(&agent(), &addr, &Order::Revoke("a".into()), TOKEN).unwrap();
-        let request = seen.recv().unwrap().to_ascii_lowercase();
-        assert!(!request.contains("origin:"), "{request}");
-        assert!(!request.contains(TOKEN), "{request}");
+    fn every_agent_order_goes_as_the_panel() {
+        for order in [Order::Revoke("a".into()), Order::DeleteAgent("a".into())] {
+            let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a"}"#));
+            send(&agent(), &addr, &order, TOKEN).unwrap();
+            let request = seen.recv().unwrap().to_ascii_lowercase();
+            let origin = format!("origin: {}", iamule_control::PANEL_ORIGIN);
+            assert!(request.contains(&origin), "{request}");
+            assert!(request.contains(TOKEN), "{request}");
+        }
     }
 
     #[test]

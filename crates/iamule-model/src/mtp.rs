@@ -25,6 +25,7 @@ use candle_transformers::quantized_nn::RmsNorm;
 use crate::generate::HiddenDraft;
 use crate::kv::KvCache;
 use crate::moe::{ExpertBank, NoExperts};
+use crate::positions::Positions;
 use crate::rope::Rope;
 use crate::safetensors::SafeTensorInfo;
 use crate::source::{OnDevice, TensorSource, computing_on};
@@ -518,6 +519,7 @@ impl Mtp {
         self.block.forward(
             &self.eh_proj.forward(&x)?,
             offset,
+            &Positions::Run(offset as u32),
             &mut cache.layers[0],
             &self.experts,
             &NoExperts,
@@ -1096,7 +1098,14 @@ mod tests {
             let x = Tensor::cat(&[first, second], 2).unwrap();
             let x = mtp.eh_proj.forward(&x).unwrap();
             mtp.block
-                .forward(&x, offset, &mut cache.layers[0], &mtp.experts, &NoExperts)
+                .forward(
+                    &x,
+                    offset,
+                    &Positions::Run(offset as u32),
+                    &mut cache.layers[0],
+                    &mtp.experts,
+                    &NoExperts,
+                )
                 .unwrap()
         };
 

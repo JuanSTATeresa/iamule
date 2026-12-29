@@ -303,6 +303,17 @@ impl Layout {
         })
     }
 
+    /// Bytes of the ends that a stage on a GPU leaves in main memory: the token
+    /// table, unless the LM head is tied to it and so is on the GPU all the same.
+    pub fn table_off_gpu_bytes(&self) -> u64 {
+        let ends = self.pieces.get(&PieceId::Ends);
+        let tensor = |name| ends.into_iter().flatten().find(|t| t.name == name);
+        match (tensor("output.weight"), tensor("token_embd.weight")) {
+            (Some(_), Some(table)) => table.range.len,
+            _ => 0,
+        }
+    }
+
     /// Sum of the bytes of every tensor slice of the piece (0 if unknown).
     pub fn piece_bytes(&self, id: &PieceId) -> u64 {
         self.pieces

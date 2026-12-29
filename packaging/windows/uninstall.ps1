@@ -1,6 +1,6 @@
 # Removes IAMule for the current user: the program (only what the installer and IAMule put
 # in its folder, which goes if nothing else is in it), its PATH entry, the Start menu
-# shortcuts and the "Installed apps" entry. The models and the configuration (identity,
+# shortcuts, the "Installed apps" entry and starting with Windows. The models and the configuration (identity,
 # models-dir.txt) stay unless -PurgeModels is given, which deletes only the files IAMule
 # downloaded into the models folder. The firewall rules setup.exe added are removed too
 # (an administrator is asked for that alone); -FirewallLog is for the tests.
@@ -10,9 +10,14 @@ param(
     [string]$UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule',
     [string]$StartMenuDir = [Environment]::GetFolderPath('Programs'),
     [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule'),
-    [string]$FirewallLog = ''
+    [string]$FirewallLog = '',
+    [string]$RunKey = ''
 )
 $ErrorActionPreference = 'Stop'
+# As in install.ps1: only the real installation touches the real Run key.
+if (-not $RunKey -and $UninstallKey -eq 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule') {
+    $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+}
 $installDir = $PSScriptRoot
 # What IAMule puts there; iamule.exe first, so that one that cannot go stops all the rest.
 $program = @('iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'iamule-cuda12.exe.part',
@@ -133,6 +138,16 @@ foreach ($name in 'IAMule.lnk', 'IAMule (panel web).lnk') {
     Remove-Item -LiteralPath (Join-Path $StartMenuDir $name) -Force -ErrorAction SilentlyContinue
 }
 Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+
+# Starting with Windows, only if it is this installation's; the marker goes too, so that
+# a new installation turns it on again.
+if ($RunKey -and (Test-Path -LiteralPath $RunKey)) {
+    $start = [string](Get-Item -LiteralPath $RunKey).GetValue('IAMule', '')
+    if ($start.IndexOf("$installDir\iamule-app.exe", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Remove-ItemProperty -LiteralPath $RunKey -Name 'IAMule'
+    }
+}
+Remove-Item -LiteralPath (Join-Path $ConfigDir 'autostart-set') -Force -ErrorAction SilentlyContinue
 
 Write-Host "IAMule removed from $installDir."
 if ($leftover) { Write-Host $leftover }

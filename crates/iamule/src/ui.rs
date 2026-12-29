@@ -6,6 +6,7 @@
 //! confirmation again. The children are governed by `iamule_control::Supervisor`,
 //! the same one the desktop app uses.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,7 +16,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
+use axum::http::header::{CONTENT_SECURITY_POLICY, X_FRAME_OPTIONS};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -26,8 +29,10 @@ use iamule_control::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use crate::agents::same_key;
 use crate::catalogue;
 use crate::clients;
 use crate::models_dir;
@@ -80,16 +85,15 @@ struct Ui {
     supervisor: Supervisor,
     /// Where the API of this machine listens (`IAMULE_API_ADDR` or the default).
     api_http: String,
+    /// The links into the page already used, by their seal, with their expiry.
+    spent: HashMap<String, u64>,
 }
 
 impl Ui {
     fn new(identity: PathBuf, pass: Pass, api_http: String) -> Self {
         let model_file = beside(&identity, MODEL_FILE);
         let draft_file = beside(&identity, DRAFT_FILE);
-        // Only a catalogue model can be chosen: anything else reads as Auto.
-        let selected = Some(read_selected(&model_file))
-            .filter(|id| matches!(catalogue::find(id), Some(Some(_))))
-            .unwrap_or_default();
+        let selected = pinned_in(&model_file);
         let draft = read_draft(&draft_file);
         // Without its own path the start fails with a message, it does not panic.
         let exe = std::env::current_exe().unwrap_or_default();
@@ -109,18 +113,59 @@ impl Ui {
             ),
             pass,
             api_http,
+            spent: HashMap::new(),
         }
+    }
+
+    /// Takes the code of an [`entry_code`] in: true once, and only before it expires.
+    fn enter(&mut self, code: &str, now: u64) -> bool {
+        let parts: Vec<&str> = code.split('.').collect();
+        let [expires, nonce, seal] = parts[..] else {
+            return false;
+        };
+        let Ok(expires) = expires.parse::<u64>() else {
+            return false;
+        };
+        let ours = entry_seal(&self.pass.origin, &self.pass.token, expires, nonce);
+        if expires < now || !same_key(&ours, seal) {
+            return false;
+        }
+        self.spent.retain(|_, until| *until >= now);
+        self.spent.insert(ours, expires).is_none()
     }
 
     /// The `--model-id` of the choice, if the panel made one. The draft is
     /// chosen apart, so it never gets here.
-    fn model(&self) -> Option<String> {
+    fn model(&mut self) -> Option<String> {
+        self.reread();
         (!self.selected.is_empty()).then(|| self.selected.clone())
+    }
+
+    /// The app pins and unpins this PC too: the file says what holds now.
+    fn reread(&mut self) {
+        self.selected = pinned_in(&self.model_file);
+    }
+
+    /// The model lent to a chat of the app, and the minutes left.
+    fn loan(&self) -> Value {
+        let now = crate::unix_now();
+        iamule_control::read_loan(&self.model_file, now).map_or(
+            Value::Null,
+            |loan| json!({ "id": loan.id, "minutes": (loan.until - now).div_ceil(60) }),
+        )
     }
 
     fn running(&mut self) -> bool {
         matches!(self.supervisor.governance(), Governance::Running(_))
     }
+}
+
+/// The model the PC is pinned to, empty in Auto. Only a catalogue model can be
+/// chosen: anything else reads as Auto.
+fn pinned_in(model_file: &std::path::Path) -> String {
+    Some(read_selected(model_file))
+        .filter(|id| matches!(catalogue::find(id), Some(Some(_))))
+        .unwrap_or_default()
 }
 
 type Shared = Arc<Mutex<Ui>>;
@@ -138,6 +183,51 @@ impl Pass {
     fn carried_by(&self, headers: &HeaderMap) -> bool {
         origin_ok(headers, &self.origin) && token_ok(headers, &self.token)
     }
+}
+
+/// How long a link into the page lasts.
+const LINK_LIFE_SECS: u64 = 300;
+
+/// What shows that a link was made by someone who reads the local token, for
+/// this panel, until `expires`. The token goes last: nothing can be added to it.
+fn entry_seal(origin: &str, token: &str, expires: u64, nonce: &str) -> String {
+    crate::models::hex_of(Sha256::new().chain_update(format!(
+        "iamule panel link\n{origin}\n{expires}\n{nonce}\n{token}"
+    )))
+}
+
+/// The fragment of a link into the page of the panel at `origin`. It goes in the
+/// browser's command line, so it works once and is not the token.
+fn entry_code(origin: &str, token: &str, expires: u64) -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("no random source: {e}"))?;
+    let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let seal = entry_seal(origin, token, expires, &nonce);
+    Ok(format!("{expires}.{nonce}.{seal}"))
+}
+
+/// A link that lets the browser that opens it give orders.
+fn entry_link(origin: &str, token: &str) -> Result<String> {
+    let code = entry_code(origin, token, crate::unix_now() + LINK_LIFE_SECS)?;
+    Ok(format!("{origin}/#{code}"))
+}
+
+#[derive(Deserialize)]
+struct EnterRequest {
+    code: String,
+}
+
+/// Trades a link's code for the local token. Only from this panel's own page.
+async fn enter(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<EnterRequest>,
+) -> Response {
+    let mut ui = lock(&state);
+    if !origin_ok(&headers, &ui.pass.origin) || !ui.enter(&request.code, crate::unix_now()) {
+        return refusal(StatusCode::FORBIDDEN, "this link does not work any more");
+    }
+    Json(json!({ "token": ui.pass.token })).into_response()
 }
 
 fn lock(state: &Shared) -> MutexGuard<'_, Ui> {
@@ -182,6 +272,7 @@ fn status_value(ui: &mut Ui) -> Value {
     };
     let node = peers::read_status_json(&peers::status_json_file(ui.supervisor.identity()))
         .unwrap_or(Value::Null);
+    ui.reread();
     json!({
         "mode": ui.supervisor.mode(),
         "confirmation_pending": ui.supervisor.confirmation_pending(),
@@ -189,6 +280,7 @@ fn status_value(ui: &mut Ui) -> Value {
         "owner": owner,
         "api": format!("http://{}/v1", ui.api_http),
         "selected": ui.selected,
+        "loan": ui.loan(),
         "node": node,
         "clients": clients::read(&ui.clients),
         "models_dir": models_dir::current(),
@@ -213,6 +305,8 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
+        // The API is on this PC: a proxy of the environment would only read the token.
+        .proxy(None)
         .build();
     ureq::Agent::new_with_config(config)
 });
@@ -275,21 +369,24 @@ async fn this_machine_only(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok());
     if crate::api::is_loopback_host(host) {
-        next.run(request).await
+        let mut response = next.run(request).await;
+        // No other page may show the panel in a frame and get clicks on it.
+        let headers = response.headers_mut();
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+        response
     } else {
         (StatusCode::FORBIDDEN, "this panel is only for this machine").into_response()
     }
 }
 
-/// Where the page receives the local token.
-const TOKEN_PLACEHOLDER: &str = "{{IAMULE_LOCAL_TOKEN}}";
-
-/// The page, with the local token in its `iamule-local` meta. Safe to hand out: the
-/// page is only served to this machine's own name (`this_machine_only`), and another
-/// site's page cannot read it (same-origin policy) nor ask for it under a rebound name.
-async fn index(State(state): State<Shared>) -> Html<String> {
-    let token = lock(&state).pass.token.clone();
-    Html(include_str!("../ui/index.html").replace(TOKEN_PLACEHOLDER, &token))
+/// The page holds no token: any program of this machine can read it. It gets the
+/// token by trading the code of a link ([`entry_link`]).
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../ui/index.html"))
 }
 
 async fn favicon() -> ([(axum::http::HeaderName, &'static str); 1], &'static [u8]) {
@@ -307,11 +404,11 @@ async fn status(State(state): State<Shared>) -> Json<Value> {
 /// The library comes from the API's snapshot; with the API stopped only the disk
 /// is read, without repeating the computation of the states.
 async fn models(State(state): State<Shared>) -> Json<Value> {
-    let (panel_selected, draft) = {
-        let ui = lock(&state);
-        (ui.selected.clone(), ui.draft)
+    let (panel_selected, draft, api_http) = {
+        let mut ui = lock(&state);
+        ui.reread();
+        (ui.selected.clone(), ui.draft, ui.api_http.clone())
     };
-    let api_http = lock(&state).api_http.clone();
     let api_label = api_http.clone();
     let reply = api_status(api_http).await;
     // The offline status and the views read the disk: built off the runtime.
@@ -419,8 +516,18 @@ async fn set_model(
     let (running, model_file, previous) = {
         let mut ui = lock(&state);
         let running = ui.running();
+        ui.reread();
         (running, ui.model_file.clone(), ui.selected.clone())
     };
+    let end_loan = || {
+        if let Err(e) = iamule_control::end_loan(&model_file) {
+            eprintln!("could not end the loan: {e:#}");
+        }
+    };
+    // Back to Auto: the loan goes before the pin, or the node could find it alone.
+    if id.is_empty() {
+        end_loan();
+    }
     // Saved before asking the API, so a failed write cannot leave the API with
     // the new model and the panel with the old one.
     if let Err(e) = crate::write_atomic(&model_file, &id) {
@@ -439,6 +546,8 @@ async fn set_model(
             return response;
         }
     }
+    // Pinning leaves no loan behind either.
+    end_loan();
     let mut ui = lock(&state);
     if id.is_empty() {
         // `auto` also drops the draft, the only way to deselect it.
@@ -543,7 +652,8 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
         Err(e) if args.open && e.kind() == std::io::ErrorKind::AddrInUse => {
             let url = format!("http://{}", args.http);
             eprintln!("the panel is already running at {url}");
-            open_browser(&url);
+            let token = iamule_control::local_token().context("reading the local token")?;
+            open_browser(&entry_link(&url, &token)?);
             return Ok(());
         }
         Err(e) => {
@@ -558,7 +668,15 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
             .with_context(|| "reading the panel's address")?
     );
     let api_http = api_addr().map_err(anyhow::Error::msg)?;
+    match iamule_control::release_old_pin(&identity) {
+        Ok(Some(id)) => eprintln!("Back to Auto: this PC was pinned to {id}."),
+        Ok(None) => {}
+        Err(e) => eprintln!("could not go back to Auto: {e:#}"),
+    }
     let token = iamule_control::local_token().context("reading the local token")?;
+    // Each link works once: one for the browser opened here, one to copy.
+    let opened = entry_link(&origin, &token)?;
+    let printed = entry_link(&origin, &token)?;
     let pass = Pass {
         origin: origin.clone(),
         token,
@@ -567,6 +685,7 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
     let app = Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
+        .route("/ui/enter", post(enter))
         .route("/ui/status", get(status))
         .route("/ui/models", get(models))
         .route("/ui/model", post(set_model))
@@ -576,7 +695,15 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
         .route("/ui/node", post(node))
         .layer(axum::middleware::from_fn(this_machine_only))
         .with_state(state.clone());
-    eprintln!("\nIAMule panel at {origin}\nPress Ctrl+C to close it.\n");
+    eprintln!(
+        "\nIAMule panel at {origin}\nTo give orders from the browser, open this link (it works \
+         once, for {} minutes), or run `iamule ui --open` again:\n  {printed}\nPress Ctrl+C to \
+         close it.\n",
+        LINK_LIFE_SECS / 60
+    );
+    if args.open {
+        open_browser(&opened);
+    }
 
     let shutdown = state.clone();
     axum::serve(listener, app)
@@ -1048,7 +1175,7 @@ mod tests {
         .await;
         assert_eq!(chosen.status(), StatusCode::OK);
 
-        let ui = lock(&state);
+        let mut ui = lock(&state);
         assert_eq!(ui.selected, "qwen3-14b");
         assert!(ui.draft);
         assert_eq!(ui.model().as_deref(), Some("qwen3-14b"));
@@ -1098,25 +1225,174 @@ mod tests {
 
     #[tokio::test]
     async fn the_page_links_its_favicon() {
-        let dir = tempfile::tempdir().unwrap();
-        let Html(page) = index(State(state(dir.path()))).await;
+        let Html(page) = index().await;
         assert!(page.contains(r#"<link rel="icon" href="/favicon.ico">"#));
     }
 
     #[tokio::test]
-    async fn the_page_gets_the_local_token_and_sends_it() {
+    async fn the_panel_says_whether_this_pc_is_pinned_lent_or_in_auto() {
         let dir = tempfile::tempdir().unwrap();
-        let Html(page) = index(State(state(dir.path()))).await;
+        let state = state(dir.path());
+        let identity = dir.path().join("iamule-ui.key");
+        let file = beside(&identity, MODEL_FILE);
+        let now = || status(State(state.clone()));
+        let choose = |id: &str| {
+            let body = Json(SelectionRequest { id: id.into() });
+            set_model(State(state.clone()), with_origin(PANEL), body)
+        };
+        let auto = now().await.0;
+        assert_eq!(auto["selected"], "");
+        assert!(auto["loan"].is_null(), "{auto}");
+
+        // The app writes the files: the panel reads them again.
+        iamule_control::lend(&identity, "qwen3-14b", crate::unix_now()).unwrap();
+        let lent = now().await.0;
+        assert_eq!(lent["loan"]["id"], "qwen3-14b");
+        assert_eq!(lent["loan"]["minutes"], 15);
+        assert_eq!(choose("auto").await.status(), StatusCode::OK);
         assert!(
-            page.contains(&format!(
-                r#"<meta name="iamule-local" content="{TEST_TOKEN}">"#
-            )),
-            "the token replaces the placeholder"
+            now().await.0["loan"].is_null(),
+            "back to Auto ends the loan"
         );
-        assert!(!page.contains(TOKEN_PLACEHOLDER));
+
+        std::fs::write(&file, "qwen3-4b").unwrap();
+        assert_eq!(now().await.0["selected"], "qwen3-4b");
+        assert_eq!(lock(&state).model().as_deref(), Some("qwen3-4b"));
+
+        iamule_control::lend(&identity, "qwen3-14b", crate::unix_now()).unwrap();
+        assert_eq!(choose("qwen3-14b").await.status(), StatusCode::OK);
+        assert!(now().await.0["loan"].is_null(), "pinning ends the loan");
+    }
+
+    #[test]
+    fn the_page_asks_before_pinning_and_offers_the_way_back() {
+        let page = include_str!("../ui/index.html");
+        assert!(page.contains(
+            "`This PC will serve only ${model.label}, whatever the network needs, until you go back to Auto.`"
+        ));
+        assert!(page.contains("'Pin this PC'"));
+        for id in ["duty", "backToAuto"] {
+            assert!(page.contains(&format!("id=\"{id}\"")), "no element {id}");
+            assert!(page.contains(&format!("$('{id}')")), "{id} is never used");
+        }
+        // Pinning and going back show the new state without waiting for the next poll.
+        let applied = page
+            .split("async function applyChoice(id) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  }").next())
+            .expect("one function for both");
+        let status = applied.find("fetch('/ui/status')").expect("asks the state");
+        let shown = applied.find("render(").expect("shows it");
+        let library = applied.find("refreshModels()").expect("and the library");
+        assert!(status < shown && shown < library);
+        assert_eq!(page.matches("await applyChoice(").count(), 2);
+    }
+
+    /// Any program that reaches the port can read the page: it must not hold the token.
+    #[tokio::test]
+    async fn the_page_does_not_carry_the_token() {
+        let Html(page) = index().await;
+        assert!(!page.contains(TEST_TOKEN));
+        assert!(!page.contains("{{"), "nothing left to fill in");
+    }
+
+    #[tokio::test]
+    async fn a_link_enters_once_until_it_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let ask = |origin: &str, code: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, origin.parse().unwrap());
+            let asked = enter(State(state.clone()), headers, Json(EnterRequest { code }));
+            async move { asked.await.status() }
+        };
+        let later = crate::unix_now() + 60;
+        let code = entry_code(PANEL, TEST_TOKEN, later).unwrap();
+        assert!(!code.contains(TEST_TOKEN));
+        // None of these uses it up.
+        let evil = "https://example.test";
+        assert_eq!(ask(evil, code.clone()).await, StatusCode::FORBIDDEN);
+        let past = entry_code(PANEL, TEST_TOKEN, crate::unix_now() - 1).unwrap();
+        let elsewhere = entry_code("http://127.0.0.1:1", TEST_TOKEN, later).unwrap();
+        let forged = entry_code(PANEL, &"f".repeat(64), later).unwrap();
+        let longer = code.replacen(&later.to_string(), &(later + 1).to_string(), 1);
+        for bad in [past, elsewhere, forged, longer, String::new()] {
+            assert_eq!(
+                ask(PANEL, bad.clone()).await,
+                StatusCode::FORBIDDEN,
+                "{bad}"
+            );
+        }
+        assert_eq!(ask(PANEL, code.clone()).await, StatusCode::OK);
+        assert_eq!(ask(PANEL, code).await, StatusCode::FORBIDDEN, "once");
+        let link = entry_link(PANEL, TEST_TOKEN).unwrap();
+        assert!(link.starts_with(&format!("{PANEL}/#")), "{link}");
+    }
+
+    #[tokio::test]
+    async fn the_panel_cannot_be_framed() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+        let app = Router::new()
+            .route("/", get(|| async { "page" }))
+            .layer(axum::middleware::from_fn(this_machine_only));
+        let request = axum::http::Request::builder()
+            .uri("/")
+            .header("host", "127.0.0.1:4666")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let headers = response.headers();
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            headers.get("content-security-policy").unwrap(),
+            "frame-ancestors 'none'"
+        );
+    }
+
+    #[test]
+    fn a_proxy_in_the_environment_is_not_used_for_the_api() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ui::tests::proxy_probe", "--ignored"])
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "run by a_proxy_in_the_environment_is_not_used_for_the_api"]
+    fn proxy_probe() {
+        assert!(AGENT.config().proxy().is_none());
+    }
+
+    #[test]
+    fn the_page_trades_its_link_for_the_token_and_sends_it() {
         let source = include_str!("../ui/index.html");
-        assert!(source.contains(TOKEN_PLACEHOLDER));
+        assert!(source.contains("fetch('/ui/enter'"));
         assert!(source.contains("'X-IAMule-Local': localToken"));
+        assert!(
+            source.contains("iamule ui --open"),
+            "says how to get back in"
+        );
+    }
+
+    #[test]
+    fn a_read_only_page_disables_its_orders() {
+        let source = include_str!("../ui/index.html");
+        for rule in [
+            "$('start').disabled = readOnly() || state.running;",
+            "$('stop').disabled = readOnly() || !state.running;",
+            "choose.disabled = readOnly() ||",
+            "download.disabled = readOnly() || hasAll;",
+            "querySelectorAll('input[name=\"mode\"], #backToAuto')",
+        ] {
+            assert!(source.contains(rule), "{rule}");
+        }
     }
 
     #[test]

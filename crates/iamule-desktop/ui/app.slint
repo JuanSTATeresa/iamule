@@ -6,7 +6,7 @@ import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow } from "agents.slint";
 import { HomePage, ChatRow } from "home.slint";
-import { ChatMessageRow, ChatBlock, BlockKind, ModelChoice, ChatModelState } from "chat.slint";
+import { ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice, ChatModelState } from "chat.slint";
 import { ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
 import { DownloadsPage, TransferRow, DiskRow } from "downloads.slint";
@@ -14,7 +14,7 @@ import { WelcomePage } from "welcome.slint";
 import { StartupPage, StartupRow, StartupMark } from "startup.slint";
 export { StartupRow, StartupMark }
 
-export { Page, Theme, KeyValue, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
+export { Page, Theme, KeyValue, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice }
 
 // A band over the page, of the color of what it says.
 component Band inherits Rectangle {
@@ -59,6 +59,8 @@ export component AppWindow inherits Window {
     in property <bool> read-only;
     in property <string> notice;
     in-out property <bool> confirm-internet;
+    // Saying yes also starts the downloads of its own, which the dialog then says.
+    in property <bool> confirm-starts-downloads;
     // false when the dialog was opened by the switch: it then offers only cancel and connect.
     in property <bool> confirm-offers-local: true;
     // Internet is the saved mode: what the switch shows.
@@ -76,6 +78,7 @@ export component AppWindow inherits Window {
     // The first run: how to connect is asked before anything starts.
     in-out property <bool> welcome;
     in-out property <bool> welcome-download: true;
+    in-out property <bool> welcome-download-touched;
     callback welcome-chosen(bool, bool);
     in-out property <bool> startup-visible;
     in property <[StartupRow]> startup-rows;
@@ -83,12 +86,18 @@ export component AppWindow inherits Window {
     callback startup-skip();
     // Home warns that nobody can connect to this PC from the internet; empty for no warning.
     in property <string> reach-notice;
+    // This PC lost its network or the internet; empty while it has them.
+    in property <string> offline-notice;
+    // The review of the models already on this PC, while there is one.
+    in property <string> review-notice;
     // After trying again: waiting for the verdict, or that it worked.
     in property <bool> reach-checking;
     in property <bool> reach-open;
     callback port-retry();
-    // Home asks before moving up to a bigger model the network can run; empty for no question.
+    // Home asks before downloading a model the network can use; empty for no question.
     in property <string> upgrade-model;
+    // What is left to download of the whole of it; empty when not known.
+    in property <string> upgrade-size;
     callback upgrade-answered(bool);
 
     // What the screens show.
@@ -118,6 +127,24 @@ export component AppWindow inherits Window {
     in property <string> catalogue-notice;
     in property <bool> catalogue-fresh;
     callback model-delete(string);
+    callback model-pin(string);
+    // On every page: what this PC serves; over the chat, also what the network does.
+    in property <string> this-pc-line;
+    in property <string> network-line;
+    // The person wished what this PC serves: there is something to take back to Auto.
+    in property <bool> has-duty;
+    // It is pinned, not lent.
+    in property <bool> duty-pinned;
+    callback back-to-auto();
+    // An older app's pin that was taken back to Auto, while unanswered; empty for none.
+    in property <string> unpinned-text;
+    // Why the last pin or return to Auto failed, and whether "Back to Auto" can do it now.
+    in property <string> duty-error;
+    in property <bool> can-back-to-auto: true;
+    // There is an API to pin it again with.
+    in property <bool> can-pin-again;
+    callback pin-again();
+    callback unpinned-seen();
 
     // The chats of the home screen.
     in property <[ChatRow]> chats;
@@ -128,8 +155,24 @@ export component AppWindow inherits Window {
     in property <bool> chat-busy;
     in property <string> chat-notice;
     in property <string> chat-action;
-    in property <string> chat-pending;
-    in property <string> chat-restore;
+    in property <[QueuedRow]> chat-queue;
+    in property <bool> chat-paused;
+    callback chat-continue();
+    callback chat-queue-editing(string);
+    callback chat-queue-edit(string, string);
+    callback chat-queue-remove(string);
+    in-out property <string> chat-restore;
+    in property <bool> chat-queued;
+    // The files waiting to go with the next question, and whether to say who reads them.
+    in property <[FileRow]> chat-attached;
+    in-out property <bool> chat-file-warning;
+    callback chat-attach();
+    callback chat-save-block(int, string, string);
+    callback chat-save-answer(string);
+    callback chat-save-pdf(string);
+    callback chat-open-block(string, string);
+    callback chat-detach(int);
+    callback chat-detach-failed(int, int);
     in property <[string]> chat-model-options;
     in property <[ModelChoice]> chat-model-rows;
     callback chat-model-query(string);
@@ -269,6 +312,25 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                 }
             }
+            if root.offline-notice != "": Band {
+                tint: Theme.warn;
+                Image {
+                    source: @image-url("icons/warning.svg");
+                    colorize: Theme.warn;
+                    width: 20px;
+                    height: 20px;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.offline-notice;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
             if root.page == Page.home && root.reach-notice != "": Band {
                 tint: (root.reach-open ? Theme.ok : Theme.warn);
                 if !root.reach-open: Image {
@@ -298,10 +360,68 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.page == Page.home && root.upgrade-model != "": Band {
-                tint: Theme.ok;
+            if (root.page == Page.home || root.page == Page.network) && root.review-notice != "": Band {
+                tint: Theme.accent;
                 Text {
-                    text: @tr("The network can run {}.", root.upgrade-model);
+                    text: root.review-notice;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+            if root.this-pc-line != "": Band {
+                tint: !root.has-duty ? Theme.muted : root.duty-pinned ? Theme.warn : Theme.accent;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: Theme.space-xs;
+                    Text {
+                        text: root.this-pc-line;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    if root.page == Page.home && root.network-line != "": Text {
+                        text: root.network-line;
+                        color: Theme.muted;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                }
+                if root.has-duty: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: root.duty-pinned ? @tr("Back to Auto") : @tr("Back to Auto now");
+                        // A node run by hand keeps its pin; a loan of ours can always end.
+                        enabled: (!root.read-only || !root.duty-pinned) && root.can-back-to-auto;
+                        clicked => {
+                            root.back-to-auto();
+                        }
+                    }
+                }
+            }
+            if root.duty-error != "": Band {
+                tint: Theme.warn;
+                Text {
+                    text: root.duty-error;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+            if root.unpinned-text != "": Band {
+                tint: Theme.accent;
+                Text {
+                    text: root.unpinned-text;
                     color: Theme.text;
                     wrap: word-wrap;
                     vertical-alignment: center;
@@ -312,7 +432,39 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     Button {
-                        text: @tr("Switch and download");
+                        text: @tr("Pin it again");
+                        enabled: root.can-pin-again && !root.read-only;
+                        clicked => {
+                            root.pin-again();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Got it");
+                        clicked => {
+                            root.unpinned-seen();
+                        }
+                    }
+                }
+            }
+            if root.page == Page.home && root.upgrade-model != "": Band {
+                tint: Theme.ok;
+                Text {
+                    text: root.upgrade-size == "" ? @tr("The network can use {}. To help, this PC has to download it.", root.upgrade-model)
+                        : @tr("The network can use {}. To help, this PC has to download up to {}.", root.upgrade-model, root.upgrade-size);
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Download");
                         primary: true;
                         clicked => {
                             root.upgrade-answered(true);
@@ -340,8 +492,45 @@ export component AppWindow inherits Window {
                     chat-busy: root.chat-busy;
                     chat-notice: root.chat-notice;
                     chat-action: root.chat-action;
-                    chat-pending: root.chat-pending;
-                    chat-restore: root.chat-restore;
+                    chat-queue: root.chat-queue;
+                    chat-paused: root.chat-paused;
+                    chat-continue => {
+                        root.chat-continue();
+                    }
+                    chat-queue-editing(id) => {
+                        root.chat-queue-editing(id);
+                    }
+                    chat-queue-edit(id, text) => {
+                        root.chat-queue-edit(id, text);
+                    }
+                    chat-queue-remove(id) => {
+                        root.chat-queue-remove(id);
+                    }
+                    chat-restore <=> root.chat-restore;
+                    chat-queued: root.chat-queued;
+                    chat-attached: root.chat-attached;
+                    chat-file-warning <=> root.chat-file-warning;
+                    chat-save-block(number, lang, text) => {
+                        root.chat-save-block(number, lang, text);
+                    }
+                    chat-save-answer(text) => {
+                        root.chat-save-answer(text);
+                    }
+                    chat-save-pdf(text) => {
+                        root.chat-save-pdf(text);
+                    }
+                    chat-open-block(lang, text) => {
+                        root.chat-open-block(lang, text);
+                    }
+                    chat-attach => {
+                        root.chat-attach();
+                    }
+                    chat-detach(at) => {
+                        root.chat-detach(at);
+                    }
+                    chat-detach-failed(message, at) => {
+                        root.chat-detach-failed(message, at);
+                    }
                     chat-model-options: root.chat-model-options;
                     chat-model-index <=> root.chat-model-index;
                     chat-model-rows: root.chat-model-rows;
@@ -450,6 +639,7 @@ export component AppWindow inherits Window {
                     order-notice: root.catalogue-notice;
                     fresh: root.catalogue-fresh;
                     delete(id) => { root.model-delete(id); }
+                    pin(id) => { root.model-pin(id); }
                     resume(id) => { root.download-resume(id); }
                     pick-models-folder => { root.pick-models-folder(); }
                 }
@@ -567,6 +757,7 @@ export component AppWindow inherits Window {
     // Over everything: nothing can be used until the question is answered.
     if root.welcome: WelcomePage {
         download <=> root.welcome-download;
+        touched <=> root.welcome-download-touched;
         chosen(internet) => {
             root.welcome = false;
             root.welcome-chosen(internet, root.welcome-download);
@@ -587,7 +778,7 @@ export component AppWindow inherits Window {
         TouchArea { }
         Rectangle {
             width: 420px;
-            height: 190px;
+            height: root.confirm-starts-downloads ? 270px : 230px;
             border-radius: Theme.radius-l;
             background: Theme.surface;
             border-width: 1px;
@@ -602,7 +793,12 @@ export component AppWindow inherits Window {
                     font-weight: 700;
                 }
                 Text {
-                    text: @tr("The node will be visible outside your local network.");
+                    text: @tr("Other computers on the internet will see your IP address, and whoever answers can read what you write.");
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                if root.confirm-starts-downloads: Text {
+                    text: @tr("IAMule will also download on its own what it needs of the model the network recommends. You can turn that off in Settings.");
                     color: Theme.muted;
                     wrap: word-wrap;
                 }

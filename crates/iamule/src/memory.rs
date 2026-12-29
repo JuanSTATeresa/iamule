@@ -51,6 +51,20 @@ pub const SHRINK_AFTER: Duration = Duration::from_secs(180);
 /// How long own memory must stay under the target before the node grows: shorter than
 /// shrinking, since taking free memory hurts no one while it lasts.
 pub const GROW_AFTER: Duration = Duration::from_secs(120);
+/// Moving layers to the GPU drops every cache, so it waits until no conversation the
+/// node caches was used for this long.
+pub const IDLE_BEFORE_MOVE: Duration = Duration::from_secs(600);
+/// The same for a move that gains a quarter of the trunk or more: worth more than the
+/// caches of conversations idle this long.
+pub const IDLE_BEFORE_BIG_MOVE: Duration = Duration::from_secs(60);
+/// A move to the GPU waits no longer than this for conversations to be idle: then it
+/// goes on as soon as no turn is in progress. Layers lent to a long turn too.
+pub const MAX_MOVE_WAIT: Duration = Duration::from_secs(1800);
+/// GPU memory a call works in, besides the weights, the caches and the coordinator.
+pub const GPU_WORK: u64 = 256 << 20;
+/// A conversation used this recently may be in the middle of an answer: under the
+/// GPU's valve its cache goes after the others.
+pub const RECENT_CACHE: Duration = Duration::from_secs(30);
 /// Below this much free RAM the node shrinks at once (the PC is about to page).
 pub const VALVE_FREE: u64 = 500 << 20;
 
@@ -66,6 +80,8 @@ pub fn fits(meter: &dyn Meter, need: u64) -> bool {
 /// memory a shrink frees goes only once the turns still using it end, and until then
 /// each sample would shed more.
 pub const VALVE_PAUSE: Duration = Duration::from_secs(15);
+/// The longest the GPU's valve waits for the call in progress to give memory back.
+pub const VALVE_WAIT: Duration = Duration::from_secs(5);
 /// Deviations up to this share of the target are ignored.
 pub const MARGIN: f64 = 0.10;
 /// Share of free disk (plus its own) a node may take, and the default share of RAM
@@ -393,6 +409,28 @@ impl Hysteresis {
         over.filter(|_| self.kind == MemoryKind::Ram && self.fixed_budget)
     }
 
+    /// Whether `free` is under the valve.
+    pub fn short(&self, free: u64) -> bool {
+        free < self.valve_free
+    }
+
+    /// Whether the last sample found free memory under the valve: a `Shrink` it answered
+    /// cannot wait.
+    pub fn under_valve(&self) -> bool {
+        self.valve
+    }
+
+    /// What the sample at `now` called for was put off: the next one calls for it again,
+    /// with the memory of then, if it is still off target that way.
+    pub fn again(&mut self, now: Instant, adjust: Adjust) {
+        let (below, wait) = match adjust {
+            Adjust::Hold => return,
+            Adjust::Grow(_) => (true, self.grow),
+            Adjust::Shrink(_) => (false, self.shrink),
+        };
+        self.since = now.checked_sub(wait).map(|at| (at, below));
+    }
+
     /// One sample. `Grow`/`Shrink` once own memory has been below/above the target by
     /// more than `MARGIN` of it and more than `band` real bytes (one layer: the largest
     /// trunk piece × factor; 0 before the layout is known) for `grow`/`shrink`; the
@@ -573,6 +611,8 @@ pub trait Meter: Send + Sync {
     fn free_disk(&self, dir: &Path) -> Result<u64>;
     /// All the memory there is, free or not.
     fn total_ram(&self) -> Result<u64>;
+    /// Gives back what the node reserved of it and does not use.
+    fn release(&self) {}
 }
 
 /// Whether the memory readings last failed, so that is said once, not at every
@@ -653,6 +693,12 @@ impl Gpu {
 }
 
 impl Meter for Gpu {
+    /// The pool keeps what a call freed (candle's; ggml's buffers are its own).
+    fn release(&self) {
+        if matches!(self.device, GpuDevice::Candle(_)) {
+            iamule_model::cuda::trim_memory_pool();
+        }
+    }
     fn free_ram(&self) -> Result<u64> {
         self.free()
     }

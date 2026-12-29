@@ -18,8 +18,10 @@ use iamule_model::{
     FileRows, Layout, NO_TENSOR, PLE_TABLE, PieceId, RowReader, RowTable, TensorSource,
 };
 
+use crate::local_gguf::{Shelf, Stopped};
 use crate::manifest::{Manifest, RangeEntry};
 use crate::models::{self, Failure, ModelFile, ModelId};
+use crate::outward::Plain;
 use crate::transfers::{
     self, BadChecksum, Exhausted, Kind, Origin, PeerRow, Purpose, StopReason, Transfer, Why,
 };
@@ -612,10 +614,13 @@ impl PieceStore {
             .piece_len(id)
             .with_context(|| format!("piece {} is not in the manifest", id.key()))?;
         let file = self.open_trusted(id)?;
+        // Plain: a peer that asks past the end is told so.
         ensure!(
             range.start <= range.end && range.end <= want,
-            "bytes {range:?} of piece {}, which has {want}",
-            id.key()
+            Plain(format!(
+                "bytes {range:?} of piece {}, which has {want}",
+                id.key()
+            ))
         );
         let mut bytes = vec![0; (range.end - range.start) as usize];
         file.read_at(&mut bytes, range.start)
@@ -899,7 +904,7 @@ impl PieceStore {
     /// stored, and the link file that names the GGUFs is written last, so a start
     /// interrupted before it leaves nothing half done. Pieces already stored keep
     /// their own file.
-    fn link_local(&self, path: &Path) -> Result<()> {
+    fn link_local(&self, path: &Path, shelf: &Shelf, cancel: &AtomicBool) -> Result<()> {
         let mut files = Vec::new();
         for (k, (file, gguf)) in self
             .manifest
@@ -908,7 +913,7 @@ impl PieceStore {
             .enumerate()
         {
             ensure!(
-                crate::local_gguf::is_exact(&gguf, &self.model_file(file)),
+                crate::local_gguf::exact_on(&gguf, &self.model_file(file), shelf, cancel)?,
                 "{} is not the file the manifest pins",
                 gguf.display()
             );
@@ -1046,42 +1051,66 @@ impl PieceStore {
 
     /// `import_local`, showing the pieces it brings as an import row for `why`.
     pub fn import_local_for(&self, want: Option<&[PieceId]>, why: &Why) -> Result<usize> {
+        let shelf = Shelf::here();
+        self.import_local_on(want, Some(why), &shelf, &AtomicBool::new(false))
+    }
+
+    /// `import_local_for`, looking on `shelf` and stopping once `cancel` is set.
+    /// Without `why` the pieces are only linked to the GGUF, never copied from it.
+    pub(crate) fn import_local_on(
+        &self,
+        want: Option<&[PieceId]>,
+        why: Option<&Why>,
+        shelf: &Shelf,
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
         let want: Option<HashSet<PieceId>> = want.map(|ids| ids.iter().copied().collect());
         if !self.needs_local_import(want.as_ref()) || matches!(*self.local_copy(), Some(None)) {
+            return Ok(0);
+        }
+        // With no file here that could be the copy there is nothing to read, and no
+        // lock file is left in the store.
+        let gguf = self.manifest.files.first().context("empty manifest")?;
+        if self.local_copy().is_none() && shelf.look(&self.model_file(gguf)).is_none() {
+            *self.local_copy() = Some(None);
             return Ok(0);
         }
         // One reader of the copy at a time, also across processes: a disk that
         // seeks between two readers is several times slower than either alone.
         // The wait is for the file lock only: `local_copy` is not held, so the
         // reads and fetches of this process go on while another one imports.
-        let _import = crate::local_import::Import::begin(&self.dir, &self.manifest.model);
-        // The lock keeps other threads from fetching over the network pieces that
-        // this one is importing.
-        let mut cached = self.local_copy();
+        let _import = crate::local_import::Import::begin(&self.dir, &self.manifest.model, cancel)?;
         // The other reader may have brought what this one wanted.
         if !self.needs_local_import(want.as_ref()) {
             return Ok(0);
         }
-        let path = match cached.clone() {
-            Some(Some(path)) if path.exists() => path,
+        // The search, which may hash for minutes, holds no lock of the store. A
+        // stopped one leaves nothing behind.
+        let known = self.local_copy().clone();
+        let found = match known {
+            Some(Some(path)) if path.exists() => Some(path),
             // Not searched yet, or the verified copy is gone: search again.
-            _ => {
-                let found = self.find_local()?;
-                *cached = Some(found.clone());
-                match found {
-                    Some(path) => path,
-                    None => return Ok(0),
-                }
-            }
+            _ => self.find_local_on(shelf, cancel)?,
+        };
+        // The lock keeps other threads from fetching over the network pieces that
+        // this one is importing.
+        let mut cached = self.local_copy();
+        *cached = Some(found.clone());
+        let Some(path) = found else {
+            return Ok(0);
         };
         // Reading the pieces from the GGUF costs no disk, so nothing is copied; only
         // if it cannot be (a GGUF of a split model is not the pinned one, say) are
         // the pieces that still verify.
         let missing = self.lacking(want.as_ref()).count();
-        match self.link_local(&path) {
+        match self.link_local(&path, shelf, cancel) {
             Ok(()) => return Ok(missing),
+            Err(e) if e.is::<Stopped>() => return Err(e),
             Err(e) => tracing::warn!("could not read the pieces from {}: {e:#}", path.display()),
         }
+        let Some(why) = why else {
+            return Ok(0);
+        };
         self.import_file_for(&path, want.as_ref(), Some(why))
             .with_context(|| format!("importing the local copy {}", path.display()))
             .inspect_err(|e| {
@@ -1091,10 +1120,49 @@ impl PieceStore {
             })
     }
 
-    /// The exact local copy of the GGUF, searched for in the local libraries.
-    fn find_local(&self) -> Result<Option<PathBuf>> {
+    /// The exact local copy of the GGUF, searched for on `shelf`.
+    fn find_local_on(&self, shelf: &Shelf, cancel: &AtomicBool) -> Result<Option<PathBuf>> {
         let gguf = self.manifest.files.first().context("empty manifest")?;
-        Ok(crate::local_gguf::find(&self.model_file(gguf), None))
+        crate::local_gguf::find_on(shelf, &self.model_file(gguf), None, cancel)
+    }
+
+    /// Reviews the local copy of the model, if any, and makes its pieces readable,
+    /// copying none. Whether the store has all a node may serve afterwards.
+    pub(crate) fn review(&self, shelf: &Shelf, cancel: &AtomicBool) -> Result<bool> {
+        if self.has_node_pieces() {
+            return Ok(true);
+        }
+        // Searched before any lock of the store is taken.
+        let found = self.find_local_on(shelf, cancel)?;
+        *self.local_copy() = Some(found);
+        self.import_local_on(None, None, shelf, cancel)?;
+        Ok(self.has_node_pieces())
+    }
+
+    /// What `review` has to go on: `None` if there is no local file it could use,
+    /// and otherwise the bytes it would read (0 for a copy already verified).
+    pub(crate) fn local_candidate(&self, shelf: &Shelf) -> Option<u64> {
+        if self.has_node_pieces() {
+            return None;
+        }
+        let mut files = self.manifest.gguf_files();
+        let first = shelf.look(&self.model_file(files.next()?))?;
+        let rest = files.filter_map(|file| shelf.look(&self.model_file(file)));
+        Some(first + rest.sum::<u64>())
+    }
+
+    /// Whether the disk holds something of the model already verified: a piece a
+    /// node may serve, or a local copy that needs no reading.
+    pub(crate) fn holds_verified(&self, shelf: &Shelf) -> bool {
+        self.manifest.node_pieces().any(|(id, _)| self.has(&id))
+            || (self.manifest.gguf_files())
+                .all(|file| shelf.look(&self.model_file(file)) == Some(0))
+    }
+
+    /// What the search for the local copy found, `None` before any.
+    #[cfg(test)]
+    pub(crate) fn found_copy(&self) -> Option<Option<PathBuf>> {
+        self.local_copy().clone()
     }
 
     /// File `file` of the manifest, as the search for local copies names it.
@@ -1113,12 +1181,22 @@ impl PieceStore {
     /// one that an earlier start left without them (an old copy cut short, say) is
     /// completed. Unlike `open` plus `import_local`, it creates no folder for a model
     /// that has no local copy.
-    fn adopt_local(dir: PathBuf, manifest: &'static Manifest) -> Result<usize> {
+    fn adopt_local_on(
+        dir: PathBuf,
+        manifest: &'static Manifest,
+        shelf: &Shelf,
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
         let probe = Self::inspect(dir.clone(), manifest);
-        if probe.has_node_pieces() || probe.find_local()?.is_none() {
+        if probe.has_node_pieces() {
             return Ok(0);
         }
-        Self::open(dir, manifest)?.import_local_for(None, &Why::new(Purpose::Adopted, ""))
+        let Some(path) = probe.find_local_on(shelf, cancel)? else {
+            return Ok(0);
+        };
+        let store = Self::open(dir, manifest)?;
+        *store.local_copy() = Some(Some(path));
+        store.import_local_on(None, Some(&Why::new(Purpose::Adopted, "")), shelf, cancel)
     }
 
     /// Imports the MTP piece and the headers of its safetensors shards from a
@@ -1231,12 +1309,46 @@ impl PieceStore {
     /// only `mtp_header` does.
     pub fn headers(&self) -> Result<Vec<Vec<u8>>> {
         // A node needs the headers to read the layout before asking for any piece:
-        // an exact local copy saves that request too. Only the header is imported;
-        // the pieces go through `make_room` first.
-        let _ = self.import_local(Some(&[]));
+        // a local file of the right size saves that request too.
+        self.headers_from_local();
         (0..self.manifest.gguf_files().count())
             .map(|k| self.header(k))
             .collect()
+    }
+
+    /// Takes each header the store lacks from a local file of its model's size, if
+    /// one has it: only its first bytes are read, and they are checked. That says
+    /// nothing about the rest of the file, so no piece is linked on it.
+    fn headers_from_local(&self) {
+        let mut shelf = None;
+        for (k, file) in self.manifest.gguf_files().enumerate() {
+            if fs::read(self.header_bin(k)).is_ok_and(|b| self.check_header(k, &b).is_ok()) {
+                continue;
+            }
+            let shelf = shelf.get_or_insert_with(Shelf::here);
+            shelf.any_of_size(&self.model_file(file), |path| {
+                let mut bytes = vec![0; file.header_len as usize];
+                File::open(path)
+                    .and_then(|mut f| f.read_exact(&mut bytes))
+                    .is_ok()
+                    && self.import_header(k, &bytes).is_ok()
+            });
+        }
+    }
+
+    /// Where the header of GGUF file `k` is. If it is not here it is fetched as
+    /// `headers` does, but only if `may_fetch`: else only a local copy of the
+    /// model can bring it.
+    pub fn header_file(&self, k: usize, may_fetch: bool) -> Result<PathBuf> {
+        self.headers_from_local();
+        let bin = self.header_bin(k);
+        if may_fetch {
+            self.header(k)?;
+        } else {
+            let here = fs::read(&bin).is_ok_and(|bytes| self.check_header(k, &bytes).is_ok());
+            ensure!(here, "the model's header is not on this PC");
+        }
+        Ok(bin)
     }
 
     /// The header of the file with the MTP piece, as `headers` gives the others.
@@ -1373,25 +1485,45 @@ impl PieceStore {
     }
 }
 
+/// Whether `model` is whole on this PC: its GGUFs, or every piece a node and its
+/// client part need. Nothing would be downloaded to serve it.
+pub(crate) fn is_here(model: ModelId) -> bool {
+    models::on_disk(model) || holds_whole(pieces_dir(model), Manifest::builtin(model))
+}
+
+/// Whether the store in `dir` has every node piece and the ends. It creates nothing.
+fn holds_whole(dir: PathBuf, manifest: &'static Manifest) -> bool {
+    let store = PieceStore::inspect(dir, manifest);
+    store.has_node_pieces() && store.has(&PieceId::Ends)
+}
+
 /// Makes the models the person already has count as downloaded: every catalogue model
 /// with an exact GGUF in the local folders (the chosen models folder included) gets its
 /// pieces imported, no network. `serving` is skipped: the node imports its own model.
 /// Slow (it hashes a GGUF the first time), so a node runs it off its main thread.
-pub fn adopt_local_models(serving: Option<ModelId>) {
+pub(crate) fn adopt_local_models(serving: Option<ModelId>, shelf: &Shelf, cancel: &AtomicBool) {
     let models = <ModelId as clap::ValueEnum>::value_variants().iter();
-    adopt(
-        models
-            .filter(|&&model| Some(model) != serving)
-            .map(|&model| (pieces_dir(model), Manifest::builtin(model))),
-    );
+    let stores = models
+        .filter(|&&model| Some(model) != serving)
+        .map(|&model| (pieces_dir(model), Manifest::builtin(model)));
+    adopt_on(stores, shelf, cancel);
 }
 
-/// The same for some stores only: each with its folder and manifest.
-pub fn adopt(stores: impl IntoIterator<Item = (PathBuf, &'static Manifest)>) {
+/// The same for some stores only, each with its folder and manifest; looking on
+/// `shelf` and stopping once `cancel` is set.
+pub(crate) fn adopt_on(
+    stores: impl IntoIterator<Item = (PathBuf, &'static Manifest)>,
+    shelf: &Shelf,
+    cancel: &AtomicBool,
+) {
     for (dir, manifest) in stores {
-        if let Err(e) = PieceStore::adopt_local(dir, manifest) {
-            let model = &manifest.model;
-            tracing::warn!("could not adopt the local copy of {model}: {e:#}");
+        match PieceStore::adopt_local_on(dir, manifest, shelf, cancel) {
+            Ok(_) => {}
+            Err(e) if e.is::<Stopped>() => return,
+            Err(e) => {
+                let model = &manifest.model;
+                tracing::warn!("could not adopt the local copy of {model}: {e:#}");
+            }
         }
     }
 }
@@ -2357,9 +2489,17 @@ fn fetch_chunk(
 mod tests {
     use super::*;
     use crate::manifest::{SourceFormat, SourceSpec, generate};
-    use crate::testserver::{Mode, Server, synthetic_gguf};
+    use crate::testserver::{Mode, Server, split_gguf, synthetic_gguf};
     use sha2::{Digest, Sha256};
     use std::time::Duration;
+
+    #[test]
+    fn a_header_that_is_not_here_is_not_fetched_without_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::builtin(crate::models::ModelId::Qwen35_397bA17b);
+        let store = PieceStore::open(dir.path().into(), manifest).unwrap();
+        assert!(store.header_file(0, false).is_err());
+    }
 
     #[test]
     fn pieces_go_beside_the_gguf_in_use() {
@@ -2390,6 +2530,21 @@ mod tests {
             pieces_dir_among(&folders, model),
             pieces_dir_in(first.path(), model)
         );
+    }
+
+    /// `adopt_local_on` over the local libraries, never stopped.
+    fn adopt_local(dir: PathBuf, manifest: &'static Manifest) -> Result<usize> {
+        let cancel = AtomicBool::new(false);
+        PieceStore::adopt_local_on(dir, manifest, &Shelf::here(), &cancel)
+    }
+
+    fn adopt(stores: impl IntoIterator<Item = (PathBuf, &'static Manifest)>) {
+        adopt_on(stores, &Shelf::here(), &AtomicBool::new(false));
+    }
+
+    /// Bytes `review` would read.
+    fn to_review(store: &PieceStore, shelf: &Shelf) -> u64 {
+        store.local_candidate(shelf).unwrap_or(0)
     }
 
     struct Fixture {
@@ -2509,7 +2664,12 @@ mod tests {
         let fx = fixture(0);
         let root = crate::local_gguf::library_with(&fx.file);
         let (holder, waiter) = (fx.store(), fx.store());
-        let held = crate::local_import::Import::begin(holder.dir(), "other reader");
+        let held = crate::local_import::Import::begin(
+            holder.dir(),
+            "other reader",
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let a = root.path().to_path_buf();
         let waiting = std::thread::spawn(move || {
             crate::local_gguf::with_root(&a, || waiter.import_local(None).unwrap())
@@ -2529,7 +2689,12 @@ mod tests {
         let root = crate::local_gguf::library_with(&fx.file);
         let holder = fx.store();
         let waiter = Arc::new(holder.handle());
-        let held = crate::local_import::Import::begin(holder.dir(), "other reader");
+        let held = crate::local_import::Import::begin(
+            holder.dir(),
+            "other reader",
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let (a, w) = (root.path().to_path_buf(), waiter.clone());
         let waiting = std::thread::spawn(move || {
             crate::local_gguf::with_root(&a, || w.import_local(None).unwrap())
@@ -2554,7 +2719,9 @@ mod tests {
         let store = fx.store();
         crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
         assert!(crate::local_import::running(store.dir()).is_none());
-        let import = crate::local_import::Import::begin(store.dir(), "synthetic");
+        let import =
+            crate::local_import::Import::begin(store.dir(), "synthetic", &AtomicBool::new(false))
+                .unwrap();
         crate::local_import::phase(crate::local_import::Phase::Importing, 1000);
         crate::local_import::advance(10);
         let shown = crate::local_import::running(store.dir()).unwrap();
@@ -2603,14 +2770,14 @@ mod tests {
 
         let none = tempfile::tempdir().unwrap();
         let imported = crate::local_gguf::with_root(none.path(), || {
-            PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
+            adopt_local(pieces.clone(), fx.manifest).unwrap()
         });
         assert_eq!(imported, 0);
         assert!(!pieces.exists(), "no local copy: no folder is created");
 
         let root = crate::local_gguf::library_with(&fx.file);
         let imported = crate::local_gguf::with_root(root.path(), || {
-            PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
+            adopt_local(pieces.clone(), fx.manifest).unwrap()
         });
         assert!(imported > 0);
         assert_all_stored(&fx, &fx.store(), &all_pieces(&fx));
@@ -2621,7 +2788,7 @@ mod tests {
         );
 
         let again = crate::local_gguf::with_root(root.path(), || {
-            PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
+            adopt_local(pieces.clone(), fx.manifest).unwrap()
         });
         assert_eq!(again, 0, "a linked store adopts nothing more");
         assert_eq!(fx.server.starts.try_iter().count(), 0);
@@ -2862,7 +3029,7 @@ mod tests {
         assert_eq!(store.read(&first).unwrap(), fx.expected(&first));
         assert!(!store.has_node_pieces(), "one piece is a half adoption");
         crate::local_gguf::with_root(root.path(), || {
-            PieceStore::adopt_local(fx.dir.path().join("pieces"), fx.manifest).unwrap()
+            adopt_local(fx.dir.path().join("pieces"), fx.manifest).unwrap()
         });
         assert_all_stored(&fx, &store, &all_pieces(&fx));
         fs::remove_file(library_file(&root)).unwrap();
@@ -3020,6 +3187,206 @@ mod tests {
             assert_eq!(store.import_local(Some(&[id])).unwrap(), 1);
         });
         assert!(store.read(&id).is_ok());
+    }
+
+    /// A shelf over `library` alone, with no rejected list nor lock.
+    fn shelf_of(library: &tempfile::TempDir) -> Shelf {
+        Shelf {
+            roots: vec![fs::canonicalize(library.path()).unwrap()],
+            own: None,
+            done: Arc::default(),
+        }
+    }
+
+    /// A model split into two GGUFs, both in a library under their names.
+    struct Split {
+        library: tempfile::TempDir,
+        dir: tempfile::TempDir,
+        manifest: &'static Manifest,
+        files: [Vec<u8>; 2],
+    }
+
+    impl Split {
+        fn new() -> Self {
+            let (library, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let files = split_gguf();
+            let names = ["split-00001-of-00002.gguf", "split-00002-of-00002.gguf"];
+            let paths = names.map(|name| library.path().join(name));
+            for (path, file) in paths.iter().zip(&files) {
+                fs::write(path, file).unwrap();
+            }
+            let specs: Vec<SourceSpec> = (paths.iter().zip(names).zip(&files))
+                .map(|((path, name), file)| SourceSpec {
+                    path,
+                    format: SourceFormat::Gguf,
+                    url: format!("http://127.0.0.1:1/{name}"),
+                    name: String::new(),
+                    sha256: models::hex_of(Sha256::new().chain_update(file)),
+                })
+                .collect();
+            let manifest = Box::leak(Box::new(generate("split", &specs).unwrap()));
+            Self {
+                library,
+                dir,
+                manifest,
+                files,
+            }
+        }
+
+        fn store(&self) -> PieceStore {
+            PieceStore::open(self.dir.path().join("pieces"), self.manifest).unwrap()
+        }
+
+        fn shelf(&self) -> Shelf {
+            Shelf {
+                roots: vec![fs::canonicalize(self.library.path()).unwrap()],
+                own: Some(self.dir.path().join("own")),
+                done: Arc::default(),
+            }
+        }
+
+        fn stores_nothing(&self, store: &PieceStore) -> bool {
+            self.manifest.node_pieces().all(|(id, _)| !store.has(&id))
+        }
+    }
+
+    #[test]
+    fn a_split_model_is_counted_whole() {
+        let split = Split::new();
+        let (store, shelf) = (split.store(), split.shelf());
+        let whole = split.files.iter().map(|f| f.len() as u64).sum::<u64>();
+        assert_eq!(to_review(&store, &shelf), whole);
+        assert!(!store.holds_verified(&shelf), "nothing of it is read");
+        assert!(store.review(&shelf, &AtomicBool::new(false)).unwrap());
+        assert_eq!(shelf.done.load(Ordering::Relaxed), whole);
+        assert!(store.holds_verified(&shelf));
+    }
+
+    #[test]
+    fn a_copy_not_read_yet_does_not_count_as_verified() {
+        let split = Split::new();
+        let (store, shelf) = (split.store(), split.shelf());
+        let name = split.manifest.files[0].local_name();
+        let first = split.library.path().join(name);
+        let file = store.model_file(&split.manifest.files[0]);
+        crate::local_gguf::mark_verified(&first, &file);
+        assert!(!store.holds_verified(&shelf), "the second is not read");
+        let name = split.manifest.files[1].local_name();
+        let second = split.library.path().join(name);
+        let file = store.model_file(&split.manifest.files[1]);
+        crate::local_gguf::mark_verified(&second, &file);
+        assert!(store.holds_verified(&shelf));
+        // Another file in its place, once rejected, is no second half.
+        let mut other = split.files[1].clone();
+        *other.last_mut().unwrap() ^= 0xFF;
+        fs::remove_file(&second).unwrap();
+        fs::remove_file(second.with_extension("gguf.verified")).unwrap();
+        fs::write(&second, other).unwrap();
+        assert!(!store.review(&shelf, &AtomicBool::new(false)).unwrap());
+        assert!(!store.holds_verified(&shelf));
+    }
+
+    #[test]
+    fn a_stop_at_a_later_gguf_copies_nothing() {
+        let split = Split::new();
+        let (store, shelf) = (split.store(), split.shelf());
+        let name = split.manifest.files[0].local_name();
+        let file = store.model_file(&split.manifest.files[0]);
+        crate::local_gguf::mark_verified(&split.library.path().join(name), &file);
+        // The first needs no reading: the stop is met reading the second.
+        let why = Why::client();
+        let stopped = store
+            .import_local_on(None, Some(&why), &shelf, &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(stopped.is::<Stopped>(), "{stopped:#}");
+        assert!(split.stores_nothing(&store));
+    }
+
+    #[test]
+    fn the_review_copies_nothing_it_cannot_link() {
+        let split = Split::new();
+        let (store, shelf) = (split.store(), split.shelf());
+        let mut other = split.files[1].clone();
+        *other.last_mut().unwrap() ^= 0xFF;
+        let name = split.manifest.files[1].local_name();
+        fs::write(split.library.path().join(name), other).unwrap();
+        assert!(!store.review(&shelf, &AtomicBool::new(false)).unwrap());
+        assert!(split.stores_nothing(&store));
+    }
+
+    #[test]
+    fn the_wait_for_another_importer_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = AtomicBool::new(false);
+        let held = crate::local_import::Import::begin(dir.path(), "first", &never).unwrap();
+        std::thread::scope(|threads| {
+            let (said, hear) = std::sync::mpsc::channel();
+            let path = dir.path();
+            threads.spawn(move || {
+                let cancel = AtomicBool::new(true);
+                let second = crate::local_import::Import::begin(path, "second", &cancel);
+                said.send(second.is_err()).unwrap();
+            });
+            let stopped = hear.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert_eq!(stopped, Ok(true));
+        });
+    }
+
+    #[test]
+    fn adopting_a_copy_reads_it_once() {
+        let fx = fixture(0);
+        let library = crate::local_gguf::library_with(&fx.file);
+        let shelf = shelf_of(&library);
+        let store = fx.store();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(to_review(&store, &shelf), fx.file.len() as u64);
+        assert!(store.review(&shelf, &cancel).unwrap());
+        assert!(store.review(&shelf, &cancel).unwrap());
+        assert_eq!(shelf.done.load(Ordering::Relaxed), fx.file.len() as u64);
+        assert_eq!(to_review(&store, &shelf), 0);
+        assert_all_stored(&fx, &store, &all_pieces(&fx));
+        assert_eq!(fx.server.starts.try_iter().count(), 0);
+    }
+
+    /// The same through `adopt_on`, into a folder that does not exist yet.
+    #[test]
+    fn adopting_into_a_new_folder_reads_the_copy_once() {
+        let fx = fixture(0);
+        let library = crate::local_gguf::library_with(&fx.file);
+        let shelf = shelf_of(&library);
+        let pieces = fx.dir.path().join("pieces");
+        let cancel = AtomicBool::new(false);
+        assert!(!pieces.exists());
+        adopt_on([(pieces, fx.manifest)], &shelf, &cancel);
+        assert_eq!(shelf.done.load(Ordering::Relaxed), fx.file.len() as u64);
+        assert_all_stored(&fx, &fx.store(), &all_pieces(&fx));
+        assert_eq!(fx.server.starts.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_stopped_review_leaves_the_search_to_be_done_again() {
+        let fx = fixture(0);
+        let library = crate::local_gguf::library_with(&fx.file);
+        let shelf = shelf_of(&library);
+        let store = fx.store();
+        let stopped = store.review(&shelf, &AtomicBool::new(true)).unwrap_err();
+        assert!(stopped.is::<Stopped>());
+        assert_eq!(*store.local_copy(), None);
+        assert!(store.review(&shelf, &AtomicBool::new(false)).unwrap());
+    }
+
+    #[test]
+    fn the_header_comes_from_a_local_file_without_reading_it_whole() {
+        let fx = fixture(0);
+        let mut other = fx.file.clone();
+        *other.last_mut().unwrap() ^= 0xFF; // same header, another file
+        let library = crate::local_gguf::library_with(&other);
+        let store = fx.store();
+        crate::local_gguf::with_root(library.path(), || store.headers().unwrap());
+        assert_eq!(fx.server.starts.try_iter().count(), 0, "no request");
+        assert!(store.local_copy().is_none(), "no copy was searched for");
+        assert!(!store.has(&all_pieces(&fx)[0]));
     }
 
     #[test]
@@ -4691,5 +5058,33 @@ mod tests {
         assert_eq!(row.state, State::Done);
         assert_eq!((row.done, row.total), (total, total));
         assert!(ids.iter().all(|id| store.has(id)));
+    }
+
+    #[test]
+    fn a_model_is_whole_here_only_with_every_node_piece_and_the_ends() {
+        let fx = fixture(0);
+        let dir = fx.dir.path().join("pieces");
+        assert!(!holds_whole(dir.clone(), fx.manifest));
+        assert!(!dir.exists(), "looking creates nothing");
+        let store = fx.store();
+        for id in all_pieces(&fx) {
+            store.fetch(&id).unwrap();
+        }
+        store.fetch(&PieceId::Ends).unwrap();
+        assert!(holds_whole(dir.clone(), fx.manifest));
+        std::fs::remove_file(fx.bin(&PieceId::Ends)).unwrap();
+        assert!(!holds_whole(dir, fx.manifest));
+    }
+
+    #[test]
+    fn a_store_with_no_local_copy_leaves_no_lock_behind() {
+        let f = fixture(0);
+        let store = f.store();
+        let library = tempfile::tempdir().unwrap();
+        let shelf = shelf_of(&library);
+        let cancel = AtomicBool::new(false);
+        let brought = store.import_local_on(None, None, &shelf, &cancel).unwrap();
+        assert_eq!(brought, 0);
+        assert!(!f.dir.path().join("pieces").join("import.lock").exists());
     }
 }

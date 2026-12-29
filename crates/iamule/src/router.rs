@@ -1,7 +1,8 @@
 //! Which ready model Auto sends a request to.
 //!
-//! Pure decisions: how heavy a request looks (`weigh`), how loaded each model is as this
-//! API sees it (`Load`), and which of the ready models gets the request (`pick`). Nothing
+//! Pure decisions: how heavy a request looks (`weigh`, only noted in the activity), how
+//! loaded each model is as this API sees it (`Load`), and which of the ready models
+//! gets the request (`pick`). Nothing
 //! here touches the network or the disk, and no request text is ever kept.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +14,7 @@ use crate::models::ModelId;
 pub const HEAVY_CHARS: usize = 6000;
 /// More messages than this is a long conversation.
 pub const HEAVY_MESSAGES: usize = 8;
-/// An answer this short is a completion: latency outranks capability.
+/// An answer this short is a completion.
 pub const COMPLETION_TOKENS: usize = 64;
 /// Answers in flight at once that make a model saturated.
 pub const SATURATED_IN_FLIGHT: usize = 2;
@@ -166,18 +167,12 @@ pub struct Pick {
     pub skipped: Option<ModelId>,
 }
 
-/// The model for a request. `ready`: most capable first. `None` when it is empty.
-/// Heavy prefers the most capable, light the fastest (the least capable); the first
-/// that is not saturated wins, and with all saturated the preferred one waits its turn.
-pub fn pick(
-    weight: Weight,
-    ready: &[ModelId],
-    saturated: impl Fn(ModelId) -> bool,
-) -> Option<Pick> {
-    let preferred: Vec<ModelId> = match weight {
-        Weight::Heavy => ready.to_vec(),
-        Weight::Light => ready.iter().rev().copied().collect(),
-    };
+/// The model for a request. `ready`: the best first. `None` when it is empty. However
+/// light the request, the best one that is not saturated wins, and with all saturated
+/// the best waits its turn: a smaller model answers worse, and may be one this PC
+/// alone serves, slowly.
+pub fn pick(ready: &[ModelId], saturated: impl Fn(ModelId) -> bool) -> Option<Pick> {
+    let preferred = ready;
     let first = *preferred.first()?;
     Some(match preferred.iter().position(|&m| !saturated(m)) {
         Some(0) | None => Pick {
@@ -312,19 +307,11 @@ mod tests {
     const READY: [ModelId; 3] = [BIG, MID, SMALL];
 
     #[test]
-    fn heavy_goes_to_the_most_capable_and_light_to_the_fastest() {
-        let idle = |_| false;
+    fn the_best_ready_model_takes_it() {
         assert_eq!(
-            pick(Weight::Heavy, &READY, idle),
+            pick(&READY, |_| false),
             Some(Pick {
                 model: BIG,
-                skipped: None
-            })
-        );
-        assert_eq!(
-            pick(Weight::Light, &READY, idle),
-            Some(Pick {
-                model: SMALL,
                 skipped: None
             })
         );
@@ -333,24 +320,17 @@ mod tests {
     #[test]
     fn a_saturated_model_leaves_it_to_the_next_ready_one() {
         assert_eq!(
-            pick(Weight::Heavy, &READY, |m| m == BIG),
+            pick(&READY, |m| m == BIG),
             Some(Pick {
                 model: MID,
                 skipped: Some(BIG)
             })
         );
         assert_eq!(
-            pick(Weight::Light, &READY, |m| m == SMALL),
+            pick(&READY, |m| m != SMALL),
             Some(Pick {
-                model: MID,
-                skipped: Some(SMALL)
-            })
-        );
-        assert_eq!(
-            pick(Weight::Light, &READY, |m| m != BIG),
-            Some(Pick {
-                model: BIG,
-                skipped: Some(SMALL)
+                model: SMALL,
+                skipped: Some(BIG)
             })
         );
     }
@@ -358,7 +338,7 @@ mod tests {
     #[test]
     fn with_every_model_saturated_it_waits_for_the_preferred_one() {
         assert_eq!(
-            pick(Weight::Heavy, &READY, |_| true),
+            pick(&READY, |_| true),
             Some(Pick {
                 model: BIG,
                 skipped: None
@@ -368,16 +348,14 @@ mod tests {
 
     #[test]
     fn one_ready_model_takes_everything_and_none_is_none() {
-        for weight in [Weight::Light, Weight::Heavy] {
-            assert_eq!(
-                pick(weight, &[SMALL], |_| true),
-                Some(Pick {
-                    model: SMALL,
-                    skipped: None
-                })
-            );
-            assert_eq!(pick(weight, &[], |_| false), None);
-        }
+        assert_eq!(
+            pick(&[SMALL], |_| true),
+            Some(Pick {
+                model: SMALL,
+                skipped: None
+            })
+        );
+        assert_eq!(pick(&[], |_| false), None);
     }
 
     #[test]

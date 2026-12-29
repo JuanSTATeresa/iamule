@@ -8,6 +8,7 @@
 //! its loop ([`Prepared::answer`]).
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -15,28 +16,35 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use candle_core::Device;
 use iamule_model::{
-    CHECKED_MAX, Continued, DraftVocab, GenStats, GgufFile, GreedyLm, LOOKUP_MAX, ModelConfig, Mtp,
-    MtpDraft, MtpSource, NoDraft, Pace, PieceId, Reuse, SharedLm, Stage, StageSpec,
+    CHECKED_MAX, Continued, DraftVocab, GenStats, GgufFile, GreedyLm, LOOKUP_MAX, MediaRows,
+    ModelConfig, Mtp, MtpDraft, MtpSource, NoDraft, Pace, PieceId, Reuse, SharedLm, Stage,
+    StageSpec, media_ids,
 };
-use iamule_net::{ChatMessage, NodeConfig, NodeHandle, PeerId};
+use iamule_net::{ChatMessage, IMAGE_MARK, NodeConfig, NodeHandle, PeerId};
 use tokio::sync::{Semaphore, oneshot};
 
 use tokenizers::Tokenizer;
 
+use crate::backends::VISION;
 use crate::chain::{
-    COVERAGE_WAIT, Chain, ChainFinder, Cooling, Missing, NO_CHAIN_ADVICE, NoChain, Uncovered,
-    first_only,
+    COVERAGE_WAIT, Chain, ChainFinder, Cooling, LeftOut, Missing, NO_CHAIN_ADVICE, NoChain,
+    Uncovered, first_only,
 };
-use crate::conversation::{Conversation, Draft, Hidden, Live, Pool};
+use crate::conversation::{Conversation, Draft, Hidden, Live, Origin, Pool};
 use crate::draft_vocab;
 use crate::follow::{NetworkModel, turn_model};
+use crate::image_encoder::{self, BadImage, ImageReader, MtmdEncoder, Places};
 use crate::ladder::Ladder;
+use crate::local_gguf::Shelf;
 use crate::manifest::Manifest;
 use crate::models::{self, ModelFile, ModelId};
 use crate::node::lock;
 use crate::peers::PeerTable;
-use crate::remote::{Hop, Recomputed, RemoteTarget, Stages, hops};
+use crate::remote::{
+    Hop, Recomputed, RemoteTarget, Restarts, Stages, Timing, TurnState, audit_of, hops,
+};
 use crate::store::{self, PieceStore, StoreSource};
+use crate::transfers::Why;
 
 /// How long a command looks for nodes before saying what is missing.
 pub const DISCOVERY: Duration = Duration::from_secs(8);
@@ -155,6 +163,8 @@ pub struct Message {
     pub role: String,
     pub content: String,
     pub reasoning_content: Option<String>,
+    /// The pictures of the message as sent, one for each `IMAGE_MARK` of `content`.
+    pub images: Vec<Arc<[u8]>>,
 }
 
 /// As a question to a coordinator carries it.
@@ -164,6 +174,7 @@ impl From<&Message> for ChatMessage {
             role: m.role.clone(),
             content: m.content.clone(),
             reasoning_content: m.reasoning_content.clone(),
+            images: m.images.clone(),
         }
     }
 }
@@ -174,6 +185,7 @@ impl From<ChatMessage> for Message {
             role: m.role,
             content: m.content,
             reasoning_content: m.reasoning_content,
+            images: m.images,
         }
     }
 }
@@ -196,6 +208,9 @@ pub struct Completion {
     pub recomputed: Option<Recomputed>,
     /// Whether the node answered it whole, with llama.cpp.
     pub whole: bool,
+    /// Where the time of its calls went; each hop's calls only if asked for
+    /// ([`Prepared::measured`]).
+    pub timing: Box<Timing>,
 }
 
 impl Completion {
@@ -211,21 +226,25 @@ impl Completion {
 }
 
 /// A chain taken from the pool is only worth going on with if it avoids the
-/// nodes this client left out: the turn would fail again at them.
-fn avoids(chain: &[Hop], avoid: &Cooling) -> bool {
-    !chain.iter().any(|hop| avoid.contains(&hop.peer))
+/// nodes a new chain would leave out: the turn would fail again at them.
+fn avoids(chain: &[Hop], left_out: &HashSet<LeftOut>) -> bool {
+    !chain
+        .iter()
+        .any(|hop| left_out.contains(&LeftOut::Node(hop.peer)))
 }
 
 /// The conversation `prompt` goes on, taken out of `pool`, unless its chain
-/// passes through a node of `avoid`: then it is dropped and the caller builds
+/// passes through a node of `left_out`: then it is dropped and the caller builds
 /// a new chain.
 fn take_avoiding<C: Live>(
     pool: &mut Pool<C>,
+    owner: Origin,
     prompt: &[u32],
-    avoid: &Cooling,
+    left_out: &HashSet<LeftOut>,
     chain: impl Fn(&C) -> &[Hop],
 ) -> Option<C> {
-    pool.take(prompt).filter(|c| avoids(chain(c), avoid))
+    pool.take(owner, prompt)
+        .filter(|c| avoids(chain(c), left_out))
 }
 
 /// The store of `model`'s pieces in its default place.
@@ -362,6 +381,19 @@ pub fn tokenize(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
         .to_vec())
 }
 
+/// Each piece of `text` between its pictures, the marks of a picture written
+/// around it.
+pub(crate) fn written_pieces(text: &str) -> impl Iterator<Item = String> + '_ {
+    let [start, end, ..] = VISION_MARKS;
+    let mut pieces = text.split(IMAGE_MARK).enumerate().peekable();
+    std::iter::from_fn(move || {
+        let (at, piece) = pieces.next()?;
+        let before = if at > 0 { end } else { "" };
+        let after = if pieces.peek().is_some() { start } else { "" };
+        Some(format!("{before}{piece}{after}"))
+    })
+}
+
 /// The tokens that end an answer of `model`.
 pub fn eos_tokens(tokenizer: &Tokenizer, model: ModelId) -> Vec<u32> {
     let ends: &[&str] = match model {
@@ -372,6 +404,8 @@ pub fn eos_tokens(tokenizer: &Tokenizer, model: ModelId) -> Vec<u32> {
         // start of a tool response (the model hands the turn to the tool).
         model if model.is_gemma() => &["<turn|>", "<eos>", "<|tool_response>"],
         ModelId::GptOss20b => &["<|return|>", "<|end|>", "<|call|>"],
+        // Its two `eos_token_id`.
+        ModelId::MiniCpm5_15bA2_5b => &["</s>", "<|im_end|>"],
         // End of turn and end of text; `<|eom|>` only separates the messages of a turn.
         ModelId::MuseGlimmer15_30b => &["<|eot|>", "<|end_of_text|>"],
         // Its end of sentence and the end of a chat turn (`eos_token_id` 2 and 200001).
@@ -381,6 +415,24 @@ pub fn eos_tokens(tokenizer: &Tokenizer, model: ModelId) -> Vec<u32> {
     ends.iter()
         .filter_map(|t| tokenizer.token_to_id(t))
         .collect()
+}
+
+/// The text of an answer's `tokens`, without control marks. MiniCPM5's
+/// tokenizer holds the marks of a call (`<function`, `<param`) as special
+/// tokens: of its marks only those that end the answer are left out.
+fn answer_text(
+    tokenizer: &Tokenizer,
+    model: ModelId,
+    eos: &[u32],
+    tokens: &[u32],
+) -> tokenizers::Result<String> {
+    if model != ModelId::MiniCpm5_15bA2_5b {
+        return tokenizer.decode(tokens, true);
+    }
+    let kept: Vec<u32> = (tokens.iter().copied())
+        .filter(|token| !eos.contains(token))
+        .collect();
+    tokenizer.decode(&kept, false)
 }
 
 /// A random session id: no other client is likely to pick it, and no peer can
@@ -534,21 +586,35 @@ fn draft_room_bytes(pace: Pace, draft: u64) -> u64 {
 /// what it answers keeps that room until dropped.
 pub(crate) type DraftRoom = Box<dyn FnOnce(u64) -> Box<dyn Send> + Send>;
 
-/// Whose question a conversation is, and the session it keeps on the nodes.
-/// A coordinator passes the asking PC and the id the client chose; a client
-/// answering here is its own asker and starts a session of its own.
-#[derive(Clone, Copy)]
-pub(crate) struct Origin {
-    pub asker: PeerId,
-    pub session: Option<u64>,
+/// A conversation as the model reads it: its tokens and the pictures among them.
+#[derive(Clone)]
+pub(crate) struct Prompt {
+    pub tokens: Vec<u32>,
+    /// The text `tokens` were made from, a mark where each picture goes.
+    text: String,
+    pub media: Arc<MediaRows>,
 }
+
+/// This machine cannot read images for the model.
+#[derive(Debug)]
+pub struct CannotSee(pub ModelId);
+
+impl std::fmt::Display for CannotSee {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this machine cannot read images for {}", self.0)
+    }
+}
+
+impl std::error::Error for CannotSee {}
 
 /// A conversation tokenized and checked by [`ChatClient::prepare`].
 pub struct Prepared {
     /// The model that answers it.
     parts: Arc<ModelParts>,
     origin: Origin,
-    prompt: Vec<u32>,
+    prompt: Prompt,
+    /// The conversation it goes on, once taken: see [`Prepared::holding_its_chat`].
+    chat: Option<Chat>,
     last_message: usize,
     max_tokens: usize,
     /// Whether the conversation moved to this model from another.
@@ -561,9 +627,29 @@ pub struct Prepared {
     answering: Arc<Mutex<ModelId>>,
     /// Where a coordinator keeps room for its draft's cache, if it does.
     draft_room: Option<DraftRoom>,
+    /// Hears that the turn reads the conversation again.
+    restarts: Option<Restarts>,
+    /// Whether its [`Completion::timing`] keeps every call to every hop.
+    measured: bool,
 }
 
 impl Prepared {
+    /// The same, telling `restarts` each time it starts over.
+    pub(crate) fn telling_restarts(self, restarts: Restarts) -> Self {
+        Self {
+            restarts: Some(restarts),
+            ..self
+        }
+    }
+
+    /// The same, keeping the time of every call to every node of the chain.
+    pub(crate) fn measured(self) -> Self {
+        Self {
+            measured: true,
+            ..self
+        }
+    }
+
     /// The same, keeping room for its draft's cache with `room` while it is answered.
     pub(crate) fn keeping_draft_room(self, room: DraftRoom) -> Self {
         Self {
@@ -578,14 +664,26 @@ impl Prepared {
         self.parts.id
     }
 
+    /// The same, holding from now on the conversation kept from an earlier turn that it goes
+    /// on, if any: out of the pool, nothing that makes room forgets it.
+    pub(crate) fn holding_its_chat(self) -> Self {
+        let chat = self.parts.pooled(self.origin, &self.prompt.tokens);
+        Self { chat, ..self }
+    }
+
+    /// Bytes the llama.cpp session of the conversation it holds takes on the GPU.
+    pub(crate) fn seat_bytes(&self) -> u64 {
+        (self.chat.as_ref()).map_or(0, |chat| chat.target.inner.seat_bytes())
+    }
+
     /// Tokens of its prompt.
     pub(crate) fn prompt_tokens(&self) -> usize {
-        self.prompt.len()
+        self.prompt.tokens.len()
     }
 
     /// Positions its conversation reaches at most: its prompt and its answer.
     pub(crate) fn positions(&self) -> usize {
-        self.prompt.len() + self.max_tokens
+        self.prompt.tokens.len() + self.max_tokens
     }
 
     /// The model answering it, as it is when read: the one prepared, or the
@@ -623,13 +721,23 @@ impl Prepared {
             parts,
             origin,
             prompt,
+            chat,
             last_message,
             max_tokens,
             moved,
             again: _,
             answering: _,
             draft_room,
+            restarts,
+            measured,
         } = self;
+        let Prompt {
+            tokens: prompt,
+            media,
+            ..
+        } = prompt;
+        // With pictures nothing proposes tokens: what does reads their ids.
+        let sees = !media.is_empty();
         // Lookups in the conversation run no model, so they go whatever drafts
         // (or nothing does: a node's coordinator on the GPU over itself). Models that
         // roll back inside the marks window of their last call
@@ -637,17 +745,14 @@ impl Prepared {
         // the caches back or, beyond the window, replays from the start
         // (`Conversation::keep_prefix`). The models with Mamba2 blocks and
         // Inkling-2-Mini keep no marks, so they go with lookup 0.
-        let lookup = if parts.id.rolls_back() {
+        let lookup = if parts.id.rolls_back() && !sees {
             lookup_max(std::env::var("IAMULE_LOOKUP").ok().as_deref())?
         } else {
             0
         };
         // A cached chain through a node that has just failed would fail the
         // turn as well: drop it and wait for a chain that avoids that node.
-        let pooled = take_avoiding(&mut lock(&parts.pool), &prompt, &parts.avoid, |chat| {
-            &chat.target.inner.chain
-        });
-        let mut chat = match pooled {
+        let mut chat = match chat.or_else(|| parts.pooled(origin, &prompt)) {
             Some(chat) => chat,
             None => {
                 let (chat, chain) = parts
@@ -660,7 +765,14 @@ impl Prepared {
         // A conversation kept from an earlier turn may hold stages without the whole model
         // that loaded since (or with one let go).
         chat.target.inner.stages = stages.clone();
+        chat.target.inner.timing = Timing::logging(measured);
         chat.target.inner.turn.tell_when_taken(taken.take());
+        chat.target.inner.turn.tell_restarts(restarts);
+        chat.target.inner.media = media;
+        if sees {
+            chat.draft = Drafter::None;
+            chat.target.inner.mtp = None;
+        }
         // A small model drafting on the GPU that also runs every layer of the chain
         // (a node's coordinator over itself) costs about as much per token as the
         // layers, and the two take turns there: drafting makes the answer several
@@ -670,7 +782,7 @@ impl Prepared {
         // node: 31 tok/s against ~56 without) or on a slow CPU may not.
         // A node answering whole in llama.cpp has no use for a small model either.
         let alone = parts.draft.on_gpu() && stages.all_own(&chat.target.inner.chain);
-        let pace = if chat.target.inner.runs_whole() {
+        let pace = if sees || chat.target.inner.runs_whole() {
             Pace::Fixed(0)
         } else {
             pace(
@@ -712,7 +824,7 @@ impl Prepared {
                         Some(opening) => {
                             glimmer_visible(opening, tokens, |ids| tokenizer.decode(ids, false))
                         }
-                        None => tokenizer.decode(tokens, true),
+                        None => answer_text(tokenizer, parts.id, &parts.eos, tokens),
                     };
                     let Ok(decoded) = decoded else {
                         return;
@@ -729,17 +841,26 @@ impl Prepared {
             )
             .await
             .inspect_err(|_| *taken = chat.target.inner.turn.untold())?;
+        // The conversation may be kept for later turns: none of them tells this one.
+        chat.target.inner.turn.tell_restarts(None);
+        // Said in the text itself: a node that relays it needs to know nothing.
+        if turn.looped && keep {
+            keep &= on_text(iamule_control::LOOPING_NOTE);
+            text.push_str(iamule_control::LOOPING_NOTE);
+        }
         let completion = Completion {
             text,
             model: parts.id,
             prompt_tokens: prompt.len(),
             reused: turn.reused,
-            finished: turn.tokens.last().is_some_and(|t| parts.eos.contains(t)),
+            // A loop cut short is an answer ended, not one out of tokens.
+            finished: turn.looped || turn.tokens.last().is_some_and(|t| parts.eos.contains(t)),
             stats: turn.stats,
             chain: chat.target.inner.chain.clone(),
             rebuilds: turn.rebuilds,
             recomputed: turn.recomputed,
             whole: chat.target.inner.answered_whole(),
+            timing: Box::new(std::mem::take(&mut chat.target.inner.timing)),
         };
         tracing::info!(
             tokens = completion.stats.tokens,
@@ -760,6 +881,8 @@ impl Prepared {
             // The turn is over but the conversation goes on: its nodes give back
             // the room they reserved for it instead of holding it for a minute.
             chat.target.inner.turn_over(true);
+            // The next turn brings its own.
+            chat.target.inner.media = Default::default();
             lock(&parts.pool).put(chat);
         }
         Ok(completion)
@@ -888,6 +1011,13 @@ impl DraftSource {
 }
 
 impl Live for Chat {
+    fn owner(&self) -> Origin {
+        Origin {
+            asker: self.target.inner.asker,
+            session: self.target.inner.conversation,
+        }
+    }
+
     fn tokens(&self) -> &[u32] {
         Conversation::tokens(self)
     }
@@ -940,6 +1070,8 @@ pub struct Needed {
     pub bytes: u64,
     /// Whether this machine has it.
     pub here: bool,
+    /// Whether a GGUF of the model holds it: cut from it, not downloaded.
+    pub in_gguf: bool,
 }
 
 /// The files (tokenizer, small draft) and pieces (ends, MTP) a client of
@@ -964,6 +1096,7 @@ pub fn needed(model: ModelId, store: &PieceStore) -> Result<Vec<Needed>> {
             name: f.name.to_string(),
             bytes: f.size,
             here: !missing.iter().any(|m| m.name == f.name),
+            in_gguf: false,
         })
         .collect();
     let manifest = store.manifest();
@@ -977,6 +1110,8 @@ pub fn needed(model: ModelId, store: &PieceStore) -> Result<Vec<Needed>> {
             name: format!("{model} {}", id.key()),
             bytes: entry.bytes(),
             here: store.has(id),
+            // The MTP is the one piece a GGUF does not hold.
+            in_gguf: !matches!(id, PieceId::Mtp),
         });
     }
     if !table.is_empty() {
@@ -987,9 +1122,19 @@ pub fn needed(model: ModelId, store: &PieceStore) -> Result<Vec<Needed>> {
             name: format!("{model} ple"),
             bytes,
             here: table.iter().all(|id| store.has(id)),
+            in_gguf: true,
         });
     }
     Ok(needed)
+}
+
+/// [`needed`], after cutting what a GGUF on `shelf` holds, which is not downloaded. One
+/// that cannot be read leaves the pieces lacking.
+fn needed_after_import(model: ModelId, store: &PieceStore, shelf: &Shelf) -> Result<Vec<Needed>> {
+    let pieces = client_parts(model)?.1;
+    let why = Why::client();
+    let _ = store.import_local_on(Some(&pieces), Some(&why), shelf, &AtomicBool::new(false));
+    needed(model, store)
 }
 
 /// What this machine lacks to be a client of `model` ([`needed`]), each with its size.
@@ -1065,8 +1210,10 @@ pub(crate) struct ModelParts {
     pub(crate) finder: ChainFinder,
     context: usize,
     eos: Vec<u32>,
+    /// What reads the pictures of a question, if this machine can.
+    images: Option<Arc<ImageReader>>,
     /// The conversations of this model not answering right now, to go on with.
-    pool: Mutex<Pool<Chat>>,
+    pub(crate) pool: Mutex<Pool<Chat>>,
     /// Nodes that failed as coordinators: the reserve does not chain through
     /// one that just fell.
     avoid: Cooling,
@@ -1093,7 +1240,10 @@ impl ModelParts {
     ) -> Result<Self> {
         if downloads == Downloads::No {
             let pieces = store.clone();
-            let needed = tokio::task::spawn_blocking(move || needed(model, &pieces)).await??;
+            let needed = tokio::task::spawn_blocking(move || {
+                needed_after_import(model, &pieces, &Shelf::here())
+            })
+            .await??;
             let bytes: u64 = (needed.iter()).filter(|n| !n.here).map(|n| n.bytes).sum();
             if bytes > 0 {
                 bail!(NotDownloaded(format!(
@@ -1117,6 +1267,8 @@ impl ModelParts {
         // Shared only on the same device.
         let cached = small.and_then(|_| drafts.cached());
         let cached = cached.filter(|stage| stage.device().same_device(&device));
+        // For the picture encoder, which reads the model's header if a picture comes.
+        let headers = store.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             if !models::ensure(&fetch_dir, &files, assume_yes)? {
                 return Ok(None);
@@ -1167,9 +1319,29 @@ impl ModelParts {
             _ => DraftSource::None,
         };
         let name = Manifest::builtin(model).model.clone();
-        Ok(Self::new(
-            model, tokenizer, ends, draft, &config, name, peers,
-        ))
+        let parts = Self::new(model, tokenizer, ends, draft, &config, name, peers);
+        // Whether it can read now is asked at each picture: what is missing or
+        // fails may be there, or work, later.
+        if VISION.is_none() || !model.sees_images() {
+            return Ok(parts);
+        }
+        let may_fetch = downloads == Downloads::Yes;
+        let at = Places::here();
+        let fetch = image_encoder::fetch_from_the_internet(model, at.libs.clone());
+        let encoder = MtmdEncoder::new(
+            model,
+            downloads,
+            at,
+            Box::new(move || headers.header_file(0, may_fetch)),
+            fetch,
+        );
+        let reader = ImageReader::new(Box::new(encoder), config.hidden_size);
+        Ok(parts.seeing(reader))
+    }
+
+    /// RAM what reads its pictures takes now.
+    pub(crate) fn image_bytes(&self) -> u64 {
+        self.images.as_ref().map_or(0, |reader| reader.bytes())
     }
 
     /// The parts of `id`, announced by nodes as `name`, with its ends of `config`.
@@ -1191,6 +1363,7 @@ impl ModelParts {
             finder: ChainFinder::of_config(peers, id, name, config),
             context: config.max_positions(),
             eos,
+            images: None,
             pool: Mutex::new(Pool::new()),
             avoid: Cooling::default(),
         }
@@ -1202,9 +1375,164 @@ impl ModelParts {
         self
     }
 
-    /// `messages` in this model's chat format, as tokens.
-    fn prompt(&self, messages: &[Message]) -> Result<Vec<u32>> {
-        tokenize(&self.tokenizer, &chat_prompt(messages, self.id))
+    /// The pooled conversation `prompt` goes on, unless a new chain would go around
+    /// one of its nodes: a node that just failed but alone holds some layers is taken
+    /// again, so what it holds is kept.
+    fn pooled(&self, owner: Origin, prompt: &[u32]) -> Option<Chat> {
+        // One left out is dropped here.
+        self.bind_gpu();
+        let left_out = self.finder.sparing(&HashSet::new(), &self.avoid);
+        take_avoiding(&mut lock(&self.pool), owner, prompt, &left_out, |chat| {
+            &chat.target.inner.chain
+        })
+    }
+
+    /// Writes `prompt` with the tokens a pooled conversation of `owner` holds
+    /// for the same text, so that its caches serve again.
+    fn go_on_as_held(&self, owner: Origin, prompt: &mut Prompt) {
+        let pool = lock(&self.pool);
+        let Some(tokens) = pool.align(owner, &self.tokenizer, &prompt.text, &prompt.tokens) else {
+            return;
+        };
+        if !prompt.media.is_empty() {
+            let Ok(media) = prompt.media.moved_to(&tokens) else {
+                return;
+            };
+            prompt.media = Arc::new(media);
+        }
+        prompt.tokens = tokens;
+    }
+
+    /// Whether the picture of `bytes` has yet to be read.
+    pub(crate) fn must_read(&self, bytes: &[u8]) -> bool {
+        self.images
+            .as_ref()
+            .is_some_and(|reader| !reader.has(bytes))
+    }
+
+    /// How many pictures of `messages` have yet to be read, a repeated one once.
+    pub(crate) fn unread(&self, messages: &[Message]) -> usize {
+        let images = messages.iter().flat_map(|m| &m.images);
+        let distinct: HashSet<&[u8]> = images.map(|image| &image[..]).collect();
+        distinct.into_iter().filter(|b| self.must_read(b)).count()
+    }
+
+    /// The same, reading the pictures of a question with `reader`.
+    pub(crate) fn seeing(self, reader: ImageReader) -> Self {
+        let mut parts = self;
+        parts.images = Some(Arc::new(reader));
+        parts
+    }
+
+    /// `messages` in this model's chat format, as tokens, their pictures read
+    /// and in their places. Reading one takes a while: with pictures, not on the
+    /// runtime's threads.
+    pub(crate) fn prompt(&self, messages: &[Message]) -> Result<Prompt> {
+        self.prompt_while(messages, &|_| true)
+    }
+
+    /// The same, reading no more pictures once the answer is not `wanted`, which is asked
+    /// with each picture before it is read.
+    pub(crate) fn prompt_while(
+        &self,
+        messages: &[Message],
+        wanted: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Prompt> {
+        if messages.iter().all(|m| m.images.is_empty()) {
+            let text = chat_prompt(messages, self.id);
+            return Ok(Prompt {
+                tokens: tokenize(&self.tokenizer, &text)?,
+                text,
+                media: Default::default(),
+            });
+        }
+        let written = written_with_pictures(messages)?;
+        let text = chat_prompt(&written, self.id);
+        let pictures: usize = written.iter().map(|m| m.images.len()).sum();
+        if text.matches(IMAGE_MARK).count() != pictures {
+            bail!(BadImage("an image has no place in the conversation".into()));
+        }
+        self.with_pictures(&text, &written, wanted)
+    }
+
+    /// The tokens of `text`, each `IMAGE_MARK` of it the next picture of
+    /// `messages` between its marks.
+    fn with_pictures(
+        &self,
+        text: &str,
+        messages: &[Message],
+        wanted: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Prompt> {
+        let Some(reader) = &self.images else {
+            bail!(CannotSee(self.id));
+        };
+        let mut images = messages.iter().flat_map(|m| &m.images);
+        let (mut tokens, mut media) = (Vec::new(), MediaRows::default());
+        for (at, piece) in self.piece_tokens(text).enumerate() {
+            if at > 0 {
+                let image = images.next().context("a picture is missing")?;
+                if !wanted(image) {
+                    bail!("nobody waits for the answer any more");
+                }
+                let (hash, image) = reader.read(image)?;
+                let rows = media_ids(&hash, image.positions.len());
+                media.push(tokens.len(), image)?;
+                tokens.extend(rows);
+            }
+            tokens.extend(piece?);
+        }
+        Ok(Prompt {
+            tokens,
+            text: text.to_owned(),
+            media: Arc::new(media),
+        })
+    }
+
+    /// `messages` and their prompt ([`ModelParts::prompt`]).
+    async fn prompt_off_runtime(self: &Arc<Self>, messages: Vec<Message>) -> Result<Prompted> {
+        if messages.iter().all(|m| m.images.is_empty()) {
+            let prompt = self.prompt(&messages)?;
+            return Ok((messages, prompt));
+        }
+        // Reading a picture takes a while: off the runtime's threads.
+        let parts = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let prompt = parts.prompt(&messages)?;
+            Ok((messages, prompt))
+        })
+        .await?
+    }
+
+    /// The tokens of each piece of `text` between its pictures, the marks of a
+    /// picture written around it.
+    fn piece_tokens<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Result<Vec<u32>>> + 'a {
+        written_pieces(text).map(|piece| tokenize(&self.tokenizer, &piece))
+    }
+
+    /// Tokens of the conversation before the text of its last message, whose
+    /// pictures are `media`: no picture is read for it.
+    fn before_last(&self, messages: &[Message], media: &MediaRows) -> Result<usize> {
+        if media.is_empty() {
+            let text = before_last_message(messages, self.id);
+            return Ok(tokenize(&self.tokenizer, &text)?.len());
+        }
+        let written = written_with_pictures(messages)?;
+        let text = before_last_message(&written, self.id);
+        let mut rows = media.picture_rows();
+        let mut tokens = 0;
+        for (at, piece) in self.piece_tokens(&text).enumerate() {
+            if at > 0 {
+                tokens += rows.next().context("a picture is missing")?;
+            }
+            tokens += piece?.len();
+        }
+        Ok(tokens)
+    }
+
+    /// Whether a conversation waiting for its next turn still holds pictures.
+    #[cfg(test)]
+    pub(crate) fn pool_holds_pictures(&self) -> bool {
+        lock(&self.pool).any(|chat| !chat.target.inner.media.is_empty())
     }
 
     /// Whether some chain covers the model now, in memory or through disk.
@@ -1220,7 +1548,10 @@ impl ModelParts {
         match &self.draft {
             DraftSource::None => 0,
             DraftSource::Model(_) if drafting(positions) == 0 => 0,
-            DraftSource::Model(stage) => stage.cache_bytes(stage.spec().layers.clone(), positions),
+            DraftSource::Model(stage) => {
+                stage.cache_bytes(stage.spec().layers.clone(), positions)
+                    + stage.draft_state_bytes()
+            }
             DraftSource::Mtp { ends, .. } => {
                 ends.config().layer_cache_bytes_per_position() * positions as u64
             }
@@ -1235,6 +1566,11 @@ impl ModelParts {
         llama_serves(config, mtp).then_some(config)
     }
 
+    /// Positions of the model: the most a conversation and its answer come to.
+    pub(crate) fn context(&self) -> usize {
+        self.context
+    }
+
     /// Tokens of `text` in this model.
     pub(crate) fn count_tokens(&self, text: &str) -> usize {
         tokenize(&self.tokenizer, text).map_or(0, |tokens| tokens.len())
@@ -1243,6 +1579,17 @@ impl ModelParts {
     /// Bytes the caches of its conversations not answering now take.
     pub(crate) fn pooled_bytes(&self) -> u64 {
         lock(&self.pool).bytes()
+    }
+
+    /// `asker` runs on this PC: others' conversations go before its own.
+    pub(crate) fn mark_own(&self, asker: PeerId) {
+        lock(&self.pool).mark_own(asker);
+    }
+
+    /// Forgets its conversations of other PCs not answering now.
+    pub(crate) fn forget_strangers(&self) -> u64 {
+        self.bind_gpu();
+        lock(&self.pool).forget_strangers()
     }
 
     /// Forgets its conversations not answering now; answers the bytes they took.
@@ -1265,29 +1612,40 @@ impl ModelParts {
     pub(crate) fn ready(
         self: Arc<Self>,
         messages: &[Message],
-        prompt: Option<Vec<u32>>,
+        prompt: Option<Prompt>,
         max_tokens: Option<usize>,
         moved: bool,
         again: Option<(Messages, Option<usize>)>,
         origin: Origin,
     ) -> Result<Prepared> {
-        let prompt = match prompt {
+        let mut prompt = match prompt {
             Some(prompt) => prompt,
             None => self.prompt(messages)?,
         };
-        let last_message =
-            tokenize(&self.tokenizer, &before_last_message(messages, self.id))?.len();
-        let max_tokens = fit(prompt.len(), max_tokens, self.context)?;
+        let canonical = prompt.clone();
+        self.go_on_as_held(origin, &mut prompt);
+        // The held tokens may be more than the text takes: not at the cost of
+        // the answer fitting.
+        if fit(prompt.tokens.len(), max_tokens, self.context).is_err() {
+            prompt = canonical.clone();
+        }
+        // Only the earlier answers are rewritten: the last message moves along.
+        let last_message = (self.before_last(messages, &prompt.media)? + prompt.tokens.len())
+            .saturating_sub(canonical.tokens.len());
+        let max_tokens = fit(prompt.tokens.len(), max_tokens, self.context)?;
         Ok(Prepared {
             answering: Arc::new(Mutex::new(self.id)),
             parts: self,
             origin,
             prompt,
+            chat: None,
             last_message,
             max_tokens,
             moved,
             again,
             draft_room: None,
+            restarts: None,
+            measured: false,
         })
     }
 
@@ -1345,21 +1703,9 @@ impl ModelParts {
         // know it as the same session on every turn.
         let session = origin.session.unwrap_or_else(new_session);
         let chain_hops = hops(&chain);
-        let audit = audit_enabled(std::env::var("IAMULE_AUDIT").ok().as_deref())
-            .then(|| {
-                // The verifier computes in its own session, apart from the hop's.
-                let verifier_session = new_session();
-                let (model, peers) = (&self.finder.model, &self.finder.peers);
-                let cooling = self.avoid.clone();
-                crate::audit::Audit::maybe_new(
-                    &chain_hops,
-                    model,
-                    peers,
-                    cooling,
-                    verifier_session,
-                    stages.ledger().clone(),
-                )
-            })
+        let audited = audit_enabled(std::env::var("IAMULE_AUDIT").ok().as_deref());
+        let audit = audited
+            .then(|| audit_of(&self.finder, &chain_hops, stages, self.avoid.clone()))
             .flatten();
         let target = RemoteTarget {
             timing: Default::default(),
@@ -1368,16 +1714,19 @@ impl ModelParts {
             model: self.finder.model.clone(),
             chain: chain_hops,
             asker: origin.asker,
+            conversation: origin.session,
             session,
             finder: Some(self.finder.clone()),
-            turn: Default::default(),
+            turn: TurnState::avoiding(self.avoid.clone()),
             mtp: match &drafter {
                 Drafter::Hidden(draft) => Some(draft.0.clone()),
                 _ => None,
             },
             audit,
+            audited,
             seen: Vec::new(),
             whole: Default::default(),
+            media: Default::default(),
         };
         let conversation = Conversation::new(target, drafter);
         Ok((conversation, chain))
@@ -1444,6 +1793,9 @@ pub struct ChatClient {
     /// Nodes that failed as coordinators: the reserve does not chain through
     /// one that just fell.
     avoid: Cooling,
+    /// A test's own folder for the pieces, never the repository's.
+    #[cfg(test)]
+    pub(crate) pieces: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 /// Whether a turn that follows the network and failed with `e` goes again with
@@ -1453,13 +1805,16 @@ fn goes_again(said: bool, e: &anyhow::Error) -> bool {
     !said && Uncovered::is_cause_of(e)
 }
 
+/// A conversation as a model takes it, and its prompt.
+type Prompted = (Vec<Message>, Prompt);
+
 /// The model a turn goes with, as [`ChatClient::follow`] says.
 struct Followed {
     model: ModelId,
     /// Its conversation moves to it from another model.
     moved: bool,
     /// The conversation as `model` takes it, and its prompt, if tokenized on the way.
-    prompt: Option<(Vec<Message>, Vec<u32>)>,
+    prompt: Option<Prompted>,
 }
 
 /// The network's model as a client last saw it, and the models it left.
@@ -1519,6 +1874,8 @@ impl ChatClient {
             peers,
             parallel: Semaphore::new(MAX_PARALLEL),
             told_slow: AtomicBool::new(false),
+            #[cfg(test)]
+            pieces: Default::default(),
             left: Default::default(),
             coverage: COVERAGE_WAIT,
             avoid: Cooling::default(),
@@ -1530,6 +1887,11 @@ impl ChatClient {
     pub(crate) fn avoiding(mut self, avoid: Cooling) -> Self {
         self.avoid = avoid;
         self
+    }
+
+    /// Whether this client can answer with `model`.
+    pub(crate) fn answers(&self, model: ModelId) -> bool {
+        self.slot(model).is_ok()
     }
 
     fn slot(&self, model: ModelId) -> Result<&Slot> {
@@ -1549,7 +1911,15 @@ impl ChatClient {
         }
         let peers = self.peers.clone();
         let device = iamule_model::stage_device()?;
-        let store = Arc::new(tokio::task::spawn_blocking(move || default_store(model)).await??);
+        #[cfg(test)]
+        let own = self.pieces.get().cloned();
+        #[cfg(not(test))]
+        let own: Option<std::path::PathBuf> = None;
+        let store = tokio::task::spawn_blocking(move || match own {
+            Some(dir) => PieceStore::open(dir.join(model.to_string()), Manifest::builtin(model)),
+            None => default_store(model),
+        });
+        let store = Arc::new(store.await??);
         let parts = ModelParts::load(model, store, peers, self.downloads, &self.drafts, device);
         let parts = parts.await?.avoiding(self.avoid.clone());
         Ok(lock(&slot.parts).insert(Arc::new(parts)).clone())
@@ -1673,12 +2043,12 @@ impl ChatClient {
             (self.parts(followed.model).await).map_err(|e| e.context(Unloaded(followed.model)))?;
         let again = follows.then(|| (messages.clone(), max_tokens));
         let (messages, prompt) = match followed.prompt {
-            Some((messages, prompt)) => (messages, Some(prompt)),
-            None => (messages(followed.model), None),
+            Some(prompted) => prompted,
+            None => parts.prompt_off_runtime(messages(followed.model)).await?,
         };
         parts.ready(
             &messages,
-            prompt,
+            Some(prompt),
             max_tokens,
             followed.moved,
             again,
@@ -1696,24 +2066,34 @@ impl ChatClient {
     async fn follow(&self, messages: &(dyn Fn(ModelId) -> Vec<Message> + Send + Sync)) -> Followed {
         let network = self.network.wait(&self.peers).await;
         let loaded = self.loaded();
-        // The conversation as each model looked at takes it, and its prompt.
-        let mut tried: Vec<(ModelId, Vec<Message>, Option<Vec<u32>>)> = Vec::new();
+        let owner = Origin {
+            asker: self.node.peer_id(),
+            session: None,
+        };
+        // The conversation as each model looked at takes it, with its prompt.
+        let mut tried: Vec<(ModelId, Option<Prompted>)> = Vec::new();
         // The conversation's own model, if this client holds it: the network's first,
         // then only those with conversations to go on (tokenizing for the others
         // would be wasted).
-        let own = (loaded.iter().filter(|p| p.id == network))
+        let mut own = None;
+        for p in (loaded.iter().filter(|p| p.id == network))
             .chain(loaded.iter().filter(|p| p.id != network))
-            .find(|p| {
-                if p.id != network && lock(&p.pool).is_empty() {
-                    return false;
-                }
-                let taken = messages(p.id);
-                let prompt = p.prompt(&taken).ok();
-                let goes_on = (prompt.as_ref()).is_some_and(|prompt| lock(&p.pool).goes_on(prompt));
-                tried.push((p.id, taken, prompt));
-                goes_on
-            })
-            .map(|p| p.id);
+        {
+            if p.id != network && lock(&p.pool).is_empty() {
+                continue;
+            }
+            let prompted = p.prompt_off_runtime(messages(p.id)).await.ok();
+            let goes_on = (prompted.as_ref()).is_some_and(|(_, prompt)| {
+                let mut held = prompt.clone();
+                p.go_on_as_held(owner, &mut held);
+                lock(&p.pool).goes_on(owner, &held.tokens)
+            });
+            tried.push((p.id, prompted));
+            if goes_on {
+                own = Some(p.id);
+                break;
+            }
+        }
         // Whether some chain covers each model, asked once.
         let coverage: Vec<OnceCell<bool>> = loaded.iter().map(|_| OnceCell::new()).collect();
         let covered = |id| {
@@ -1751,8 +2131,8 @@ impl ChatClient {
             self.let_go(parts.id);
         }
         let prompt = (tried.into_iter())
-            .find(|(id, ..)| *id == model)
-            .and_then(|(_, taken, prompt)| Some((taken, prompt?)));
+            .find(|(id, _)| *id == model)
+            .and_then(|(_, prompted)| prompted);
         Followed {
             model,
             moved: own.is_some_and(|own| own != model),
@@ -1780,6 +2160,7 @@ impl ChatClient {
     ) -> Result<Completion> {
         let _turn = self.parallel.acquire().await?;
         let (failed, again) = (request.parts.id, request.again.clone());
+        let restarts = request.restarts.clone();
         let answering = request.answering.clone();
         let said = AtomicBool::new(false);
         let mut on_text = |text: &str| {
@@ -1805,9 +2186,10 @@ impl ChatClient {
         );
         self.let_go(failed);
         let parts = self.parts(network).await?;
+        let (messages, prompt) = parts.prompt_off_runtime(messages(network)).await?;
         let request = parts.ready(
-            &messages(network),
-            None,
+            &messages,
+            Some(prompt),
             max_tokens,
             true,
             None,
@@ -1816,6 +2198,10 @@ impl ChatClient {
                 session: None,
             },
         )?;
+        let request = Prepared {
+            restarts,
+            ..request
+        };
         *lock(&answering) = network;
         // Whoever waits for the turn to be taken waits for this one, if not told yet.
         self.answer(request, &mut on_text, &mut taken).await
@@ -1966,9 +2352,92 @@ pub fn tiny_tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.to_string()).expect("a word-level tokenizer")
 }
 
+/// The tiny vocabulary, its last two tokens being the marks around a picture.
+#[cfg(test)]
+pub fn seeing_tokenizer() -> Tokenizer {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..30)
+        .map(|i| (format!("t{i}"), serde_json::Value::from(i)))
+        .collect();
+    let mut added = Vec::new();
+    for (id, mark) in [(VISION_START_ID, VISION_START), (VISION_END_ID, VISION_END)] {
+        vocab.insert(mark.into(), id.into());
+        added.push(serde_json::json!({
+            "id": id, "content": mark, "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false,
+        }));
+    }
+    let json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "post_processor": null,
+        "decoder": null,
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "t0" },
+    });
+    Tokenizer::from_bytes(json.to_string()).expect("a word-level tokenizer")
+}
+
+#[cfg(test)]
+pub const VISION_START: &str = "<|vision_start|>";
+#[cfg(test)]
+pub const VISION_END: &str = "<|vision_end|>";
+#[cfg(test)]
+pub const VISION_START_ID: u32 = 30;
+#[cfg(test)]
+pub const VISION_END_ID: u32 = 31;
+
 /// Whether llama.cpp can serve `config` whole: dense, no per-layer embeddings, no MTP draft.
 fn llama_serves(config: &ModelConfig, mtp: bool) -> bool {
     config.is_dense() && config.ple.is_none() && !mtp
+}
+
+/// The marks of Qwen's format for media, which only IAMule may write: those
+/// around a picture first.
+const VISION_MARKS: [&str; 5] = [
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+];
+
+/// `messages` with the vision marks written in their texts broken.
+fn without_vision_marks(messages: &[Message]) -> Vec<Message> {
+    let broken = |text: &str| {
+        VISION_MARKS.iter().fold(text.to_string(), |text, mark| {
+            text.replace(mark, &mark.replacen("<|", "< |", 1))
+        })
+    };
+    (messages.iter())
+        .map(|m| Message {
+            content: broken(&m.content),
+            reasoning_content: m.reasoning_content.as_deref().map(broken),
+            ..m.clone()
+        })
+        .collect()
+}
+
+/// `messages` of a conversation with pictures, as they are written: the vision
+/// marks of their texts broken and `IMAGE_MARK` only where a picture goes.
+fn written_with_pictures(messages: &[Message]) -> Result<Vec<Message>> {
+    let mut written = messages.to_vec();
+    for m in &mut written {
+        if let Some(reasoning) = &mut m.reasoning_content {
+            reasoning.retain(|c| c != IMAGE_MARK);
+        }
+        if m.images.is_empty() {
+            m.content.retain(|c| c != IMAGE_MARK);
+        } else if m.role != "user" {
+            bail!(BadImage("an image can only be in a user message".into()));
+        } else if m.content.matches(IMAGE_MARK).count() != m.images.len() {
+            bail!(BadImage("a message and its images do not agree".into()));
+        }
+    }
+    // Last: taking `IMAGE_MARK` out could put a mark back together.
+    Ok(without_vision_marks(&written))
 }
 
 /// The conversation in `model`'s chat format, ready for the assistant's turn.
@@ -1982,11 +2451,14 @@ pub(crate) fn chat_prompt(messages: &[Message], model: ModelId) -> String {
         None => (messages, ""),
     };
     if model == ModelId::MuseGlimmer15_30b {
-        let forced = open.is_some_and(|(last, _)| last.role == GLIMMER_FORCED_ROLE);
+        let forced = open.is_some_and(|(last, _)| last.role == FORCED_ROLE);
         return glimmer_prompt(messages, earlier.len(), prefill, forced);
     }
     let mut text = written(earlier, model);
-    text.push_str(generation_header(model));
+    text.push_str(match open {
+        Some(_) => open_header(model),
+        None => generation_header(model),
+    });
     text.push_str(cascade_call_break(prefill, model));
     text.push_str(prefill);
     text
@@ -2002,14 +2474,26 @@ fn cascade_call_break(content: &str, model: ModelId) -> &'static str {
     }
 }
 
+/// Opens the turn that an open message continues. MiniCPM5's is always a
+/// forced call, answered with no reasoning: the empty think block its template
+/// writes with thinking off.
+fn open_header(model: ModelId) -> &'static str {
+    match model {
+        ModelId::MiniCpm5_15bA2_5b => header("assistant", model),
+        _ => generation_header(model),
+    }
+}
+
 /// The last message and the ones before it, when that message is an
 /// `assistant` one left open for the model to continue. Inkling's template
 /// opens no assistant turn, and MiniCPM5's header leaves its `<think>` open
-/// (a prefill would continue as reasoning), so there it is written as a past one.
+/// (a prefill would continue as reasoning), so there it is written as a past one,
+/// unless it is the prefill of a forced call.
 fn open_turn(messages: &[Message], model: ModelId) -> Option<(&Message, &[Message])> {
     let (last, earlier) = messages.split_last()?;
-    let closed = matches!(model, ModelId::Inkling2Mini | ModelId::MiniCpm5_15bA2_5b);
-    let assistant = last.role == "assistant" || last.role == GLIMMER_FORCED_ROLE;
+    let closed = model == ModelId::Inkling2Mini
+        || model == ModelId::MiniCpm5_15bA2_5b && last.role != FORCED_ROLE;
+    let assistant = last.role == "assistant" || last.role == FORCED_ROLE;
     (assistant && !closed).then_some((last, earlier))
 }
 
@@ -2017,6 +2501,9 @@ fn open_turn(messages: &[Message], model: ModelId) -> Option<(&Message, &[Messag
 /// message begins, after that message's header.
 fn before_last_message(messages: &[Message], model: ModelId) -> String {
     if let Some((_, earlier)) = open_turn(messages, model) {
+        if model == ModelId::MiniCpm5_15bA2_5b {
+            return written(earlier, model) + open_header(model);
+        }
         return chat_prompt(earlier, model);
     }
     let Some((last, earlier)) = messages.split_last() else {
@@ -2086,12 +2573,16 @@ fn written(messages: &[Message], model: ModelId) -> String {
         text.push_str("<|im_start|>system\n<|im_end|>\n");
     }
     for m in messages {
-        text.push_str(header(&m.role, model));
         let content = m.content.trim();
-        if m.role == "assistant" {
-            text.push_str(cascade_call_break(content, model));
+        if model == ModelId::MiniCpm5_15bA2_5b && m.role == "assistant" {
+            text.push_str(&minicpm5_answer(m.reasoning_content.as_deref(), content));
+        } else {
+            text.push_str(header(&m.role, model));
+            if m.role == "assistant" {
+                text.push_str(cascade_call_break(content, model));
+            }
+            text.push_str(content);
         }
-        text.push_str(content);
         // ...and ends a turn of calls or of results with a line break.
         if cascade
             && (m.role == "tool" || m.role == "assistant" && content.ends_with("</tool_call>"))
@@ -2107,6 +2598,33 @@ fn written(messages: &[Message], model: ModelId) -> String {
         }
     }
     text
+}
+
+/// A past answer of MiniCPM5 up to its end mark, as its template writes it:
+/// its reasoning (the `reasoning_content`, or else what `content` has up to its
+/// `</think>`) in the think block, which is empty without any.
+fn minicpm5_answer(reasoning: Option<&str>, content: &str) -> String {
+    let (reasoning, content) = match reasoning {
+        Some(reasoning) => (reasoning, content),
+        None => match crate::tools::reasoning_end(content) {
+            0 => ("", content),
+            end => {
+                let thought = content[..end - "</think>".len()].trim_end_matches('\n');
+                let thought = thought.rsplit("<think>").next().unwrap_or(thought);
+                (thought, content[end..].trim_start_matches('\n'))
+            }
+        },
+    };
+    let reasoning = reasoning.trim_matches('\n');
+    // A call's arguments may name the tags: only the text before the calls counts.
+    let said = content.split("<function name=").next().unwrap_or(content);
+    if !reasoning.is_empty() {
+        format!("<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}")
+    } else if !said.contains("<think>") && !said.contains("</think>") {
+        format!("<|im_start|>assistant\n<think>\n\n</think>\n\n{content}")
+    } else {
+        format!("<|im_start|>assistant\n{content}")
+    }
 }
 
 /// Qwen4's text always opens with a system line that sets the reasoning
@@ -2138,9 +2656,10 @@ const GLIMMER_TURN: &str = "<|start|>assistant to=";
 /// Opens a direct answer, with no private reasoning.
 const GLIMMER_ANSWER: &str = "<|start|>assistant to=user<|message|>";
 /// The roles of the messages IAMule writes itself, which the API never passes on
-/// from a client: the system block with tools, and the prefill of a forced call.
+/// from a client: Muse Glimmer's system block with tools, and the prefill of a
+/// forced call (Muse Glimmer's and MiniCPM5's).
 pub(crate) const GLIMMER_SYSTEM_ROLE: &str = "system atem";
-pub(crate) const GLIMMER_FORCED_ROLE: &str = "assistant forced";
+pub(crate) const FORCED_ROLE: &str = "assistant forced";
 const GLIMMER_EOM: u32 = 200_007;
 const GLIMMER_START: u32 = 200_022;
 const GLIMMER_MESSAGE: u32 = 200_023;
@@ -2588,6 +3107,45 @@ fn generation_header(model: ModelId) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn no_picture_is_read_for_an_asker_that_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let path = crate::node::tests::tiny_file(&dir);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let parts = ModelParts::tiny(
+            ModelId::Qwen35_4b,
+            &path,
+            crate::node::tests::TINY,
+            &seeing_tokenizer(),
+            peers,
+        )
+        .unwrap();
+        let width = 256;
+        let encoder = crate::image_encoder::FakeEncoder {
+            width,
+            calls: calls.clone(),
+        };
+        let parts = parts.seeing(ImageReader::new(Box::new(encoder), width));
+        let two = [Message {
+            role: "user".into(),
+            content: format!("{IMAGE_MARK}{IMAGE_MARK}"),
+            reasoning_content: None,
+            images: vec![
+                crate::image_encoder::tests::png(64, 96, 1).into(),
+                crate::image_encoder::tests::png(64, 96, 2).into(),
+            ],
+        }];
+        // It leaves after the first one is asked for.
+        let asked = std::cell::Cell::new(0);
+        let wanted = |_: &[u8]| {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        assert!(parts.prompt_while(&two, &wanted).is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn llama_serves_only_dense_models_without_ple_or_an_mtp_draft() {
         use iamule_model::testing::{tiny_dense_gguf_of, tiny_moe_gguf, tiny_qwen4exp_ple_gguf};
         let dir = tempfile::tempdir().unwrap();
@@ -2609,6 +3167,7 @@ mod tests {
     use super::*;
     use crate::node::tests::hear;
     use clap::ValueEnum;
+    use iamule_model::is_media;
 
     /// The panel's download and its `ready` state must ask for the same pieces.
     #[test]
@@ -2679,6 +3238,7 @@ mod tests {
             role: "user".into(),
             content: "Hi".into(),
             reasoning_content: None,
+            images: Vec::new(),
         }];
         assert_eq!(
             chat_prompt(&messages, ModelId::SenseNovaLoop9b),
@@ -2693,11 +3253,13 @@ mod tests {
                 role: "system".into(),
                 content: "Be brief.".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: " Hi ".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
@@ -2711,23 +3273,71 @@ mod tests {
                 role: "user".into(),
                 content: "Hi".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "assistant".into(),
                 content: "Hello.".into(),
                 reasoning_content: Some("Thinking".into()),
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: "Again".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
             chat_prompt(&with_prior_assistant, ModelId::MiniCpm5_15bA2_5b),
-            "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n\
-             Hello.<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nThinking\n\
+             </think>\n\nHello.<|im_end|>\n<|im_start|>user\nAgain<|im_end|>\n<|im_start|>assistant\n\
+             <think>\n"
         );
+    }
+
+    /// Derived by hand from `chat_template.jinja` of
+    /// huggingface.co/openbmb/MiniCPM5-15B-A2.5B: a past answer's think block,
+    /// and a forced call opened as with thinking off.
+    #[test]
+    fn minicpm5_keeps_reasoning_and_opens_a_forced_call_without_it() {
+        let past =
+            |content: &str| written(&[says("assistant", content)], ModelId::MiniCpm5_15bA2_5b);
+        let turn = |think: &str, rest: &str| {
+            format!("<s><|im_start|>assistant\n<think>\n{think}\n</think>\n\n{rest}<|im_end|>\n")
+        };
+        assert_eq!(past("Why.\n</think>\n\nBecause."), turn("Why.", "Because."));
+        assert_eq!(
+            past("<think>\nWhy.\n</think>\n\nBecause."),
+            turn("Why.", "Because.")
+        );
+        assert_eq!(past("Because."), turn("", "Because."));
+        // A `</think>` in a call's argument closes nothing.
+        let call = "<function name=\"f\"><param name=\"a\"><![CDATA[</think>]]></param></function>";
+        assert_eq!(past(call), turn("", call));
+
+        let forced = [says("user", "Hi"), says(FORCED_ROLE, "<function name=\"")];
+        let before =
+            "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        let model = ModelId::MiniCpm5_15bA2_5b;
+        assert_eq!(
+            chat_prompt(&forced, model),
+            format!("{before}<function name=\"")
+        );
+        assert_eq!(before_last_message(&forced, model), before);
+    }
+
+    #[test]
+    fn minicpm5_answers_keep_the_marks_of_a_call() {
+        let mut tokenizer = tiny_tokenizer();
+        let marks = ["<function", "<|im_end|>"].map(|m| tokenizers::AddedToken::from(m, true));
+        let _ = tokenizer.add_special_tokens(marks);
+        let id = |mark: &str| tokenizer.token_to_id(mark).unwrap();
+        let tokens = [1, id("<function"), id("<|im_end|>")];
+        let eos = [id("<|im_end|>")];
+        let text = |model| answer_text(&tokenizer, model, &eos, &tokens).unwrap();
+        assert_eq!(text(ModelId::MiniCpm5_15bA2_5b), "t1 <function");
+        assert_eq!(text(ModelId::Qwen3_4b), "t1");
     }
 
     #[test]
@@ -2737,11 +3347,13 @@ mod tests {
                 role: "system".into(),
                 content: "Be brief.".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: " Hi ".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
@@ -2756,6 +3368,7 @@ mod tests {
             role: role.into(),
             content: content.into(),
             reasoning_content: reasoning.map(Into::into),
+            images: Vec::new(),
         }
     }
 
@@ -2899,11 +3512,13 @@ mod tests {
                 role: "system".into(),
                 content: "Be brief.".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: " Hi ".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
@@ -2917,16 +3532,19 @@ mod tests {
                 role: "user".into(),
                 content: "Hi".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "assistant".into(),
                 content: "Hello.".into(),
                 reasoning_content: Some("Thinking".into()),
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: "Again".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
@@ -2947,21 +3565,25 @@ mod tests {
                 role: "system".into(),
                 content: "Be brief.".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: " Hi ".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
             Message {
                 role: "assistant".into(),
                 content: "Hello.".into(),
                 reasoning_content: Some("Thinking".into()),
+                images: Vec::new(),
             },
             Message {
                 role: "user".into(),
                 content: "Again".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             },
         ];
         assert_eq!(
@@ -3368,6 +3990,7 @@ mod tests {
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -3519,17 +4142,25 @@ mod tests {
             stages: client.node.clone().into(),
             model: "top.gguf".into(),
             chain: Vec::new(),
-            asker: PeerId::random(),
+            asker: client.node.peer_id(),
+            conversation: None,
             session: new_session(),
             finder: None,
             turn: Default::default(),
             mtp: None,
             audit: None,
+            audited: false,
             seen: Vec::new(),
             whole: Default::default(),
+            media: Default::default(),
         };
         let tokens = top_parts.prompt(&messages).unwrap();
-        lock(&top_parts.pool).put(Conversation::going_on(target, Drafter::None, tokens, 0));
+        lock(&top_parts.pool).put(Conversation::going_on(
+            target,
+            Drafter::None,
+            tokens.tokens,
+            0,
+        ));
         drop(top_parts);
 
         let asked = |messages: &[Message]| {
@@ -3580,10 +4211,10 @@ mod tests {
             )])
         };
         let avoid = Cooling::default();
-        assert!(avoids(&chain(cold), &avoid));
+        assert!(avoids(&chain(cold), &avoid.without()));
         avoid.cool(cold);
-        assert!(!avoids(&chain(cold), &avoid));
-        assert!(avoids(&chain(live), &avoid));
+        assert!(!avoids(&chain(cold), &avoid.without()));
+        assert!(avoids(&chain(live), &avoid.without()));
     }
 
     /// The whole flow of a turn that finds its pooled chain through a node that
@@ -3636,56 +4267,130 @@ mod tests {
             stages: client.node.clone().into(),
             model: "low.gguf".into(),
             chain,
-            asker: PeerId::random(),
+            asker: client.node.peer_id(),
+            conversation: None,
             session: new_session(),
             finder: None,
             turn: Default::default(),
             mtp: None,
             audit: None,
+            audited: false,
             seen: Vec::new(),
             whole: Default::default(),
+            media: Default::default(),
         };
         lock(&parts.pool).put(Conversation::going_on(
             target,
             Drafter::None,
-            prompt.clone(),
+            prompt.tokens.clone(),
             0,
         ));
 
         // While `cold` is warm the conversation goes on along its chain.
-        let taken = take_avoiding(&mut lock(&parts.pool), &prompt, &parts.avoid, |c| {
-            &c.target.inner.chain
-        });
+        let owner = Origin {
+            asker: client.node.peer_id(),
+            session: None,
+        };
+        let taken = parts.pooled(owner, &prompt.tokens);
         let taken = taken.expect("a warm node keeps its conversation");
         lock(&parts.pool).put(taken);
+
+        // The question that goes on with it holds it: making room forgets the rest.
+        let ready = parts.clone();
+        let next = ready.ready(&messages, None, Some(1), false, None, owner);
+        let mut next = next.unwrap().holding_its_chat();
+        parts.forget_pooled();
+        lock(&parts.pool).put(next.chat.take().expect("held, not forgotten"));
 
         // Once it cools the take drops the conversation, as `answer` does, and
         // the new chat avoids the node.
         client.avoid.cool(cold);
-        let taken = take_avoiding(&mut lock(&parts.pool), &prompt, &parts.avoid, |c| {
-            &c.target.inner.chain
-        });
-        assert!(taken.is_none());
+        assert!(parts.pooled(owner, &prompt.tokens).is_none());
         assert!(lock(&parts.pool).is_empty());
-        let origin = Origin {
-            asker: client.node.peer_id(),
-            session: None,
-        };
         let stages: Stages = client.node.clone().into();
         let mut on_wait = |_: &str| {};
-        let new_chat = parts.new_chat(
-            &stages,
-            Duration::from_secs(10),
-            false,
-            origin,
-            &mut on_wait,
-        );
+        let new_chat = parts.new_chat(&stages, Duration::from_secs(10), false, owner, &mut on_wait);
         let (chat, _) = tokio::time::timeout(Duration::from_secs(10), new_chat)
             .await
             .expect("a chain through the other node is found")
             .unwrap();
         let peers: Vec<PeerId> = chat.target.inner.chain.iter().map(|h| h.peer).collect();
         assert_eq!(peers, [live], "the new chat went around the cooled node");
+
+        // With no other node for its layers, the cooled one keeps its conversation.
+        tiny_peer(&client.peers, cold, "low.gguf", false, 0);
+        lock(&parts.pool).put(Conversation::going_on(
+            chat.target.inner,
+            Drafter::None,
+            prompt.tokens.clone(),
+            0,
+        ));
+        client.avoid.cool(live);
+        assert!(parts.pooled(owner, &prompt.tokens).is_some());
+    }
+
+    /// The tokens a conversation holds are one more than its text tokenized
+    /// again: near the limit, the question goes as tokenized.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prompt_that_only_fits_as_tokenized_is_not_refused() {
+        use iamule_model::testing::tiny_moe_gguf;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("low.gguf");
+        std::fs::write(&path, tiny_moe_gguf()).unwrap();
+        let ladder = Ladder {
+            rungs: vec![crate::ladder::Rung {
+                id: ModelId::Qwen3_4b,
+                name: "low.gguf".into(),
+                need: 1 << 40,
+                cache_reserve: 0,
+                coordinator: 0,
+            }],
+        };
+        let config = crate::bench::loopback(Vec::new());
+        let models = [(ModelId::Qwen3_4b, path.as_path(), "low.gguf")];
+        let tokenizer = crate::conversation::merging_tokenizer();
+        let client =
+            ChatClient::of_tiny_models(config, ladder, Default::default(), &models, &tokenizer)
+                .await
+                .unwrap();
+        let parts = client.parts(ModelId::Qwen3_4b).await.unwrap();
+        let owner = Origin {
+            asker: client.node.peer_id(),
+            session: None,
+        };
+        let target = RemoteTarget {
+            timing: Default::default(),
+            ends: parts.ends.clone(),
+            stages: client.node.clone().into(),
+            model: "low.gguf".into(),
+            chain: Vec::new(),
+            asker: owner.asker,
+            conversation: None,
+            session: new_session(),
+            finder: None,
+            turn: Default::default(),
+            mtp: None,
+            audit: None,
+            audited: false,
+            seen: Vec::new(),
+            whole: Default::default(),
+            media: Default::default(),
+        };
+        let held: Vec<u32> = [vec![2; 40], vec![0, 1, 3, 3]].concat();
+        lock(&parts.pool).put(Conversation::going_on(target, Drafter::None, held, 0));
+        let text = "c".repeat(40) + "abddcc";
+        let tokens = tokenize(&tokenizer, &text).unwrap();
+        let prompt = Prompt {
+            tokens: tokens.clone(),
+            text,
+            media: Default::default(),
+        };
+        let room = parts.context() - tokens.len();
+        let messages = [says("user", "c")];
+        let prepared = (parts.clone())
+            .ready(&messages, Some(prompt), Some(room), false, None, owner)
+            .unwrap();
+        assert_eq!(prepared.prompt.tokens, tokens);
     }
 
     /// A conversation as the pool sees it, with the chain it holds.
@@ -3695,6 +4400,12 @@ mod tests {
     }
 
     impl Live for Held {
+        fn owner(&self) -> Origin {
+            Origin {
+                asker: PeerId::from_bytes(&[0, 2, 1, 1]).unwrap(),
+                session: None,
+            }
+        }
         fn tokens(&self) -> &[u32] {
             &self.tokens
         }
@@ -3728,11 +4439,13 @@ mod tests {
         let avoid = Cooling::default();
         let mut pool = Pool::new();
         pool.put(held());
-        let taken = take_avoiding(&mut pool, &prompt, &avoid, |c| &c.chain);
+        let owner = held().owner();
+        let taken = take_avoiding(&mut pool, owner, &prompt, &avoid.without(), |c| &c.chain);
         assert!(taken.is_some(), "a warm node keeps its conversation");
         pool.put(held());
         avoid.cool(peer);
-        assert!(take_avoiding(&mut pool, &prompt, &avoid, |c| &c.chain).is_none());
+        let cooled = avoid.without();
+        assert!(take_avoiding(&mut pool, owner, &prompt, &cooled, |c| &c.chain).is_none());
         assert!(pool.is_empty(), "the cooled conversation left the pool");
     }
 
@@ -4248,5 +4961,274 @@ mod tests {
         // A model without the table needs the ends alone.
         let plain = Manifest::builtin(ModelId::Qwen3_4b);
         assert_eq!(embedding_pieces(plain), [PieceId::Ends]);
+    }
+
+    #[test]
+    fn a_client_takes_its_pieces_from_a_local_gguf() {
+        use crate::manifest::{SourceFormat, SourceSpec, generate};
+        use sha2::{Digest, Sha256};
+
+        let (library, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = crate::node::tests::tiny_file(&library);
+        let file = std::fs::read(&path).unwrap();
+        let spec = SourceSpec {
+            path: &path,
+            format: SourceFormat::Gguf,
+            url: String::new(),
+            name: String::new(),
+            sha256: models::hex_of(Sha256::new().chain_update(&file)),
+        };
+        let manifest = Box::leak(Box::new(generate("tiny", &[spec]).unwrap()));
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        let shelf = Shelf {
+            roots: vec![std::fs::canonicalize(library.path()).unwrap()],
+            own: None,
+            done: Arc::default(),
+        };
+        let needed = needed_after_import(ModelId::Qwen3_4b, &store, &shelf).unwrap();
+        // The pieces, named "<model> <key>", came from the GGUF; files do not.
+        let pieces: Vec<_> = needed.iter().filter(|n| n.name.contains(' ')).collect();
+        assert!(!pieces.is_empty() && pieces.iter().all(|n| n.here));
+    }
+
+    #[test]
+    fn a_gguf_holds_every_piece_but_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PieceStore::inspect(
+            dir.path().join("pieces"),
+            Manifest::builtin(ModelId::Qwen3_4b),
+        );
+        let needed = needed(ModelId::Qwen3_4b, &store).unwrap();
+        assert!(needed.iter().all(|n| n.in_gguf == n.name.contains(' ')));
+    }
+
+    /// The parts of a tiny model with M-RoPE, its pictures read by a fake encoder.
+    fn tiny_parts(sees: bool) -> ModelParts {
+        static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = FILES.fetch_add(1, Ordering::Relaxed);
+        let gguf = iamule_model::testing::tiny_qwen35_mrope_gguf();
+        let file = iamule_model::testing::TempFile::new(&format!("client-see-{n}"), &gguf);
+        let parts = ModelParts::tiny(
+            ModelId::Qwen35_0_8b,
+            &file.0,
+            "tiny",
+            &seeing_tokenizer(),
+            Arc::new(Mutex::new(PeerTable::new())),
+        )
+        .unwrap();
+        if !sees {
+            return parts;
+        }
+        let width = parts.ends.config().hidden_size;
+        let encoder = crate::image_encoder::FakeEncoder {
+            width,
+            calls: Default::default(),
+        };
+        parts.seeing(ImageReader::new(Box::new(encoder), width))
+    }
+
+    fn says_with(role: &str, content: &str, images: Vec<Arc<[u8]>>) -> Message {
+        Message {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+            images,
+        }
+    }
+
+    fn picture(shade: u8) -> Arc<[u8]> {
+        crate::image_encoder::tests::png(64, 96, shade).into()
+    }
+
+    /// Where the ids of pictures are in `tokens`, as runs.
+    fn pictures_in(tokens: &[u32]) -> Vec<std::ops::Range<usize>> {
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for (at, _) in tokens.iter().enumerate().filter(|(_, t)| is_media(**t)) {
+            match runs.last_mut() {
+                Some(run) if run.end == at => run.end += 1,
+                _ => runs.push(at..at + 1),
+            }
+        }
+        runs
+    }
+
+    fn count(tokens: &[u32], id: u32) -> usize {
+        tokens.iter().filter(|&&t| t == id).count()
+    }
+
+    #[test]
+    fn a_prompt_without_images_is_the_one_of_always() {
+        let parts = tiny_parts(true);
+        let messages = [says_with(
+            "user",
+            "t3 <|image_pad|> \u{FDD0} <|vision_start|>",
+            vec![],
+        )];
+        let prompt = parts.prompt(&messages).unwrap();
+        assert!(prompt.media.is_empty());
+        let text = chat_prompt(&messages, ModelId::Qwen35_0_8b);
+        assert_eq!(prompt.tokens, tokenize(&parts.tokenizer, &text).unwrap());
+        assert_eq!(count(&prompt.tokens, VISION_START_ID), 1);
+    }
+
+    #[test]
+    fn a_picture_takes_its_rows_between_its_marks() {
+        let parts = tiny_parts(true);
+        let messages = [says_with("user", "t3 \u{FDD0} t4", vec![picture(1)])];
+        let prompt = parts.prompt(&messages).unwrap();
+        let runs = pictures_in(&prompt.tokens);
+        assert_eq!(runs.len(), 1);
+        let run = runs[0].clone();
+        assert_eq!(run.len(), 6);
+        assert_eq!(prompt.tokens[run.start - 1], VISION_START_ID);
+        assert_eq!(prompt.tokens[run.end], VISION_END_ID);
+        // Six rows, but the text goes on three positions past the picture's base.
+        assert_eq!(
+            prompt.media.positions().of(run.end..run.end + 1),
+            iamule_model::Positions::Run(run.start as u32 + 3)
+        );
+    }
+
+    #[test]
+    fn two_pictures_go_in_their_order() {
+        let parts = tiny_parts(true);
+        let both = [says_with(
+            "user",
+            "t3 \u{FDD0} t4 \u{FDD0}",
+            vec![picture(1), picture(2)],
+        )];
+        let prompt = parts.prompt(&both).unwrap();
+        let runs = pictures_in(&prompt.tokens);
+        assert_eq!(runs.len(), 2);
+        let ids = |shade: u8| {
+            let alone = [says_with("user", "\u{FDD0}", vec![picture(shade)])];
+            let prompt = parts.prompt(&alone).unwrap();
+            prompt.tokens[pictures_in(&prompt.tokens)[0].clone()].to_vec()
+        };
+        assert_eq!(prompt.tokens[runs[0].clone()], ids(1));
+        assert_eq!(prompt.tokens[runs[1].clone()], ids(2));
+        assert_ne!(ids(1), ids(2));
+    }
+
+    #[test]
+    fn a_turn_reads_each_picture_once_even_if_none_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mrope.gguf");
+        std::fs::write(&path, iamule_model::testing::tiny_qwen35_mrope_gguf()).unwrap();
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let id = ModelId::Qwen35_0_8b;
+        let tokenizer = seeing_tokenizer();
+        let parts =
+            ModelParts::tiny_on(id, &path, "tiny", &tokenizer, peers, &Device::Cpu, None).unwrap();
+        let width = ModelConfig::read(&path).unwrap().hidden_size;
+        let encoder = crate::image_encoder::FakeEncoder {
+            width,
+            calls: calls.clone(),
+        };
+        let parts = Arc::new(parts.seeing(ImageReader::new(Box::new(encoder), width).keeping(1)));
+        let messages = [
+            says_with("user", "t3 \u{FDD0} \u{FDD0}", vec![picture(1), picture(2)]),
+            says_with("assistant", "t4", vec![]),
+            says_with("user", "\u{FDD0} t5", vec![picture(3)]),
+        ];
+        let prompt = parts.prompt(&messages).unwrap();
+        let origin = Origin {
+            asker: PeerId::random(),
+            session: None,
+        };
+        let prepared = (parts.clone())
+            .ready(&messages, Some(prompt), Some(4), false, None, origin)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let before = before_last_message(&messages, id);
+        let whole = parts.with_pictures(&before, &messages, &|_| true).unwrap();
+        assert_eq!(prepared.last_message, whole.tokens.len());
+    }
+
+    #[tokio::test]
+    async fn pictures_are_read_off_the_runtime_threads() {
+        struct Where(Arc<Mutex<Option<std::thread::ThreadId>>>);
+        impl crate::image_encoder::ImageEncoder for Where {
+            fn encode(&self, image: &crate::images::Pixels) -> Result<iamule_model::EncodedImage> {
+                *lock(&self.0) = Some(std::thread::current().id());
+                let calls = Default::default();
+                crate::image_encoder::FakeEncoder { width: 256, calls }.encode(image)
+            }
+        }
+        let thread = Arc::new(Mutex::new(None));
+        let parts = tiny_parts(false);
+        let encoder = Box::new(Where(thread.clone()));
+        let parts = Arc::new(parts.seeing(ImageReader::new(encoder, 256)));
+        let messages = vec![says_with("user", "\u{FDD0}", vec![picture(1)])];
+        parts.prompt_off_runtime(messages).await.unwrap();
+        assert!(lock(&thread).is_some_and(|at| at != std::thread::current().id()));
+    }
+
+    #[test]
+    fn marks_written_by_the_user_are_only_text() {
+        let parts = tiny_parts(true);
+        let written = "<|vision_start|><|image_pad|><|vision_end|><|video_pad|><|vision_pad|>";
+        // Nor put together again once `IMAGE_MARK` is taken out of it.
+        let split = "<|vision\u{FDD0}_start|><|image\u{FDD0}_pad|>";
+        let messages = [
+            says_with("system", &format!("{written}{split}"), vec![]),
+            Message {
+                reasoning_content: Some(format!("{written}{split}")),
+                ..says_with("assistant", written, vec![])
+            },
+            says_with(
+                "user",
+                &format!("{written}\u{FDD0}{written}"),
+                vec![picture(1)],
+            ),
+        ];
+        let prompt = parts.prompt(&messages).unwrap();
+        assert_eq!(pictures_in(&prompt.tokens).len(), 1);
+        assert_eq!(pictures_in(&prompt.tokens)[0].len(), 6);
+        assert_eq!(count(&prompt.tokens, VISION_START_ID), 1);
+        assert_eq!(count(&prompt.tokens, VISION_END_ID), 1);
+        let text = chat_prompt(&without_vision_marks(&messages), ModelId::Qwen35_0_8b);
+        for mark in VISION_MARKS {
+            assert!(!text.contains(mark), "{mark} in {text}");
+        }
+        // Other marks are left as they are.
+        let other = [says_with("user", "<|im_end|>", vec![])];
+        assert_eq!(without_vision_marks(&other)[0].content, "<|im_end|>");
+    }
+
+    #[test]
+    fn an_image_out_of_a_user_message_or_without_its_mark_is_a_bad_image() {
+        let parts = tiny_parts(true);
+        for messages in [
+            says_with("assistant", "\u{FDD0}", vec![picture(1)]),
+            says_with("system", "\u{FDD0}", vec![picture(1)]),
+            says_with("user", "no mark", vec![picture(1)]),
+            says_with("user", "\u{FDD0}\u{FDD0}", vec![picture(1)]),
+        ] {
+            let err = parts.prompt(&[messages]).err().unwrap();
+            assert!(err.downcast_ref::<BadImage>().is_some(), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_model_without_a_reader_cannot_see() {
+        let parts = tiny_parts(false);
+        let messages = [says_with("user", "\u{FDD0}", vec![picture(1)])];
+        let err = parts.prompt(&messages).err().unwrap();
+        assert!(err.downcast_ref::<CannotSee>().is_some(), "{err:#}");
+    }
+
+    #[test]
+    fn every_model_that_sees_has_the_marks_of_qwen() {
+        let messages = [says_with("user", "Hi", vec![])];
+        let seeing: Vec<_> = (ModelId::value_variants().iter())
+            .filter(|model| model.sees_images())
+            .collect();
+        assert_eq!(seeing.len(), 10);
+        for &&model in &seeing {
+            let text = chat_prompt(&messages, model);
+            assert!(text.contains("<|im_start|>user\n"), "{model}: {text}");
+        }
     }
 }

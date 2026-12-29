@@ -11,32 +11,41 @@ mod experts;
 mod gateway;
 mod holdings;
 mod identity;
+mod lan;
+mod lan_only;
 mod ledger;
+mod limits;
 mod links;
 mod nat;
+mod online;
 mod pieces;
 mod protocol;
 mod receipt;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use futures::StreamExt;
-use libp2p::core::transport::ListenerId;
-use libp2p::core::{ConnectedPoint, Endpoint};
-use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::core::muxing::StreamMuxerBox;
+use libp2p::core::transport::{ListenerId, Transport as _};
+use libp2p::core::{ConnectedPoint, Endpoint, upgrade};
+use libp2p::request_response::{
+    self, InboundRequestId, OutboundRequestId, ProtocolSupport, ResponseChannel,
+};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent, behaviour::toggle::Toggle};
 use libp2p::{
-    StreamProtocol, Swarm, autonat, connection_limits, dcutr, identify, kad, mdns, noise, ping,
-    relay, tcp, upnp, yamux,
+    StreamProtocol, Swarm, autonat, connection_limits, dcutr, dns, identify, kad, mdns, noise,
+    ping, quic, relay, tcp, upnp, yamux,
 };
 use links::{Closed, DirectOnly, Links, Opened};
 use tokio::sync::{mpsc, oneshot};
 
 pub use chat::{
     CHAT_PROTOCOL, ChatChunk, ChatErrorKind, ChatMessage, ChatReply, ChatRequest, FinishReason,
+    IMAGE_MARK, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BYTES,
 };
 pub use experts::{EXPERTS_PROTOCOL, ExpertRequest, ExpertResponse};
 pub use gateway::{
@@ -52,13 +61,15 @@ pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
 pub use nat::{AminoState, Reachability, UpnpFailure};
+pub use online::Offline;
 pub use pieces::{
     MAX_PIECE_CHUNK, PIECE_NOT_STORED, PIECES_BUSY, PIECES_PROTOCOL, PieceRequest, PieceResponse,
     is_pieces_busy,
 };
 pub use protocol::{
-    Activations, CACHE_LOST, NO_ROOM_MEMORY, NO_ROOM_QUOTA, STAGE_PROTOCOL, StageFailed,
-    StageRequest, StageResponse, is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
+    Activations, CACHE_LOST, MAX_GRID_ROWS, MAX_MESSAGE_BYTES, NO_ROOM_MEMORY, NO_ROOM_QUOTA,
+    STAGE_PROTOCOL, StageFailed, StagePositions, StageRequest, StageResponse, is_cache_lost,
+    is_no_room_memory, is_no_room_quota, limit_frame_memory, node_said,
 };
 pub use receipt::{Kind, RECEIPT_PROTOCOL, Receipt};
 
@@ -68,10 +79,10 @@ pub use receipt::{Kind, RECEIPT_PROTOCOL, Receipt};
 /// that its nodes should not be mixed with the previous one's. Nodes of
 /// different network versions do not take each other for IAMule peers; nodes of
 /// different app versions on the same network do.
-pub const NETWORK_VERSION: &str = "0.12.2";
+pub const NETWORK_VERSION: &str = "0.13.0";
 /// Protocol version announced over identify: `NETWORK_VERSION` as identify
 /// carries it. A node announcing another one is not an IAMule peer.
-pub const PROTOCOL_VERSION: &str = "/iamule/0.12.2";
+pub const PROTOCOL_VERSION: &str = "/iamule/0.13.0";
 /// Identify's agent version: it only tells a peer this is an IAMule node.
 const AGENT: &str = concat!("iamule/", env!("CARGO_PKG_VERSION"));
 
@@ -81,6 +92,12 @@ const DHT_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/kad/0.1.0");
 /// How often a disconnected bootstrap peer is dialed again, and the other
 /// nodes are asked who else they know.
 const REDIAL_EVERY: Duration = Duration::from_secs(30);
+/// Asked once per token and node, so their data goes along with the protocol
+/// they propose instead of a round trip later. The same on the wire: nodes of
+/// any version understand it. Never one that only sends: it would lose the
+/// message (see `Config::with_lazy_protocols` in vendor/libp2p-swarm).
+static LAZY_PROTOCOLS: &[StreamProtocol] = &[STAGE_PROTOCOL, EXPERTS_PROTOCOL];
+
 /// A connection nothing uses is closed after this long: those to IPFS nodes
 /// soon after a query, so as not to load them. Those between IAMule nodes stay
 /// up, kept busy by `KEEPALIVE`.
@@ -99,10 +116,18 @@ const MAX_CONNECTIONS_PER_PEER: u32 = 3;
 const MAX_STAGE_STREAMS: usize = 16;
 /// Piece requests under way on one connection: a node serves two at once.
 const MAX_PIECES_STREAMS: usize = 8;
+/// Piece requests answered at once: what a response holds stays in memory until
+/// the peer has read it, or the request times out. A node asks one at a time for
+/// each model it fetches.
+const MAX_PIECES_IN_HAND: usize = 16;
+const MAX_PIECES_IN_HAND_PER_PEER: usize = 4;
 /// Holdings messages under way on one connection: sent one at a time.
 const MAX_HOLDINGS_STREAMS: usize = 4;
 /// Calls of the clients on this PC under way through the gateway.
 const MAX_GATEWAY_STREAMS: usize = 32;
+/// Addresses taken of what one node announces, as many as an honest one does
+/// (`identify` says them in no order): anyone may announce hundreds.
+const MAX_DIAL_ADDRS: usize = 20;
 /// Peers whose direct addresses are kept to redial them (`direct_addrs`).
 const MAX_REMEMBERED_PEERS: usize = 1024;
 /// Connections being set up from outside at once: handshakes cost CPU, and a
@@ -127,6 +152,8 @@ const CHAT_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
 /// How often peers waiting for a punch are checked against `PUNCH_WAIT`.
 const PUNCH_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// How often a node looks whether its PC still has a network and internet.
+const ONLINE_CHECK_EVERY: Duration = Duration::from_secs(10);
 /// How often a client asks the node on its PC which nodes it sees. It also
 /// keeps the connection between the two from going idle.
 const GATEWAY_POLL: Duration = Duration::from_secs(2);
@@ -136,7 +163,8 @@ const GATEWAY_ONLY_HERE: &str = "the gateway only serves this machine";
 pub struct NodeConfig {
     /// Addresses to listen on, e.g. `/ip4/0.0.0.0/udp/0/quic-v1`.
     pub listen: Vec<Multiaddr>,
-    /// Peers dialed at startup.
+    /// Peers dialed at startup, and again while they are away if named by id or,
+    /// for a client, on this PC (`Gateway::Use`).
     pub bootstrap: Vec<Multiaddr>,
     /// Discover peers on the local network with mDNS.
     pub mdns: bool,
@@ -164,6 +192,10 @@ pub struct NodeConfig {
     /// dialed once at startup, never again. One that cannot be reached only
     /// fails its own dial.
     pub remembered: Vec<Multiaddr>,
+    /// `Some`: the node talks only to the local network (loopback and private
+    /// addresses, and what mDNS finds there) and to the hosts of these
+    /// addresses, which its owner wrote; it neither dials nor accepts others.
+    pub lan_only: Option<Vec<Multiaddr>>,
     /// About how many requests a lookup in Amino may send. `None`: the one
     /// in `IAMULE_AMINO_BUDGET`, or 60 (`amino::budget`). For tests.
     #[doc(hidden)]
@@ -209,6 +241,7 @@ impl Default for NodeConfig {
             gateway: Gateway::Off,
             external: Vec::new(),
             remembered: Vec::new(),
+            lan_only: None,
             amino_budget: None,
             ledger: Ledger::default(),
             piece_ledger: Ledger::default(),
@@ -284,13 +317,22 @@ pub enum NetEvent {
     /// `reply.closed()` resolves, once the peer stops waiting: stop then.
     ChatRequest {
         peer: PeerId,
+        /// The client runs on this PC: this node accepted its connection from it.
+        own: bool,
         request: ChatRequest,
         reply: mpsc::Sender<ChatChunk>,
     },
     /// How others can reach this node, emitted whenever it changes.
     Reachability(Reachability),
+    /// This PC lost its network or its internet, or has it back (`None`):
+    /// emitted whenever that changes, by a node on the public network that had
+    /// reached one outside its local network.
+    Offline(Option<Offline>),
     /// How a peer reached through a relay ended up: punched through to a
-    /// direct connection, or left with the relayed one only.
+    /// direct connection, or left with the relayed one only. A node using the
+    /// gateway also says `RelayOnly` of a node it sees there and could not
+    /// reach itself: until `PeerConnected` comes again, nothing but stage calls
+    /// goes to it.
     Link {
         peer: PeerId,
         link: Link,
@@ -329,6 +371,25 @@ fn is_the_work(rows: u32, cols: Option<u32>, answer: &Activations) -> bool {
         && answer.data.len() as u64 == u64::from(rows) * u64::from(answer.cols)
         && answer.data.iter().all(|x| x.is_finite())
 }
+
+/// The stream to a node could not be opened (a connection that had died, say): nothing
+/// of the request was sent, so it can be sent again.
+#[derive(Debug)]
+pub struct NotSent(String);
+
+impl NotSent {
+    pub fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotSent {}
 
 /// Cheap to clone; the node stops when every handle and the event receiver are gone.
 #[derive(Clone)]
@@ -434,7 +495,7 @@ impl NodeHandle {
         let stream = tokio::time::timeout(CHAT_OPEN_TIMEOUT, open)
             .await
             .map_err(|_| anyhow!("no stream to {peer} after {CHAT_OPEN_TIMEOUT:?}"))?
-            .map_err(|e| anyhow!("cannot ask {peer}: {e}"))?;
+            .map_err(|e| NotSent(format!("cannot ask {peer}: {e}")))?;
         ChatReply::ask(peer, stream, &request).await
     }
 
@@ -536,7 +597,7 @@ mod behaviour {
     #[derive(NetworkBehaviour)]
     pub(super) struct Behaviour {
         /// First, so a connection it denies reaches no other behaviour.
-        pub(super) limits: connection_limits::Behaviour,
+        pub(super) limits: limits::Limits,
         pub(super) identify: nat::Identify,
         pub(super) ping: ping::Behaviour,
         pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
@@ -563,23 +624,43 @@ use behaviour::{Behaviour, BehaviourEvent};
 pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<NetEvent>)> {
     let keypair = config.keypair.unwrap_or_else(Keypair::generate_ed25519);
     let amino_budget = amino::budget(config.amino_budget);
+    let reach = lan_only::Reach::new(config.lan_only.as_deref());
     if !config.amino.is_empty() && amino_budget != amino::QUERY_BUDGET {
         tracing::info!(
             amino_budget,
             "Amino: lookups cut short at this many requests"
         );
     }
+    // Put together by hand, as the builder's own step would add it outside
+    // `Guarded`, where circuit addresses would not be seen.
+    let (relay_transport, relay_client) = relay::client::new(keypair.public().to_peer_id());
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair.clone())
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_dns()?
-        .with_relay_client(noise::Config::new, yamux::Config::default)?
-        .with_behaviour(|key, relay_client| {
+        // Relay, TCP, QUIC and DNS as the builder's own steps make them, put
+        // together by hand so that `Guarded` sees every dial and every caller.
+        .with_other_transport(|key| {
+            let tcp = tcp::tokio::Transport::new(tcp::Config::default())
+                .upgrade(upgrade::Version::V1Lazy)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+            let quic = quic::tokio::Transport::new(quic::Config::new(key))
+                .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+            let direct = tcp.or_transport(quic).map(|either, _| either.into_inner());
+            let relayed = relay_transport
+                .upgrade(upgrade::Version::V1Lazy)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default())
+                .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+            let direct = dns::tokio::Transport::system(direct)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(lan_only::Guarded {
+                inner: relayed
+                    .or_transport(direct)
+                    .map(|either, _| either.into_inner()),
+                reach: reach.clone(),
+            })
+        })?
+        .with_behaviour(|key| {
             let peer_id = key.public().to_peer_id();
             let mdns = config
                 .mdns
@@ -590,7 +671,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 .nat
                 .then(|| relay::Behaviour::new(peer_id, relay::Config::default()));
             Ok(Behaviour {
-                limits: connection_limits::Behaviour::new(
+                limits: limits::Limits::new(
                     connection_limits::ConnectionLimits::default()
                         .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
                         .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
@@ -607,7 +688,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                     .nat
                     .then(|| autonat::v1::Behaviour::new(peer_id, nat::autonat_config()))
                     .into(),
-                upnp: config.upnp.then(upnp::tokio::Behaviour::default).into(),
+                upnp: config.upnp.then(searching_for_router).into(),
                 kad: {
                     let mut kad = kad::Behaviour::with_config(
                         peer_id,
@@ -675,7 +756,10 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 )),
             })
         })?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT))
+        .with_swarm_config(|cfg| {
+            cfg.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT)
+                .with_lazy_protocols(LAZY_PROTOCOLS)
+        })
         .build();
 
     for addr in config.listen {
@@ -707,7 +791,16 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
         .collect();
     // Bootstrap peers named by id are redialed whenever they are away.
     let mut redial: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
+    let mut own_node = Vec::new();
     for addr in config.bootstrap {
+        // Dialed at once, and again while it is away (`dial_own_node`).
+        if config.gateway == Gateway::Use
+            && nat::is_loopback(&addr)
+            && !addr.iter().any(|p| matches!(p, Protocol::P2p(_)))
+        {
+            own_node.push(addr);
+            continue;
+        }
         if let Some(Protocol::P2p(peer)) = addr.iter().last()
             && peer != *swarm.local_peer_id()
         {
@@ -760,7 +853,8 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
         chat,
         signer: signer.clone(),
     };
-    tokio::spawn(chat::accept(questions, events_tx.clone()));
+    let own = OwnClients::default();
+    tokio::spawn(chat::accept(questions, events_tx.clone(), own.clone()));
     tokio::spawn(receipt::accept(
         receipts,
         handle.peer_id,
@@ -783,6 +877,8 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             links: Links::default(),
             dialed: HashMap::new(),
             redial,
+            own_node,
+            own_dials: HashSet::new(),
             reachability: Reachability::default(),
             nat: config.nat,
             relay_candidates: HashMap::new(),
@@ -803,15 +899,44 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             gateway: config.gateway,
             signer,
             loopback: HashMap::new(),
+            own,
+            pieces_in_hand: HashMap::new(),
             pending_gateway: HashMap::new(),
             gateway_peer: None,
             polling: None,
             via_gateway: HashMap::new(),
             pending_via_gateway: HashMap::new(),
+            unreached: links::Unreached::default(),
+            outside: HashMap::new(),
+            watch: online::Watch::default(),
+            told_offline: None,
         }
         .run(commands_rx, respond_rx),
     );
     Ok((handle, events_rx))
+}
+
+/// The UPnP behaviour, asking the router of each local network first. The system
+/// is asked for them off the startup path, before each search: it may take
+/// seconds to answer.
+fn searching_for_router() -> upnp::tokio::Behaviour {
+    let logged = std::sync::Mutex::new(None);
+    upnp::tokio::Behaviour::searching(move || {
+        let lans = lan::find();
+        let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.as_ref() != Some(&lans) {
+            if lans.is_empty() {
+                tracing::info!(
+                    "UPnP: no router known on the local network; searching by multicast"
+                );
+            }
+            for (local, router) in &lans {
+                tracing::info!("UPnP: asking the router at {router} from {local}");
+            }
+            *logged = Some(lans.clone());
+        }
+        lans
+    })
 }
 
 /// An IAMule node of this network's version. One of another version may share
@@ -846,12 +971,34 @@ fn is_loopback(addr: &Multiaddr) -> bool {
 /// with a loopback address at the other end. Nobody elsewhere can open a
 /// connection from a loopback address.
 fn from_this_machine(endpoint: &libp2p::core::ConnectedPoint) -> bool {
-    !endpoint.is_relayed()
-        && match endpoint.get_remote_address().iter().next() {
-            Some(Protocol::Ip4(ip)) => ip.is_loopback(),
-            Some(Protocol::Ip6(ip)) => ip.is_loopback(),
-            _ => false,
+    let remote = endpoint.get_remote_address();
+    !endpoint.is_relayed() && lan_only::one_host(remote) && nat::is_loopback(remote)
+}
+
+/// The connections this node accepted from processes on this PC: its owner's.
+/// One it dialed does not count, however local the address looks: somebody
+/// told it that address.
+#[derive(Clone, Default)]
+pub(crate) struct OwnClients(Arc<Mutex<HashMap<ConnectionId, PeerId>>>);
+
+impl OwnClients {
+    fn opened(&self, connection: ConnectionId, peer: PeerId, endpoint: &ConnectedPoint) {
+        if endpoint.is_listener() && from_this_machine(endpoint) {
+            self.lock().insert(connection, peer);
         }
+    }
+
+    fn closed(&self, connection: ConnectionId) {
+        self.lock().remove(&connection);
+    }
+
+    pub(crate) fn contains(&self, peer: &PeerId) -> bool {
+        self.lock().values().any(|p| p == peer)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ConnectionId, PeerId>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What identify and the holdings protocol have told this node about a peer.
@@ -910,6 +1057,10 @@ struct EventLoop {
     dialed: HashMap<ConnectionId, (PeerId, Multiaddr)>,
     /// Bootstrap peers and their addresses, dialed again while disconnected.
     redial: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Using: where the node on this PC listens, given without its name.
+    own_node: Vec<Multiaddr>,
+    /// The dials of `own_node` on their way.
+    own_dials: HashSet<ConnectionId>,
     /// How others can reach this node, as last emitted.
     reachability: Reachability,
     /// Whether this node reserves slots on relays and punches (`NodeConfig::nat`).
@@ -953,9 +1104,13 @@ struct EventLoop {
     /// Whether this node serves the gateway, uses one, or neither.
     gateway: Gateway,
     /// The connections that come from this machine ([`from_this_machine`]),
-    /// and to which peer. The gateway is served to a peer while it holds one
-    /// of them, and a client takes a gateway only from one.
+    /// and to which peer. A client takes a gateway only from one; the
+    /// gateway is served by `own` alone.
     loopback: HashMap<ConnectionId, PeerId>,
+    /// Those of them this node accepted.
+    own: OwnClients,
+    /// The piece requests being answered: each holds its bytes until written.
+    pieces_in_hand: HashMap<InboundRequestId, PeerId>,
     /// Serving the gateway: stage requests sent for a client, and where to
     /// send their answers.
     pending_gateway: HashMap<OutboundRequestId, Relayed>,
@@ -966,6 +1121,14 @@ struct EventLoop {
     polling: Option<OutboundRequestId>,
     /// The nodes the gateway has a direct connection to, as it last said.
     via_gateway: HashMap<PeerId, GatewayPeer>,
+    /// Those the consumer was told have no direct connection to this node.
+    unreached: links::Unreached,
+    /// The direct connections to addresses outside the local network.
+    outside: HashMap<ConnectionId, PeerId>,
+    /// Whether this PC still has its network and its internet, and what of it
+    /// the consumer was told.
+    watch: online::Watch,
+    told_offline: Option<Offline>,
     /// Stage requests sent through the gateway, and who waits for each.
     pending_via_gateway: HashMap<OutboundRequestId, oneshot::Sender<StageResponse>>,
     /// Its ledgers count what this node answers for its peers; it signs for
@@ -1009,7 +1172,8 @@ impl EventLoop {
         let mut amino_search = later(amino::SEARCH_EVERY);
         let mut amino_provide = later(amino::PROVIDE_EVERY);
         let mut provide_check = later(amino::PROVIDE_CHECK_EVERY);
-        let mut gateway_poll = later(GATEWAY_POLL);
+        let mut gateway_poll = tokio::time::interval(GATEWAY_POLL);
+        let mut online_check = later(ONLINE_CHECK_EVERY);
         while handles_alive || !self.events.is_closed() {
             tokio::select! {
                 _ = redial.tick() => {
@@ -1029,7 +1193,15 @@ impl EventLoop {
                 }
                 _ = amino_provide.tick() => self.provide_in_amino(),
                 _ = provide_check.tick(), if amino_on => self.provide_if_changed(),
-                _ = gateway_poll.tick() => self.poll_gateway(),
+                _ = gateway_poll.tick() => {
+                    self.dial_own_node();
+                    self.poll_gateway();
+                }
+                at = online_check.tick(), if amino_on => {
+                    if self.check_online() {
+                        last_search = at;
+                    }
+                }
                 event = self.swarm.select_next_some() => {
                     self.on_swarm_event(event);
                     self.on_own_addresses();
@@ -1043,6 +1215,52 @@ impl EventLoop {
         }
     }
 
+    /// Whether a node of IAMule outside the local network is connected.
+    fn has_outside_peer(&self) -> bool {
+        (self.outside.values()).any(|peer| self.announced.contains(peer))
+    }
+
+    /// Looks whether this PC still has its network and its internet, searching
+    /// the public network when only that can tell: `true` if it does.
+    fn check_online(&mut self) -> bool {
+        let search = self
+            .watch
+            .look(online::has_route(), self.has_outside_peer(), Instant::now());
+        if search {
+            self.search_amino();
+        }
+        self.tell_offline();
+        search
+    }
+
+    fn tell_offline(&mut self) {
+        if self.told_offline != self.watch.offline() {
+            self.told_offline = self.watch.offline();
+            self.emit(NetEvent::Offline(self.told_offline));
+        }
+    }
+
+    /// Using, and without a gateway: dials the node on this PC, whatever name it
+    /// has now, unless it is connected at that address.
+    fn dial_own_node(&mut self) {
+        if self.gateway_peer.is_some() || !self.own_dials.is_empty() {
+            return;
+        }
+        for addr in &self.own_node {
+            if self.dialed.values().any(|(_, at)| at == addr) {
+                continue;
+            }
+            let dial = DialOpts::unknown_peer_id().address(addr.clone()).build();
+            let id = dial.connection_id();
+            match self.swarm.dial(dial) {
+                Ok(()) => {
+                    self.own_dials.insert(id);
+                }
+                Err(e) => tracing::debug!(%addr, "dial of the node on this PC skipped: {e}"),
+            }
+        }
+    }
+
     fn redial_bootstrap(&mut self) {
         let bootstrap: Vec<(PeerId, Vec<Multiaddr>)> = self
             .redial
@@ -1050,7 +1268,26 @@ impl EventLoop {
             .map(|(peer, addrs)| (*peer, addrs.clone()))
             .collect();
         for (peer, addrs) in bootstrap {
-            self.dial_for_direct(peer, addrs, "redial");
+            // The node on this PC knows its owner only by a connection over
+            // loopback: any other direct one is not enough.
+            if self.gateway == Gateway::Use
+                && self.links.is_direct(&peer)
+                && !self.loopback.values().any(|p| *p == peer)
+            {
+                let here = addrs.into_iter().filter(nat::is_loopback).collect();
+                self.dial(peer, here, "dial of the node on this PC");
+            } else {
+                self.dial_for_direct(peer, addrs, "redial");
+            }
+        }
+        // Those the gateway sees and this node has not reached: maybe now.
+        let unreached = (self.via_gateway.keys())
+            .filter(|peer| !self.links.is_direct(peer))
+            .copied();
+        for peer in self.unreached.retries(unreached) {
+            if let Some(addrs) = self.direct_addrs.get(&peer).cloned() {
+                self.dial_unreached(peer, addrs);
+            }
         }
         self.find_peers();
     }
@@ -1066,6 +1303,11 @@ impl EventLoop {
         if self.swarm.is_connected(&peer) {
             addrs.retain(|a| !nat::is_circuit(a));
         }
+        self.dial(peer, addrs, what);
+    }
+
+    /// Dials `peer` at `addrs`, even if connected, unless a dial is on its way.
+    fn dial(&mut self, peer: PeerId, addrs: Vec<Multiaddr>, what: &str) {
         if addrs.is_empty() {
             return;
         }
@@ -1319,6 +1561,12 @@ impl EventLoop {
                 endpoint,
                 ..
             } => {
+                self.unreached.ended(connection_id);
+                self.own_dials.remove(&connection_id);
+                self.own.opened(connection_id, peer_id, &endpoint);
+                if nat::is_outside(endpoint.get_remote_address()) {
+                    self.outside.insert(connection_id, peer_id);
+                }
                 if from_this_machine(&endpoint) {
                     self.loopback.insert(connection_id, peer_id);
                 }
@@ -1371,6 +1619,8 @@ impl EventLoop {
                 ..
             } => {
                 self.dialed.remove(&connection_id);
+                self.outside.remove(&connection_id);
+                self.own.closed(connection_id);
                 if self.links.closed(peer_id, connection_id) == Closed::LastDirect {
                     self.peers.remove(&peer_id);
                     self.resent.remove(&peer_id);
@@ -1496,8 +1746,23 @@ impl EventLoop {
                 self.update_reachability(|r| r.confirmed.retain(|a| *a != address));
                 self.reserve_relays();
             }
-            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError {
+                connection_id,
+                peer_id,
+                error,
+            } => {
                 tracing::debug!(?peer_id, "outgoing connection failed: {error}");
+                self.own_dials.remove(&connection_id);
+                // Only its own dials of the addresses the gateway gave say that a
+                // node cannot be reached: anyone can make this one dial others,
+                // at addresses that do not answer.
+                if let Some(peer) = self.unreached.ended(connection_id)
+                    && self.via_gateway.contains_key(&peer)
+                    && !self.links.is_direct(&peer)
+                {
+                    // Without the error: it names every address, and is not shown.
+                    self.note_no_direct(peer, None);
+                }
             }
             other => tracing::trace!(?other, "swarm event"),
         }
@@ -1537,6 +1802,7 @@ impl EventLoop {
             .listen_addrs
             .iter()
             .filter(|a| !nat::is_circuit(a))
+            .take(MAX_DIAL_ADDRS)
             .cloned()
             .collect();
         for addr in &direct {
@@ -1583,7 +1849,8 @@ impl EventLoop {
         // consumer, unless it already is one through the gateway. Its first
         // round trip came before this, most likely.
         if self.announced.insert(peer_id) {
-            if !self.via_gateway.contains_key(&peer_id) {
+            // Again, if it was said to have no direct connection.
+            if self.unreached.clear(&peer_id) || !self.via_gateway.contains_key(&peer_id) {
                 self.emit(NetEvent::PeerConnected(peer_id));
             }
             if let Some(rtt) = self.peers.get(&peer_id).and_then(|s| s.rtt) {
@@ -1700,6 +1967,9 @@ impl EventLoop {
     /// `peer` has no connection left.
     fn peer_gone(&mut self, peer: PeerId) {
         self.identified.remove(&peer);
+        if !self.via_gateway.contains_key(&peer) {
+            self.unreached.clear(&peer);
+        }
         self.unverified_reservations.remove(&peer);
         self.waiting_punch.remove(&peer);
         self.relay_candidates.remove(&peer);
@@ -1814,7 +2084,10 @@ impl EventLoop {
                 error: Some(e.to_string()),
             },
         };
-        self.emit(NetEvent::Link { peer, link });
+        match link {
+            Link::RelayOnly { error } => self.note_no_direct(peer, error),
+            link => self.emit(NetEvent::Link { peer, link }),
+        }
     }
 
     /// Reports the IAMule peers left with only a relayed connection for
@@ -1829,10 +2102,7 @@ impl EventLoop {
         for peer in late {
             self.waiting_punch.remove(&peer);
             if self.identified.get(&peer) == Some(&true) && !self.links.is_direct(&peer) {
-                self.emit(NetEvent::Link {
-                    peer,
-                    link: Link::RelayOnly { error: None },
-                });
+                self.note_no_direct(peer, None);
             }
         }
     }
@@ -1851,12 +2121,20 @@ impl EventLoop {
                 })
             }
             upnp::Event::GatewayNotFound => {
-                tracing::info!("UPnP: no router answered");
+                let upnp = self.swarm.behaviour().upnp.as_ref();
+                match upnp.and_then(|u| u.search_error()) {
+                    Some(error) => tracing::info!("UPnP: no router answered ({error})"),
+                    None => tracing::info!("UPnP: no router answered"),
+                }
                 self.update_reachability(|r| r.upnp_failed = Some(UpnpFailure::NoRouter));
             }
             upnp::Event::NonRoutableGateway => {
                 tracing::info!("UPnP: the router is not on the internet itself");
                 self.update_reachability(|r| r.upnp_failed = Some(UpnpFailure::NotOnInternet));
+            }
+            upnp::Event::MappingFailed { local_addr, error } => {
+                tracing::info!("UPnP: the router refused to open {local_addr}: {error}");
+                self.update_reachability(|r| r.upnp_failed = Some(UpnpFailure::Refused));
             }
         }
     }
@@ -1923,12 +2201,23 @@ impl EventLoop {
                 connection_id,
                 message:
                     Message::Request {
-                        request, channel, ..
+                        request_id,
+                        request,
+                        channel,
                     },
             } => {
                 if self.through_relay(peer, connection_id, "piece request") {
                     return;
                 }
+                let theirs = self.pieces_in_hand.values().filter(|p| **p == peer);
+                if self.pieces_in_hand.len() >= MAX_PIECES_IN_HAND
+                    || theirs.count() >= MAX_PIECES_IN_HAND_PER_PEER
+                {
+                    let pieces = &mut self.swarm.behaviour_mut().pieces;
+                    let _ = pieces.send_response(channel, Err(PIECES_BUSY.into()));
+                    return;
+                }
+                self.pieces_in_hand.insert(request_id, peer);
                 let (reply, answer) = oneshot::channel();
                 self.emit(NetEvent::PieceRequest {
                     peer,
@@ -1962,10 +2251,18 @@ impl EventLoop {
                     let _ = reply.send(Err(error.to_string()));
                 }
             }
-            Event::InboundFailure { peer, error, .. } => {
+            Event::InboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                self.pieces_in_hand.remove(&request_id);
                 tracing::debug!(%peer, "inbound piece request failed: {error}");
             }
-            Event::ResponseSent { .. } => {}
+            Event::ResponseSent { request_id, .. } => {
+                self.pieces_in_hand.remove(&request_id);
+            }
         }
     }
 
@@ -2099,7 +2396,7 @@ impl EventLoop {
     /// Serving: a client asks something. Only a client on this machine is
     /// answered in earnest; otherwise this node would carry anybody's traffic
     /// from the internet. A client is on this machine while it holds a
-    /// direct connection from loopback: the handshake proves who is at the
+    /// direct connection this node accepted from loopback: the handshake proves who is at the
     /// other end of each connection, so that peer is a process on this PC,
     /// whichever of its connections a request takes (request-response
     /// spreads them over all).
@@ -2109,7 +2406,7 @@ impl EventLoop {
         request: GatewayRequest,
         channel: ResponseChannel<GatewayResponse>,
     ) {
-        let here = self.gateway == Gateway::Serve && self.loopback.values().any(|p| *p == client);
+        let here = self.gateway == Gateway::Serve && self.own.contains(&client);
         if !here {
             tracing::debug!(%client, "gateway request from another machine refused");
         }
@@ -2126,7 +2423,10 @@ impl EventLoop {
                 let refused = GatewayResponse::Stage(Err(GATEWAY_ONLY_HERE.into()));
                 self.respond_gateway(channel, refused);
             }
-            GatewayRequest::Stage { peer, request } => {
+            GatewayRequest::Stage { peer, mut request } => {
+                // The node asked learns who the gateway is, not which of the
+                // processes on this PC asked it.
+                request.asker = *self.swarm.local_peer_id();
                 let (rows, units) = (request.hidden.rows, layer_tokens(&request));
                 let over = (rows == 0).then(|| (request.model.clone(), request.session));
                 match self.send_stage(peer, request) {
@@ -2176,15 +2476,78 @@ impl EventLoop {
             .collect();
         let before = std::mem::replace(&mut self.via_gateway, fresh);
         for peer in before.keys() {
-            if !self.via_gateway.contains_key(peer) && !self.announced.contains(peer) {
-                self.emit(NetEvent::PeerDisconnected(*peer));
+            if !self.via_gateway.contains_key(peer) {
+                self.unreached.clear(peer);
+                if !self.announced.contains(peer) {
+                    self.emit(NetEvent::PeerDisconnected(*peer));
+                }
             }
         }
+        let mut unseen = Vec::new();
         for seen in self.via_gateway.values() {
             if !self.announced.contains(&seen.peer) {
                 self.report_via_gateway(seen, before.get(&seen.peer), true);
+                if before.get(&seen.peer).is_none_or(|b| b.addrs != seen.addrs) {
+                    unseen.push((seen.peer, seen.addrs.clone()));
+                }
             }
         }
+        for (peer, addrs) in unseen {
+            self.try_direct(peer, addrs);
+        }
+    }
+
+    /// Using: a node seen through the gateway, never identified here, gets a
+    /// dial of its own, so the consumer knows whether it can be asked anything
+    /// but stage calls, and [`Self::reach`] has where to reach it.
+    fn try_direct(&mut self, peer: PeerId, mut addrs: Vec<Multiaddr>) {
+        if self.links.is_direct(&peer) {
+            return;
+        }
+        addrs.retain(|a| !nat::is_circuit(a));
+        addrs.truncate(MAX_DIAL_ADDRS);
+        if addrs.is_empty() {
+            self.note_no_direct(peer, None);
+            return;
+        }
+        if self.direct_addrs.len() < MAX_REMEMBERED_PEERS || self.direct_addrs.contains_key(&peer) {
+            self.direct_addrs.insert(peer, addrs.clone());
+        }
+        // One that failed waits for its next retry, or changing its addresses all
+        // the time would have it dialed all the time.
+        if self.unreached.contains(&peer) {
+            return;
+        }
+        self.dial_unreached(peer, addrs);
+    }
+
+    /// Using: dials a node seen through the gateway to learn whether it can be
+    /// reached, whatever other dial of it is under way.
+    fn dial_unreached(&mut self, peer: PeerId, addrs: Vec<Multiaddr>) {
+        if !self.unreached.may_dial(&peer) {
+            return;
+        }
+        let dial = DialOpts::peer_id(peer)
+            .condition(PeerCondition::Always)
+            .addresses(addrs)
+            .build();
+        let id = dial.connection_id();
+        match self.swarm.dial(dial) {
+            Ok(()) => self.unreached.dialing(id, peer),
+            Err(e) => {
+                tracing::debug!(%peer, "dial of a node seen through the gateway: {e}");
+                self.note_no_direct(peer, None);
+            }
+        }
+    }
+
+    /// Tells the consumer that `peer` has no direct connection to this node.
+    fn note_no_direct(&mut self, peer: PeerId, error: Option<String>) {
+        self.unreached.failed(peer);
+        self.emit(NetEvent::Link {
+            peer,
+            link: Link::RelayOnly { error },
+        });
     }
 
     /// Tells the consumer what changed of a node seen through the gateway
@@ -2193,6 +2556,13 @@ impl EventLoop {
     fn report_via_gateway(&self, seen: &GatewayPeer, before: Option<&GatewayPeer>, connect: bool) {
         if before.is_none() && connect {
             self.emit(NetEvent::PeerConnected(seen.peer));
+            // Known already not to be reachable: that stands.
+            if self.unreached.contains(&seen.peer) {
+                self.emit(NetEvent::Link {
+                    peer: seen.peer,
+                    link: Link::RelayOnly { error: None },
+                });
+            }
         }
         if before.is_none_or(|b| b.holdings != seen.holdings || b.addrs != seen.addrs) {
             self.emit(NetEvent::PeerInfo {
@@ -2216,6 +2586,7 @@ impl EventLoop {
         tracing::debug!(gateway = ?self.gateway_peer, "the gateway is gone");
         self.gateway_peer = None;
         self.polling = None;
+        self.unreached.forget_failures();
         for (peer, _) in std::mem::take(&mut self.via_gateway) {
             if !self.announced.contains(&peer) {
                 self.emit(NetEvent::PeerDisconnected(peer));
@@ -2300,6 +2671,9 @@ impl EventLoop {
             for (peer, addr) in entry {
                 amino.add_address(&peer, addr);
             }
+        }
+        if !self.watch.start() {
+            return;
         }
         let query = amino.get_providers(amino::rendezvous_key());
         tracing::debug!(?query, "Amino: looking for IAMule nodes");
@@ -2402,6 +2776,15 @@ impl EventLoop {
                 duration = ?stats.duration(),
                 "Amino query done"
             );
+        }
+        if search_ended {
+            self.watch.searched(
+                stats.num_successes() > 0,
+                online::has_route(),
+                self.has_outside_peer(),
+                Instant::now(),
+            );
+            self.tell_offline();
         }
         if step.last {
             let cut = self
@@ -2545,12 +2928,12 @@ mod tests {
     #[test]
     fn nodes_of_another_network_are_told_apart() {
         assert_eq!(
-            other_network("iamule/0.13.0", "/iamule/0.13.0"),
-            Some("0.13.0")
+            other_network("iamule/99.0.0", "/iamule/99.0.0"),
+            Some("99.0.0")
         );
         assert_eq!(other_network("iamule/0.12.0", PROTOCOL_VERSION), None);
-        assert_eq!(other_network("kubo/0.30", "/iamule/0.13.0"), None);
-        assert_eq!(other_network("iamule/0.13.0", "ipfs/0.1.0"), None);
+        assert_eq!(other_network("kubo/0.30", "/iamule/99.0.0"), None);
+        assert_eq!(other_network("iamule/99.0.0", "ipfs/0.1.0"), None);
     }
 
     #[test]
@@ -2568,5 +2951,54 @@ mod tests {
         let mut state = PeerState::default();
         assert!(state.accept(0, holds(0..4)));
         assert_eq!(state.holdings, holds(0..4));
+    }
+
+    #[test]
+    fn only_an_address_of_one_loopback_machine_is_this_machine() {
+        let dialer = |address: &str| ConnectedPoint::Dialer {
+            address: address.parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        assert!(from_this_machine(&dialer("/ip4/127.0.0.1/tcp/1")));
+        assert!(!from_this_machine(&dialer(
+            "/ip4/127.0.0.1/ip4/192.0.2.1/tcp/1"
+        )));
+    }
+
+    /// Only a connection this node accepted can be the owner's: an address this
+    /// node dialed is one somebody told it.
+    #[test]
+    fn the_owner_is_known_by_the_connections_accepted_from_this_machine() {
+        let dialer = |address: &str| ConnectedPoint::Dialer {
+            address: address.parse().unwrap(),
+            role_override: Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        let listener = |from: &str| ConnectedPoint::Listener {
+            local_addr: "/ip4/127.0.0.1/tcp/4664".parse().unwrap(),
+            send_back_addr: from.parse().unwrap(),
+        };
+        let owner = OwnClients::default();
+        let peer = PeerId::random();
+        owner.opened(
+            ConnectionId::new_unchecked(1),
+            peer,
+            &dialer("/ip4/127.0.0.1/tcp/1"),
+        );
+        owner.opened(
+            ConnectionId::new_unchecked(2),
+            peer,
+            &listener("/ip4/192.168.1.5/tcp/1"),
+        );
+        assert!(!owner.contains(&peer));
+        owner.opened(
+            ConnectionId::new_unchecked(3),
+            peer,
+            &listener("/ip4/127.0.0.1/tcp/1"),
+        );
+        assert!(owner.contains(&peer));
+        owner.closed(ConnectionId::new_unchecked(3));
+        assert!(!owner.contains(&peer));
     }
 }

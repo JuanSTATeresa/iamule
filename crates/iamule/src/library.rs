@@ -62,13 +62,19 @@ pub fn current_folder_line() -> String {
 /// The folder line, a header and one row per catalogue entry, the same rows the app
 /// shows: id, name, size, memory it asks, where it runs and its state on disk.
 pub fn listing(dir: &ModelsDir, free: Option<u64>) -> String {
+    listing_of(&ui_status::offline_status(), dir, free)
+}
+
+/// [`listing`] with this PC as `status` read it: whether a model needs the network
+/// depends on the RAM free then.
+fn listing_of(status: &ui_status::Status, dir: &ModelsDir, free: Option<u64>) -> String {
     let mut out = folder_line(dir, free);
     let _ = writeln!(
         out,
         "  {:<30} {:<38} {:>10} {:>10}  {:<17}  STATE",
         "ID", "NAME", "SIZE", "MEMORY", "RUNS"
     );
-    for view in ui_status::model_views_at(&ui_status::offline_status(), "", &dir.folders) {
+    for view in ui_status::model_views_at(status, "", &dir.folders) {
         let runs = if view.needs_network {
             "needs the network"
         } else {
@@ -476,12 +482,9 @@ mod tests {
     fn the_listing_shows_the_catalogue_columns_of_every_row() {
         let root = tempfile::tempdir().unwrap();
         let dir = ModelsDir::new(vec![root.path().to_path_buf()], DirSource::Default);
-        let text = listing(&dir, None);
-        let views = ui_status::model_views_at(
-            &ui_status::offline_status(),
-            "",
-            &[root.path().to_path_buf()],
-        );
+        let status = ui_status::offline_status();
+        let text = listing_of(&status, &dir, None);
+        let views = ui_status::model_views_at(&status, "", &[root.path().to_path_buf()]);
         assert_eq!(text.lines().count(), views.len() + 2); // folder line + header
         for view in &views {
             let row = text

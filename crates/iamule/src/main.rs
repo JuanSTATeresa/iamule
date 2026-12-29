@@ -7,6 +7,7 @@ mod agents;
 mod api;
 mod ask;
 mod asker;
+mod audio;
 mod audit;
 mod auto;
 mod backends;
@@ -24,9 +25,13 @@ mod coordinate;
 mod cuda_libs;
 mod cuda_offer;
 mod draft_vocab;
+mod drain;
 mod engine;
 mod fixed;
 mod follow;
+mod image_clean;
+mod image_encoder;
+mod images;
 mod ladder;
 mod launch;
 mod library;
@@ -34,16 +39,24 @@ mod llama;
 mod local_gguf;
 mod local_import;
 mod manifest;
+mod measure;
 mod memory;
 mod models;
 mod models_dir;
 mod node;
+#[allow(dead_code)] // Some of what it tells about a page only its tests use.
+mod ocr;
+mod outward;
+mod pdf_images;
 mod peers;
 mod pieces;
 mod plan;
 mod power;
+mod preference;
+mod read_media;
 mod remembered;
 mod remote;
+mod review;
 mod router;
 mod selftest;
 // The wizard of `install.sh`; also built by the tests on Windows, where they are run.
@@ -54,6 +67,7 @@ mod store;
 #[cfg(test)]
 mod testserver;
 mod tools;
+mod transcribe;
 mod transfers;
 mod ui;
 mod ui_network;
@@ -65,11 +79,14 @@ mod update;
     not(feature = "cuda")
 ))]
 mod variant;
+mod video;
+mod vision;
 mod whole;
 
+use drain::DRAIN_PATIENCE;
 use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +98,8 @@ use iamule_net::{Gateway, Holdings, Keypair, Ledger, Multiaddr, NetEvent, NodeCo
 use tracing::{info, warn};
 
 use crate::fixed::Weights;
-use crate::ladder::Ladder;
+use crate::ladder::{Ceiling, Ladder};
+use crate::local_gguf::Shelf;
 use crate::manifest::Manifest;
 use crate::models::ModelId;
 use crate::node::Held;
@@ -167,6 +185,9 @@ enum Command {
     /// Check, download or remove llama.cpp's CUDA libraries, for the desktop app.
     #[command(hide = true)]
     CudaLibs(cuda_offer::CudaLibsArgs),
+    /// Read a picture, a recording or a video for the desktop app, as JSON lines.
+    #[command(hide = true)]
+    ReadMedia(read_media::ReadMediaArgs),
 }
 
 /// Port a node listens on unless told otherwise, so its address is stable.
@@ -275,15 +296,24 @@ impl NetArgs {
         self.bootstrap_from(peers_files())
     }
 
+    /// Without internet, the node talks only to the local network and to
+    /// `written`, the peers the owner listed.
+    fn lan_only(&self, written: Vec<Multiaddr>) -> Option<Vec<Multiaddr>> {
+        self.no_internet.then_some(written)
+    }
+
     /// A short-lived node for one command: a fresh identity and random ports,
     /// so it can run next to (and reach) the node already on this machine.
     fn client_config(&self) -> Result<NodeConfig> {
         let mut bootstrap = self.bootstrap()?;
+        // Only what the owner wrote: not what the node on this PC knows of.
+        let lan_only = self.lan_only(bootstrap.clone());
         bootstrap.push(format!("/ip4/127.0.0.1/udp/{}/quic-v1", self.p2p_port).parse()?);
         // Whoever this machine's node is connected to is worth reaching too.
         bootstrap.extend(peers::known_peers(&self.status_file()?));
         Ok(NodeConfig {
             bootstrap,
+            lan_only,
             mdns: !self.no_mdns,
             // Gone in a minute: not worth telling other nodes about.
             dht_server: false,
@@ -310,8 +340,10 @@ impl NetArgs {
         keypair: Option<Keypair>,
         remembered: Vec<Multiaddr>,
     ) -> Result<NodeConfig> {
+        let bootstrap = self.bootstrap()?;
         let mut config = NodeConfig {
-            bootstrap: self.bootstrap()?,
+            lan_only: self.lan_only(bootstrap.clone()),
+            bootstrap,
             mdns: !self.no_mdns,
             keypair,
             remembered,
@@ -344,22 +376,35 @@ fn port_is_free(port: u16) -> bool {
         && std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
-/// `peers.txt` next to the executable and in the working directory.
+/// `peers.txt` next to the executable, whether or not it exists. Not the one of the
+/// working directory: whoever filled that folder would widen what a local-only node
+/// talks to.
+fn peers_candidates() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let beside_exe = exe.and_then(|exe| exe.parent().map(|dir| dir.join("peers.txt")));
+    beside_exe.into_iter().collect()
+}
+
+/// The `peers.txt` to read, if there is one. Says once if the working directory has
+/// another, which is not read.
 fn peers_files() -> Vec<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from));
-    let mut files: Vec<PathBuf> = exe_dir
+    let files: Vec<PathBuf> = peers_candidates()
         .into_iter()
-        .chain(std::env::current_dir().ok())
-        .map(|dir| dir.join("peers.txt"))
         .filter(|file| file.is_file())
         .collect();
-    // Started from its own folder, both are the same file.
-    if let [a, b] = files.as_slice()
-        && a.canonicalize().ok() == b.canonicalize().ok()
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let here = std::env::current_dir().map(|dir| dir.join("peers.txt"));
+    if let Ok(here) = here
+        && here.is_file()
+        // Started from its own folder, both are the same file.
+        && !files.iter().any(|file| file.canonicalize().ok() == here.canonicalize().ok())
     {
-        files.pop();
+        SAID.call_once(|| {
+            eprintln!(
+                "{} is ignored: use --peer, or move it next to the iamule program.",
+                here.display()
+            );
+        });
     }
     files
 }
@@ -525,6 +570,9 @@ async fn main() -> Result<()> {
     }
     let mut cli = Cli::parse();
     cli.net.apply_env_from_process()?;
+    if let Ok(ram) = memory::total_ram() {
+        iamule_net::limit_frame_memory(ram);
+    }
     // Commands that print an answer keep the log out of the way.
     let default_filter = match cli.command {
         Some(
@@ -536,6 +584,7 @@ async fn main() -> Result<()> {
             | Command::Models(_)
             | Command::Download
             | Command::CudaLibs(_)
+            | Command::ReadMedia(_)
             | Command::Plan(_)
             | Command::Update(_),
         ) => "warn,quinn_udp=error,libp2p_kad=error",
@@ -587,7 +636,9 @@ async fn main() -> Result<()> {
             ),
         };
         if engine::wants_package(runs, asked)? {
-            tokio::task::spawn_blocking(move || backends::prepare_cuda(yes, asked)).await??;
+            let trunk = engine::wants_trunk(runs, asked);
+            tokio::task::spawn_blocking(move || backends::prepare_cuda(yes, asked, trunk))
+                .await??;
         }
         if runs == engine::Runs::Node && asked == engine::Asked::Llama {
             anyhow::ensure!(llama::available(), engine::NO_LLAMA_DLL);
@@ -618,7 +669,14 @@ async fn main() -> Result<()> {
         Some(Command::Join) => join(cli.net, Idle::NotSharing).await,
         Some(Command::Ask(args)) => {
             let config = cli.net.client_config()?;
-            ask::run(args, config, cli.model_id, cli.net.yes).await
+            ask::run(
+                args,
+                config,
+                cli.model_id,
+                cli.net.yes,
+                &cli.net.status_file()?,
+            )
+            .await
         }
         Some(Command::Api(args)) => {
             let config = cli.net.client_config()?;
@@ -662,6 +720,7 @@ async fn main() -> Result<()> {
         Some(Command::Models(args)) => library::run(args, cli.net.yes),
         Some(Command::Download) => library::download(cli.model_id, cli.net.yes),
         Some(Command::CudaLibs(args)) => cuda_offer::run(args),
+        Some(Command::ReadMedia(args)) => read_media::run(args),
         Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
         Some(Command::Plan(args)) => plan::run(args),
         Some(Command::Update(args)) => update::run(args, cli.net.yes),
@@ -682,6 +741,7 @@ async fn main() -> Result<()> {
 
 async fn join(net: NetArgs, why: Idle) -> Result<()> {
     let status_file = net.status_file()?;
+    review::clear_orphan(&status_file);
     let (node, mut events) = iamule_net::spawn(net.config()?)?;
     info!(peer_id = %node.peer_id(), "IAMule node started");
     let mut table = PeerTable::published(status_file, node.peer_id(), None);
@@ -759,6 +819,7 @@ fn may_download(
 /// without it of the model the person chose by hand (the API saves it beside the
 /// identity) or, with none, of the model of the ladder the network can afford. The
 /// node follows that choice while it runs: when it changes, it starts over with it.
+/// A model lent to a chat counts as chosen by hand until the loan ends.
 async fn serve_auto(args: ServeArgs, net: NetArgs) -> Result<()> {
     let choice_file = match args.model_id {
         Some(_) => None,
@@ -767,7 +828,10 @@ async fn serve_auto(args: ServeArgs, net: NetArgs) -> Result<()> {
             iamule_control::MODEL_FILE,
         )),
     };
-    let mut by_hand = choice_file.as_deref().and_then(ui_status::chosen_model);
+    if let Some(file) = &choice_file {
+        forget_old_choices(file);
+    }
+    let mut by_hand = (choice_file.as_deref()).and_then(|file| wanted_model(file, unix_now()));
     loop {
         let round = Round {
             model: args.model_id.or(by_hand),
@@ -824,14 +888,21 @@ impl Round {
             choice_file,
             net,
         } = self;
-        // What the person chose and already has on disk is consent enough to serve it.
-        let yes = net.yes || by_hand.is_some_and(models::on_disk);
+        let pinned = choice_file.as_deref().and_then(ui_status::chosen_model);
+        let lent = is_loan(by_hand, pinned);
+        // What the person chose and already has on this PC is consent enough to serve
+        // it. A loan downloads nothing whatever else is allowed.
+        let yes = net.yes || lent || by_hand.is_some_and(store::is_here);
         // Before anything downloads, so the Downloads screen sees what the node fetches.
         let status_file = net.status_file()?;
         crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
         write_startup(&status_file, &Startup::Starting);
+        review::clear_orphan(&status_file);
+        let progress = review::progress_file(&status_file);
         let auto = match model {
-            Some(model) => fixed_auto(model, pieces, yes, by_hand.is_some()).await?,
+            Some(model) => {
+                fixed_auto(model, pieces, yes, !lent, by_hand.is_some(), progress).await?
+            }
             None => {
                 let upgrade_file = if net.ask_upgrade {
                     Some(iamule_control::beside(
@@ -841,15 +912,14 @@ impl Round {
                 } else {
                     None
                 };
-                ladder_auto(pieces, net.yes, upgrade_file).await?
+                ladder_auto(pieces, net.yes, upgrade_file, progress).await?
             }
         };
-        let changed = changed_choice(choice_file, by_hand);
-        let Some(auto) = auto else {
+        let Some((auto, review)) = auto else {
             info!("no download: joining the network without serving");
             return tokio::select! {
                 result = join(net, Idle::NoDownload) => result.map(|()| Ended::Stopped),
-                new = changed => Ok(Ended::Chosen(new)),
+                new = changed_choice(choice_file, by_hand) => Ok(Ended::Chosen(new)),
             };
         };
         let (node, mut events) = iamule_net::spawn(net.config()?)?;
@@ -858,6 +928,9 @@ impl Round {
         info!("ready; press Ctrl+C to stop");
         let rtt = Arc::new(AtomicU64::new(inject_rtt_ms));
         let peers = Arc::new(Mutex::new(table));
+        let changed = next_choice(choice_file, by_hand, pinned, peers.clone());
+        // Held until the round is over: dropping it stops the reading.
+        let _review = review.start(peers.clone());
         tokio::select! {
             _ = auto::serve_auto(auto, node.clone(), events, rtt, peers) => Ok(Ended::Stopped),
             _ = tokio::signal::ctrl_c() => {
@@ -869,29 +942,106 @@ impl Round {
     }
 }
 
+/// What the person wants this PC to serve now: the pin, else a loan in force, else
+/// `None` (Auto). `file` is `MODEL_FILE`.
+fn wanted_model(file: &Path, now: u64) -> Option<ModelId> {
+    ui_status::chosen_model(file).or_else(|| {
+        let loan = iamule_control::read_loan(file, now)?;
+        catalogue::find(&loan.id).flatten()
+    })
+}
+
+/// Whether the model chosen by hand is one on loan: it is not the pinned one.
+fn is_loan(by_hand: Option<ModelId>, pinned: Option<ModelId>) -> bool {
+    by_hand.is_some() && by_hand != pinned
+}
+
+/// What a node does once, when it starts: a PC pinned by an older app goes back to
+/// Auto, and no loan survives a restart.
+fn forget_old_choices(file: &Path) {
+    match iamule_control::release_old_pin(file) {
+        Ok(Some(id)) => info!("back to Auto: this PC was pinned to {id}"),
+        Ok(None) => {}
+        Err(e) => warn!("could not go back to Auto: {e:#}"),
+    }
+    if let Err(e) = iamule_control::end_loan(file) {
+        warn!("could not end the old loan: {e:#}");
+    }
+}
+
 /// Waits until the model chosen in `file` is no longer `current`, and gives the new
 /// one. Never ends without a file (a node of `--model-id`).
+///
+/// Pinning the model on loan is no new model: the round goes on as the loan started
+/// it, downloading nothing, until the node starts again or the choice changes.
 async fn changed_choice(file: Option<PathBuf>, current: Option<ModelId>) -> Option<ModelId> {
     let Some(file) = file else {
         return std::future::pending().await;
     };
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let now = ui_status::chosen_model(&file);
+        let now = wanted_model(&file, unix_now());
         if now != current {
             return now;
         }
     }
 }
 
+/// Waits until the node is to start over, and gives the model to start with: once the
+/// choice changes and, unless it is its owner's order, the turns under way are over (at
+/// most [`DRAIN_PATIENCE`]); meanwhile no new one is taken. `pinned` is the pin the round
+/// started with.
+async fn next_choice(
+    file: Option<PathBuf>,
+    current: Option<ModelId>,
+    pinned: Option<ModelId>,
+    peers: Arc<Mutex<PeerTable>>,
+) -> Option<ModelId> {
+    let Some(file) = file else {
+        return std::future::pending().await;
+    };
+    let drain = node::lock(&peers).drain();
+    let lent = is_loan(current, pinned);
+    loop {
+        let changed = changed_choice(Some(file.clone()), current).await;
+        // Pinning, back to Auto by its button and closing the app do not wait: a pin
+        // changed, or the loan was taken away (one that lapses keeps its file).
+        let ordered = || {
+            ui_status::chosen_model(&file) != pinned || (lent && !iamule_control::has_loan(&file))
+        };
+        if ordered() {
+            return changed;
+        }
+        drain.close();
+        node::lock(&peers).publish_startup();
+        let deadline = tokio::time::Instant::now() + DRAIN_PATIENCE;
+        loop {
+            let wanted = wanted_model(&file, unix_now());
+            if wanted == current {
+                break;
+            }
+            if ordered() || !drain.busy() || tokio::time::Instant::now() >= deadline {
+                return wanted;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        // Back to what it serves: it goes on as it was.
+        drain.open();
+        node::lock(&peers).publish_startup();
+    }
+}
+
 /// An automatic node of `model` alone, its pieces in `pieces` (or its default
-/// store); `None` if the owner does not let it download.
+/// store), and the review of its local copy (nothing without `with_ends`); `None`
+/// if the owner does not let it download. Without `download` it fetches nothing.
 async fn fixed_auto(
     model: ModelId,
     pieces: Option<PathBuf>,
     assume_yes: bool,
+    download: bool,
     with_ends: bool,
-) -> Result<Option<auto::Auto>> {
+    progress: PathBuf,
+) -> Result<Option<(auto::Auto, review::Review)>> {
     let manifest = Manifest::builtin(model);
     let dir = pieces.unwrap_or_else(|| store::pieces_dir(model));
     let meter: Arc<dyn memory::Meter> = Arc::new(memory::System);
@@ -899,18 +1049,6 @@ async fn fixed_auto(
     let gpu = auto_gpu()?;
     let on_gpu = gpu.is_some();
     let store = Arc::new(PieceStore::open(dir.clone(), manifest)?);
-    if with_ends {
-        // A node chosen by hand holds the whole model, first and last step included:
-        // the piece comes from the GGUF the person already has, as for a client.
-        let store = store.clone();
-        tokio::task::spawn_blocking(move || {
-            let ends = [iamule_model::layout::PieceId::Ends];
-            if !store.has(&ends[0]) {
-                let _ = store.import_local(Some(&ends));
-            }
-        })
-        .await?;
-    }
     // Never download unasked (as for whole model files).
     let stored = store.disk_bytes();
     let budget = memory::disk_budget(memory::free_disk(&dir)?, stored);
@@ -937,14 +1075,25 @@ async fn fixed_auto(
         on_gpu,
         "this node chooses what to hold by itself and follows the memory the PC can spare"
     );
-    Ok(Some(auto::Auto {
-        served: auto::Served::from_store(manifest, store, true),
+    // A node chosen by hand holds the whole model, first and last step included:
+    // they come from the GGUF the person already has, as for a client.
+    let review = review::Review {
+        stores: with_ends.then(|| store.clone()).into_iter().collect(),
+        shelf: Shelf::here(),
+        ladder: None,
+        ceiling: None,
+        every: review::EVERY,
+        progress,
+    };
+    let auto = auto::Auto {
+        served: auto::Served::from_store(manifest, store, download),
         meter,
         gpu,
         timing: auto::Timing::default(),
         watch: None,
         ladder: None,
-    }))
+    };
+    Ok(Some((auto, review)))
 }
 
 /// The mask of the ladder's rungs a node accepts: all of them if it may download, and
@@ -953,6 +1102,12 @@ fn rungs_accepted(may_download: bool, on_disk: &[bool]) -> u8 {
     (0..on_disk.len())
         .filter(|&i| may_download || on_disk[i])
         .fold(0u8, |mask, i| mask | 1 << i)
+}
+
+/// The rung an automatic node starts with, holding nothing until it has chosen: the
+/// first it accepts, or the least capable while it accepts none.
+fn first_rung(accepts: u8, rungs: usize) -> usize {
+    (accepts.trailing_zeros() as usize).min(rungs - 1)
 }
 
 /// The ceiling a node that asks before moving up starts with: the most capable rung
@@ -966,28 +1121,52 @@ fn upgrade_ceiling(ladder: &Ladder, has_pieces: &[bool], accepted: Option<ModelI
         .unwrap_or(usize::MAX)
 }
 
+/// What `ladder_auto` found of a rung, reading nothing.
+#[derive(Debug, Clone, Copy, Default)]
+struct Looked {
+    /// All a node may serve is stored.
+    on_disk: bool,
+    /// A local file may bring it.
+    candidate: bool,
+    /// Something of it is stored or verified.
+    verified: bool,
+}
+
+/// The ceiling of a node that asks before moving up, before its review: the best of
+/// what is verified, what the person `accepted` and what may yet turn out to be on
+/// this PC.
+fn starting_ceiling(ladder: &Ladder, looked: &[Looked], accepted: Option<ModelId>) -> Ceiling {
+    let verified: Vec<bool> = looked.iter().map(|rung| rung.verified).collect();
+    let pending = (looked.iter().enumerate())
+        .filter(|(_, rung)| rung.candidate && !rung.verified)
+        .fold(0u8, |mask, (i, _)| mask | 1 << i);
+    Ceiling::new(upgrade_ceiling(ladder, &verified, accepted), pending)
+}
+
 /// Raises `ceiling` as the person accepts more capable models in `file`, until the
 /// round that reads it is over (each round follows its own).
-async fn follow_upgrade(file: PathBuf, ladder: &'static Ladder, ceiling: Weak<AtomicUsize>) {
+async fn follow_upgrade(file: PathBuf, ladder: &'static Ladder, ceiling: Weak<Ceiling>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let Some(ceiling) = ceiling.upgrade() else {
             return;
         };
         let accepted = ui_status::chosen_model(&file);
-        ceiling.fetch_min(upgrade_ceiling(ladder, &[], accepted), Ordering::Relaxed);
+        ceiling.hold(upgrade_ceiling(ladder, &[], accepted));
     }
 }
 
 /// An automatic node of the ladder (red estable 5.2): it asks once whether it may
 /// download the three models. If not, it serves only those whose pieces are all on
-/// disk already, and its memory counts only for those; `None` if there are none.
-/// With `upgrade_file`, it moves up past what it has only once accepted there.
+/// disk already or are found in a GGUF of the person, and its memory counts only for
+/// those; `None` if there is neither. With `upgrade_file`, it moves up past what it
+/// has only once accepted there. It reads no GGUF: that is the review it returns.
 async fn ladder_auto(
     pieces: Option<PathBuf>,
     assume_yes: bool,
     upgrade_file: Option<PathBuf>,
-) -> Result<Option<auto::Auto>> {
+    progress: PathBuf,
+) -> Result<Option<(auto::Auto, review::Review)>> {
     ensure!(
         pieces.is_none(),
         "--pieces needs --model-id: each model of the ladder keeps its own store"
@@ -996,16 +1175,6 @@ async fn ladder_auto(
     auto::check_meter(&*meter).context(AUTO_NEEDS_METER)?;
     let gpu = auto_gpu()?;
     let ladder = Ladder::builtin();
-    // A GGUF already on disk counts as downloaded before the rungs are accepted: a node
-    // that may not download would otherwise serve nothing until the API had adopted it.
-    let ids = ladder.ids();
-    tokio::task::spawn_blocking(move || {
-        store::adopt(
-            ids.into_iter()
-                .map(|id| (store::pieces_dir(id), Manifest::builtin(id))),
-        )
-    })
-    .await?;
     let served = (ladder.rungs.iter())
         .map(|rung| {
             let manifest = Manifest::builtin(rung.id);
@@ -1013,10 +1182,30 @@ async fn ladder_auto(
             Ok(auto::Served::from_store(manifest, Arc::new(store), false))
         })
         .collect::<Result<Vec<_>>>()?;
+    // What each rung has on disk, and whether a GGUF of the person may bring it: that
+    // walks folders, off the runtime. Such a file is only a candidate until the
+    // review has read it, and never gives permission for anything.
+    let shelf = Shelf::here();
+    let (stores, look): (Vec<_>, _) = (
+        served.iter().map(|m| m.store.clone()).collect(),
+        shelf.clone(),
+    );
+    let looked = tokio::task::spawn_blocking(move || {
+        (stores.iter())
+            .map(|s| Looked {
+                on_disk: s.has_node_pieces(),
+                candidate: s.local_candidate(&look).is_some(),
+                verified: s.holds_verified(&look),
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    let on_disk: Vec<bool> = looked.iter().map(|rung| rung.on_disk).collect();
+    let candidates = looked.iter().any(|rung| rung.candidate);
     // Never download unasked (as for whole model files). Asked whenever a model lacks
     // pieces, whatever the disk holds now: what the node may download later, as the
     // network changes models, is up to the whole three.
-    let missing = served.iter().any(|m| !m.store.has_node_pieces());
+    let missing = on_disk.contains(&false);
     let stored: u64 = served.iter().map(|m| m.store.disk_bytes()).sum();
     let size: u64 = (served.iter())
         .flat_map(|m| m.manifest.gguf_files())
@@ -1039,9 +1228,8 @@ async fn ladder_auto(
     let served: Vec<auto::Served> = (served.into_iter())
         .map(|m| auto::Served { download: ok, ..m })
         .collect();
-    let on_disk: Vec<bool> = served.iter().map(|m| m.store.has_node_pieces()).collect();
     let accepts = rungs_accepted(ok, &on_disk);
-    if accepts == 0 {
+    if accepts == 0 && !candidates {
         return Ok(None);
     }
     let names: Vec<&str> = (ladder.rungs.iter().enumerate())
@@ -1060,18 +1248,23 @@ async fn ladder_auto(
          by itself and follows the memory the PC can spare"
     );
     let ceiling = upgrade_file.map(|file| {
-        let has_pieces: Vec<bool> = (served.iter())
-            .map(|m| m.manifest.node_pieces().any(|(id, _)| m.store.has(&id)))
-            .collect();
         let accepted = ui_status::chosen_model(&file);
-        let start = upgrade_ceiling(ladder, &has_pieces, accepted);
-        let ceiling = Arc::new(AtomicUsize::new(start));
+        let ceiling = Arc::new(starting_ceiling(ladder, &looked, accepted));
         tokio::spawn(follow_upgrade(file, ladder, Arc::downgrade(&ceiling)));
         ceiling
     });
-    // Whichever it starts with, it holds nothing until it has chosen.
-    let first = served[accepts.trailing_zeros() as usize].clone();
-    Ok(Some(auto::Auto {
+    let first = served[first_rung(accepts, served.len())].clone();
+    let accepts = Arc::new(AtomicU8::new(accepts));
+    let current = Arc::new(AtomicUsize::new(usize::MAX));
+    let review = review::Review {
+        stores: served.iter().map(|m| m.store.clone()).collect(),
+        shelf,
+        ladder: Some((ladder.clone(), accepts.clone(), current.clone())),
+        ceiling: ceiling.clone(),
+        every: review::EVERY,
+        progress,
+    };
+    let auto = auto::Auto {
         served: first,
         meter,
         gpu,
@@ -1081,9 +1274,11 @@ async fn ladder_auto(
             ladder: ladder.clone(),
             models: served,
             accepts,
+            current,
             ceiling,
         }),
-    }))
+    };
+    Ok(Some((auto, review)))
 }
 
 /// The GPU an automatic node may put its first layers on (design 5.3): the process's
@@ -1235,6 +1430,9 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     held.warm_up(None)?;
     // One tramo: the layers loaded, with the trunk unless this is a helper.
     let holdings = Holdings {
+        // A node of fixed layers downloads nothing: what reads pictures is here or not.
+        vision: coordinate::model_named(&model_name)
+            .is_some_and(|model| image_encoder::available(model, client::Downloads::No)),
         model: model_name,
         tramos: vec![Tramo {
             layers: layers.start as u32..layers.end as u32,
@@ -1279,6 +1477,13 @@ mod tests {
         for experts in [0..64, 64..128, 0..128, 0..0] {
             assert!(fixed_device().unwrap().same_device(&own), "{experts:?}");
         }
+    }
+
+    #[test]
+    fn a_node_that_accepts_nothing_yet_starts_with_the_least_capable() {
+        assert_eq!(first_rung(0, 5), 4);
+        assert_eq!(first_rung(0b00110, 5), 1);
+        assert_eq!(first_rung(0b11111, 5), 0);
     }
 
     #[test]
@@ -1340,7 +1545,7 @@ mod tests {
 
     #[tokio::test]
     async fn following_the_upgrades_ends_with_its_round() {
-        let ceiling = Arc::new(AtomicUsize::new(0));
+        let ceiling = Arc::new(Ceiling::new(0, 0));
         let follow = tokio::spawn(follow_upgrade(
             PathBuf::from("no-such-file"),
             Ladder::builtin(),
@@ -1351,6 +1556,29 @@ mod tests {
             .await
             .expect("still following")
             .unwrap();
+    }
+
+    #[test]
+    fn before_the_review_the_ceiling_counts_the_copies_to_be_read() {
+        let ladder = Ladder::builtin();
+        let unread = Looked {
+            candidate: true,
+            ..Default::default()
+        };
+        let verified = Looked {
+            verified: true,
+            ..unread
+        };
+        let none = Looked::default();
+        // Only copies to be read.
+        let ceiling = starting_ceiling(ladder, &[none, unread, unread], None);
+        assert_eq!(ceiling.get(), 1);
+        // A verified one below an unread one: up to the unread one for now, down once
+        // it turns out to be another file.
+        let ceiling = starting_ceiling(ladder, &[none, unread, verified], None);
+        assert_eq!(ceiling.get(), 1);
+        ceiling.reviewed(1, false);
+        assert_eq!(ceiling.get(), 2);
     }
 
     #[test]
@@ -1403,6 +1631,47 @@ mod tests {
     fn a_client_uses_the_node_on_its_pc_and_nothing_else() {
         let c = net(&["iamule", "ask", "hola"]).client_config().unwrap();
         assert!(c.amino.is_empty() && !c.upnp && !c.nat && c.gateway == Gateway::Use);
+    }
+
+    #[test]
+    fn without_internet_both_processes_stay_on_the_local_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.key");
+        let written = "/ip4/81.2.3.4/udp/4664/quic-v1";
+        let args = [
+            "iamule",
+            "--identity",
+            identity.to_str().unwrap(),
+            "--peer",
+            written,
+        ];
+        let n = net(&args);
+        assert_eq!(n.node_config(None, vec![]).unwrap().lan_only, None);
+        assert_eq!(n.client_config().unwrap().lan_only, None);
+
+        // What the node on this PC says it knows is not what the owner wrote.
+        let learned = format!(
+            "/ip4/5.6.7.8/udp/4664/quic-v1/p2p/{}",
+            iamule_net::PeerId::random()
+        );
+        std::fs::write(n.status_file().unwrap().with_extension("peers"), &learned).unwrap();
+        let mut n = n;
+        n.no_internet = true;
+        let owner = |config: NodeConfig| {
+            let listed = config.lan_only.expect("limited to the local network");
+            assert!(
+                listed.iter().any(|a| a.to_string() == written),
+                "{listed:?}"
+            );
+            assert!(
+                !listed.iter().any(|a| a.to_string().contains("5.6.7.8")),
+                "{listed:?}"
+            );
+        };
+        owner(n.node_config(None, vec![]).unwrap());
+        let client = n.client_config().unwrap();
+        assert!(client.bootstrap.iter().any(|a| a.to_string() == learned));
+        owner(client);
     }
 
     #[test]
@@ -1538,5 +1807,170 @@ mod tests {
         assert!(refused(28, 0, None, Some(0..4), false).contains("dense"));
         assert!(refused(48, 128, None, Some(100..129), false).contains("128 experts"));
         assert!(refused(48, 128, Some(40..49), None, false).contains("48 layers"));
+    }
+
+    fn choice() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(iamule_control::MODEL_FILE);
+        (dir, file)
+    }
+
+    #[test]
+    fn a_pin_wins_over_a_loan_and_an_expired_loan_is_auto() {
+        let (_dir, file) = choice();
+        assert_eq!(wanted_model(&file, 1000), None);
+        iamule_control::lend(&file, "qwen3-14b", 1000).unwrap();
+        assert_eq!(wanted_model(&file, 1000), Some(ModelId::Qwen3_14b));
+        std::fs::write(&file, "qwen3-4b").unwrap();
+        assert_eq!(wanted_model(&file, 1000), Some(ModelId::Qwen3_4b));
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(wanted_model(&file, 1000 + iamule_control::LOAN_SECS), None);
+        iamule_control::lend(&file, "no-such-model", 1000).unwrap();
+        assert_eq!(wanted_model(&file, 1000), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_node_follows_a_loan() {
+        let (_dir, file) = choice();
+        let now = crate::unix_now();
+        iamule_control::lend(&file, "qwen3-14b", now).unwrap();
+        let lent = Some(ModelId::Qwen3_14b);
+        assert_eq!(changed_choice(Some(file.clone()), None).await, lent);
+        iamule_control::end_loan(&file).unwrap();
+        assert_eq!(changed_choice(Some(file), lent).await, None);
+    }
+
+    /// A node with an answer under way, about to hear of a change of choice.
+    fn answering() -> (Arc<Mutex<PeerTable>>, Arc<drain::Drain>, admission::Key) {
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = node::lock(&peers).drain();
+        let turn = (iamule_net::PeerId::random(), 1, 0);
+        assert!(drain.stage(turn, true));
+        (peers, drain, turn)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_waits_for_the_answers_under_way_two_minutes_at_most() {
+        let (_dir, file) = choice();
+        let (peers, drain, turn) = answering();
+        iamule_control::lend(&file, "qwen3-14b", crate::unix_now()).unwrap();
+        let start = tokio::time::Instant::now();
+        // The turn is kept alive by its calls, so only the limit ends the wait.
+        let calls = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drain.stage(turn, false);
+                drain.experts_asked();
+            }
+        };
+        let changed = next_choice(Some(file), None, None, peers.clone());
+        let new = tokio::select! {
+            new = changed => new,
+            () = calls => unreachable!(),
+        };
+        assert_eq!(new, Some(ModelId::Qwen3_14b));
+        assert!(start.elapsed() >= DRAIN_PATIENCE, "{:?}", start.elapsed());
+        assert!(start.elapsed() < DRAIN_PATIENCE + Duration::from_secs(5));
+        assert!(drain.closed(), "no new turns while it goes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_goes_on_as_soon_as_the_node_is_idle() {
+        let (_dir, file) = choice();
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        iamule_control::lend(&file, "qwen3-14b", crate::unix_now()).unwrap();
+        let start = tokio::time::Instant::now();
+        let new = next_choice(Some(file), None, None, peers).await;
+        assert_eq!(new, Some(ModelId::Qwen3_14b));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owners_orders_do_not_wait() {
+        // Back to Auto by its button or closing the app take the loan away; pinning
+        // changes the pin.
+        let lent = Some(ModelId::Qwen3_14b);
+        for order in ["end", "pin"] {
+            let (_dir, file) = choice();
+            let (peers, _drain, _) = answering();
+            iamule_control::lend(&file, "qwen3-14b", crate::unix_now()).unwrap();
+            match order {
+                "end" => iamule_control::end_loan(&file).unwrap(),
+                _ => std::fs::write(&file, "qwen3-4b").unwrap(),
+            }
+            let start = tokio::time::Instant::now();
+            next_choice(Some(file), lent, None, peers).await;
+            assert!(start.elapsed() < Duration::from_secs(5), "{order}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_given_during_the_wait_cuts_it_short() {
+        let (_dir, file) = choice();
+        let (peers, drain, _) = answering();
+        let now = crate::unix_now();
+        iamule_control::lend(&file, "qwen3-14b", now).unwrap();
+        // "Auto" chosen in the chat: the loan lapses, and the answer is waited for.
+        iamule_control::expire_loan(&file, now).unwrap();
+        let lent = Some(ModelId::Qwen3_14b);
+        let changed = next_choice(Some(file.clone()), lent, None, peers);
+        tokio::pin!(changed);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), &mut changed)
+                .await
+                .is_err(),
+            "still waiting"
+        );
+        assert!(drain.closed());
+        // Its button.
+        iamule_control::end_loan(&file).unwrap();
+        let new = tokio::time::timeout(Duration::from_secs(5), changed).await;
+        assert_eq!(new, Ok(None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_loan_taken_again_during_the_wait_opens_the_node() {
+        let (_dir, file) = choice();
+        let (peers, drain, _) = answering();
+        let now = crate::unix_now();
+        iamule_control::lend(&file, "qwen3-14b", now).unwrap();
+        iamule_control::expire_loan(&file, now).unwrap();
+        let lent = Some(ModelId::Qwen3_14b);
+        let changed = next_choice(Some(file.clone()), lent, None, peers);
+        tokio::pin!(changed);
+        let waited = tokio::time::timeout(Duration::from_secs(10), &mut changed).await;
+        assert!(waited.is_err());
+        iamule_control::lend(&file, "qwen3-14b", crate::unix_now()).unwrap();
+        let waited = tokio::time::timeout(Duration::from_secs(300), &mut changed).await;
+        assert!(waited.is_err(), "it goes on as it was");
+        assert!(!drain.closed());
+    }
+
+    #[test]
+    fn a_restart_does_not_keep_the_loan() {
+        let (_dir, file) = choice();
+        std::fs::write(&file, "qwen3-4b").unwrap();
+        iamule_control::lend(&file, "qwen3-14b", 1000).unwrap();
+        forget_old_choices(&file);
+        assert_eq!(wanted_model(&file, 1000), None);
+    }
+
+    #[test]
+    fn only_what_is_not_the_pin_is_on_loan() {
+        let (lent, pinned) = (Some(ModelId::Qwen3_14b), Some(ModelId::Qwen3_4b));
+        assert!(is_loan(lent, None));
+        assert!(!is_loan(pinned, pinned));
+        assert!(!is_loan(None, None));
+    }
+
+    /// `peers.txt` widens what a local-only node talks to: only the owner's own file,
+    /// next to the executable, is read.
+    #[test]
+    fn peers_txt_is_not_read_from_the_working_directory() {
+        let candidates = peers_candidates();
+        let here = std::env::current_dir().unwrap().join("peers.txt");
+        assert!(!candidates.contains(&here), "{candidates:?}");
+        let exe = std::env::current_exe().unwrap();
+        assert!(candidates.contains(&exe.parent().unwrap().join("peers.txt")));
     }
 }

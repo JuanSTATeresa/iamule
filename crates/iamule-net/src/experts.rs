@@ -21,8 +21,8 @@ use libp2p::StreamProtocol;
 use libp2p::request_response;
 
 use crate::protocol::{
-    Activations, Reader, check_size, invalid, put_activations, put_count, put_model, read_frame,
-    write_frame,
+    Activations, Reader, Share, check_size, invalid, put_activations, put_count, put_model,
+    read_answer_frame, read_request_frame, said, write_frame,
 };
 
 pub const EXPERTS_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/experts/0.1.0");
@@ -45,7 +45,7 @@ pub struct ExpertRequest {
 pub type ExpertResponse = Result<Vec<(u32, Activations)>, String>;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ExpertsCodec;
+pub(crate) struct ExpertsCodec(Share);
 
 impl request_response::Codec for ExpertsCodec {
     type Protocol = StreamProtocol;
@@ -56,7 +56,7 @@ impl request_response::Codec for ExpertsCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_request_frame(&self.0, io, MAX_MESSAGE_BYTES).await?;
         let mut r = Reader(&buf);
         let model = r.model()?;
         let layer = r.u32()?;
@@ -77,7 +77,7 @@ impl request_response::Codec for ExpertsCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_answer_frame(io, MAX_MESSAGE_BYTES).await?;
         let mut r = Reader(&buf);
         match r.u8()? {
             0 => {
@@ -93,7 +93,7 @@ impl request_response::Codec for ExpertsCodec {
             }
             1 => {
                 let len = r.u32()? as usize;
-                Ok(Err(String::from_utf8_lossy(r.take(len)?).into_owned()))
+                Ok(Err(said(r.take(len)?)))
             }
             tag => Err(invalid(format!("unknown response tag {tag}"))),
         }
@@ -173,12 +173,12 @@ mod tests {
             work: vec![(3, rows(2, 4, 0)), (99, rows(1, 4, 0)), (7, rows(0, 4, 0))],
         };
         let mut wire = futures::io::Cursor::new(Vec::new());
-        ExpertsCodec
+        ExpertsCodec::default()
             .write_request(&EXPERTS_PROTOCOL, &mut wire, req.clone())
             .await
             .unwrap();
         wire.set_position(0);
-        let back = ExpertsCodec
+        let back = ExpertsCodec::default()
             .read_request(&EXPERTS_PROTOCOL, &mut wire)
             .await
             .unwrap();
@@ -190,12 +190,12 @@ mod tests {
             Err("expert 3 is not loaded".to_string()),
         ] {
             let mut wire = futures::io::Cursor::new(Vec::new());
-            ExpertsCodec
+            ExpertsCodec::default()
                 .write_response(&EXPERTS_PROTOCOL, &mut wire, res.clone())
                 .await
                 .unwrap();
             wire.set_position(0);
-            let back = ExpertsCodec
+            let back = ExpertsCodec::default()
                 .read_response(&EXPERTS_PROTOCOL, &mut wire)
                 .await
                 .unwrap();
@@ -222,7 +222,7 @@ mod tests {
             [(too_many.len() as u32).to_le_bytes().to_vec(), too_many].concat(),
         ] {
             let mut wire = futures::io::Cursor::new(frame.clone());
-            let err = ExpertsCodec
+            let err = ExpertsCodec::default()
                 .read_request(&EXPERTS_PROTOCOL, &mut wire)
                 .await
                 .unwrap_err();
@@ -240,10 +240,28 @@ mod tests {
             layer: 0,
             work: vec![(0, rows(1, 17 * 1024 * 1024, 0))],
         };
-        let err = ExpertsCodec
+        let err = ExpertsCodec::default()
             .write_request(&EXPERTS_PROTOCOL, &mut wire, oversize)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn what_a_helper_says_is_cut_and_kept_on_one_line() {
+        let said = format!("\n\x1b[2J{}", "x".repeat(2 << 20));
+        let mut body = vec![1u8];
+        body.extend_from_slice(&(said.len() as u32).to_le_bytes());
+        body.extend_from_slice(said.as_bytes());
+        let mut wire = (body.len() as u32).to_le_bytes().to_vec();
+        wire.extend(body);
+        let mut wire = futures::io::Cursor::new(wire);
+        let said = ExpertsCodec::default()
+            .read_response(&EXPERTS_PROTOCOL, &mut wire)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(said.len() <= 1100, "{}", said.len());
+        assert!(!said.chars().any(char::is_control), "{said:?}");
     }
 }

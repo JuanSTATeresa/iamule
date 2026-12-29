@@ -155,6 +155,8 @@ pub struct Args {
     pub no_start: bool,
     /// Ask the running app to quit, and quit.
     pub quit: bool,
+    /// Started with the system: stay out of the way.
+    pub background: bool,
     /// The screen to open on: `home`, `network`, `models`, `downloads`, `credits`,
     /// `settings` or `about`.
     pub page: Option<String>,
@@ -172,6 +174,44 @@ pub fn shows_welcome(mode_saved: bool, governance: Governance) -> bool {
     !mode_saved && governance == Governance::Stopped
 }
 
+/// How the app opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    Window,
+    Minimized,
+    /// No window: only the icon in the tray.
+    Tray,
+}
+
+/// A `--background` start shows no window, unless the first question waits for an
+/// answer or there is no tray icon to bring the window back.
+pub fn opening(background: bool, welcome: bool, tray: bool) -> Opening {
+    match background {
+        false => Opening::Window,
+        true if welcome || !tray => Opening::Minimized,
+        true => Opening::Tray,
+    }
+}
+
+/// Whether the desktop can show a tray icon. On Linux some cannot (GNOME without an
+/// extension), and the icon is then created without complaint but never seen.
+pub fn system_has_tray() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.kde.StatusNotifierWatcher",
+        ])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("boolean true"))
+}
+
 pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args::default();
     let mut args = args;
@@ -186,6 +226,7 @@ pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--start" => {}
             "--no-start" => parsed.no_start = true,
             "--quit" => parsed.quit = true,
+            "--background" => parsed.background = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -403,9 +444,21 @@ mod tests {
         );
         assert!(parse(&["--page"]).is_err());
         assert!(parse(&["--quit"]).unwrap().quit);
+        assert!(parse(&["--background"]).unwrap().background);
         assert!(parse(&["--identity"]).is_err());
         assert!(parse(&["--x"]).is_err());
         assert_eq!(parse(&[]).unwrap(), Args::default());
+    }
+
+    #[test]
+    fn a_background_start_hides_in_the_tray_only_when_it_can() {
+        // Opened by the person: the window, whatever else.
+        assert_eq!(opening(false, false, true), Opening::Window);
+        assert_eq!(opening(false, true, false), Opening::Window);
+        assert_eq!(opening(true, false, true), Opening::Tray);
+        // The first question waits, or there is no icon to bring the window back.
+        assert_eq!(opening(true, true, true), Opening::Minimized);
+        assert_eq!(opening(true, false, false), Opening::Minimized);
     }
 
     #[test]

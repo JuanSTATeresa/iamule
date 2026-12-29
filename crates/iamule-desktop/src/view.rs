@@ -1,14 +1,19 @@
 //! What the screens show, as plain data: no Slint types, so every text and every
 //! number can be tested without a window.
 
+use std::collections::BTreeSet;
+
+use iamule_control::{Idle, LOAN_SECS, Startup};
+
 use crate::agents::{Agent, AgentsReply, Busy, Entry};
 use crate::chats::{Message, Search, Summary, Usage};
 use crate::downloads::{self, Downloads};
 use crate::i18n::{decimal, fill, tr, tr_n};
 use crate::library::{Library, LibraryModel, Stars};
+use crate::session::{Mark, Sight};
 use crate::status::{
-    Contribution, IdlePeer, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Nodes,
-    Status,
+    Contribution, IdlePeer, LayerStatus, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus,
+    Nodes, Status,
 };
 
 /// Whether Home and Downloads should nudge the person to point at an existing models folder.
@@ -291,6 +296,36 @@ fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
     }
 }
 
+/// The model this PC serves layers of now, as the Network screen names it.
+fn served_here(node: &NodeStatus) -> Option<&str> {
+    let serves = |l: &&LayerStatus| l.tramos.iter().any(|t| t.trunk) || !l.disk.is_empty();
+    (node.layers.iter())
+        .find(serves)
+        .map(|layers| model_name(&layers.model))
+}
+
+/// What the band says while the node reviews the models of this PC; empty without a review.
+pub fn review_text(status: &Status) -> String {
+    const GB: u64 = 1_000_000_000;
+    let Some(review) = status.reviewing else {
+        return String::new();
+    };
+    let mut text = if review.total < GB {
+        tr("Reviewing the models you already have…")
+    } else {
+        let gb = |bytes: u64| bytes.saturating_add(GB / 2) / GB;
+        fill(
+            &tr("Reviewing the models you already have: {} of {} GB."),
+            &[&gb(review.done.min(review.total)), &gb(review.total)],
+        )
+    };
+    if let Some(model) = served_here(&status.nodes.local) {
+        text.push(' ');
+        text.push_str(&fill(&tr("This PC keeps serving {}."), &[&model]));
+    }
+    text
+}
+
 /// The Network screen: the local node first, then the peers that serve layers and, below
 /// them, the connected ones that serve none (the count of the foot and the node button).
 pub fn network_view(status: &Status) -> NetworkView {
@@ -456,6 +491,8 @@ pub struct DiskRow {
     /// What it is when it is not the whole model, or that it is in use.
     pub note: String,
     pub can_delete: bool,
+    /// This PC can be pinned to it.
+    pub can_pin: bool,
 }
 
 /// What is on this PC: a row per model and what they all take, empty for nothing.
@@ -508,12 +545,58 @@ fn model_state(model: &LibraryModel) -> (String, StateKind) {
     }
 }
 
+/// Why the node does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Down {
+    Stopped,
+    /// Starting, or not answering yet.
+    Silent,
+}
+
+/// What this PC serves by the person's wish, and whether it could lend itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Duty {
+    /// The model it is pinned to.
+    pub pinned: Option<String>,
+    /// The model on loan, and the seconds left.
+    pub loan: Option<(String, u64)>,
+    /// The node runs and shares: a loan would be served.
+    pub can_lend: bool,
+    /// The node has just started, or started over: what it serves is not known yet.
+    pub settling: bool,
+    /// The models the node is already bringing (see [`node_fetching`]).
+    pub fetching: BTreeSet<String>,
+    /// The node has not got the model on loan up yet: it is switching to it.
+    pub loading: bool,
+    /// A question to the model on loan is being answered: its time does not run.
+    pub in_use: bool,
+    /// The node does not answer: what is known of the models is old.
+    pub down: Option<Down>,
+    /// This PC may download model pieces.
+    pub download: bool,
+    /// The catalogue has had long enough to come: a question does not wait for it any more.
+    pub catalogue_overdue: bool,
+}
+
+impl Duty {
+    /// Whether this PC serves `id` because the person wants it to.
+    pub fn serves(&self, id: &str) -> bool {
+        self.pinned.as_deref() == Some(id) || self.loan.as_ref().is_some_and(|(lent, _)| lent == id)
+    }
+
+    /// Whether this PC may already be getting `id` to serve it: too soon to say nobody does.
+    pub fn may_be_getting(&self, id: &str) -> bool {
+        self.settling || self.fetching.contains(id)
+    }
+}
+
 /// The models with something of their own on this PC's disk.
-pub fn disk_view(library: &Library) -> DiskView {
+pub fn disk_view(library: &Library, duty: &Duty) -> DiskView {
     let here = || library.models.iter().filter(|m| m.disk_bytes.bytes > 0);
     let rows: Vec<DiskRow> = here()
         .map(|model| {
             let part = !matches!(model.status.as_str(), "listo" | "en disco");
+            let pinned = duty.pinned.as_deref() == Some(model.id.as_str());
             let partial = match (part, model.local_layers.is_empty()) {
                 (true, true) => tr("only a part"),
                 (true, false) => fill(
@@ -523,7 +606,9 @@ pub fn disk_view(library: &Library) -> DiskView {
                 (false, _) => String::new(),
             };
             // Why there is no "Delete": the chat or the node uses it, or a download runs.
-            let locked = if model.selected || !model.deletable {
+            let locked = if pinned {
+                tr("pinned")
+            } else if model.selected || duty.serves(&model.id) || !model.deletable {
                 tr("in use")
             } else if library.download.running {
                 tr("a download is running")
@@ -542,6 +627,7 @@ pub fn disk_view(library: &Library) -> DiskView {
                 size: gib(&model.disk_bytes),
                 note,
                 can_delete,
+                can_pin: !part && model.role != "draft" && !pinned,
             }
         })
         .collect();
@@ -1054,7 +1140,10 @@ pub fn agents_view(reply: &AgentsReply, now: u64) -> Vec<AgentRowView> {
         let (busy, busy_kind) = busy_text(unknown.busy, now);
         AgentRowView {
             key: format!("?{}", unknown.kind),
-            name: fill(&tr("Unknown ({})"), &[&kind_name(&unknown.kind)]),
+            name: fill(
+                &tr("Programs without a key ({})"),
+                &[&kind_name(&unknown.kind)],
+            ),
             state: tr("No key"),
             model: String::new(),
             usage: usage_text(unknown.requests, Some(unknown.last), now),
@@ -1148,6 +1237,8 @@ pub struct ChatModelOption {
     /// Who can run it: this PC, the network.
     pub pc: bool,
     pub net: bool,
+    /// What choosing it would do, said in the open list.
+    pub outcome: String,
 }
 
 /// Whether this PC can run `model`: it fits, or it is whole on disk (disk mode).
@@ -1155,9 +1246,61 @@ fn pc_can(model: &LibraryModel) -> bool {
     !model.needs_network || matches!(model.status.as_str(), "listo" | "en disco")
 }
 
-/// Whether this PC or the network can run `model`.
-fn usable(model: &LibraryModel) -> bool {
-    pc_can(model) || model.network_can
+/// Why a model cannot be chosen in a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    /// Nobody serves it and this PC is pinned to another.
+    Pinned,
+    /// Nobody serves it and this PC does not share, or its node is stopped.
+    NotSharing,
+    /// Nobody serves it and it does not fit whole on this PC.
+    TooBig,
+}
+
+/// The one rule for the selector and the chat: a model can be chosen if the network serves
+/// it whole, this PC serves it by wish, or this PC can take it (it fits and may be lent).
+/// What the network only could run is not enough: nobody would take its layers. Nothing is
+/// refused while it is too soon to say who serves what.
+fn blocked(model: &LibraryModel, duty: &Duty) -> Option<Blocked> {
+    let id = &model.id;
+    if model.downloading || model.network_covers || duty.serves(id) || duty.may_be_getting(id) {
+        None
+    } else if duty.pinned.is_some() {
+        Some(Blocked::Pinned)
+    } else if !duty.can_lend {
+        Some(Blocked::NotSharing)
+    } else if model.needs_network {
+        Some(Blocked::TooBig)
+    } else {
+        None
+    }
+}
+
+/// The sentence for why `id` cannot be chosen; empty if it can, or if the node does not
+/// answer and nobody can tell.
+pub fn why_not(library: Option<&Library>, duty: &Duty, id: &str) -> String {
+    let Some(model) = library_model(library, id).filter(|_| duty.down.is_none()) else {
+        return String::new();
+    };
+    let name = model_name(&model.label);
+    match blocked(model, duty) {
+        None => String::new(),
+        Some(Blocked::Pinned) => fill(
+            &tr("Nobody is serving {} now, and this PC is pinned to {}."),
+            &[
+                &name,
+                &name_of(library, duty.pinned.as_deref().unwrap_or_default()),
+            ],
+        ),
+        Some(Blocked::NotSharing) => fill(
+            &tr("Nobody is serving {} now, and this PC is not sharing or its node is stopped."),
+            &[&name],
+        ),
+        Some(Blocked::TooBig) => fill(
+            &tr("Nobody is serving {} now, and it does not fit whole on this PC."),
+            &[&name],
+        ),
+    }
 }
 
 fn who_text(pc: bool, net: bool) -> String {
@@ -1188,30 +1331,29 @@ fn stars_text(stars: Stars) -> String {
     .join(" · ")
 }
 
-fn chat_model_option(model: &LibraryModel) -> ChatModelOption {
+fn chat_model_option(library: &Library, duty: &Duty, model: &LibraryModel) -> ChatModelOption {
     let (pc, net) = (pc_can(model), model.network_can);
-    let state = match model_state(model) {
-        (_, StateKind::Missing) if model.status == "no disponible" || model.lacking.is_empty() => {
-            fill(
-                &tr("Not downloaded: {} to download"),
-                &[&missing_size(model)],
-            )
-        }
-        (state, _) => state,
-    };
+    let why = why_not(Some(library), duty, &model.id);
+    let usable = why.is_empty();
     ChatModelOption {
         id: model.id.clone(),
         label: model_name(&model.label).to_string(),
         sub: stars_text(model.stars),
-        help: format!("{} · {state}", who_text(pc, net)),
-        usable: Some(usable(model)),
+        // Only what the outcome does not say.
+        help: match model_state(model) {
+            _ if !usable => String::new(),
+            (state, StateKind::Ready) => format!("{} · {state}", who_text(pc, net)),
+            _ => who_text(pc, net),
+        },
+        usable: duty.down.is_none().then_some(usable),
         pc,
         net,
+        outcome: model_outcome(library, duty, model),
     }
 }
 
 /// What is left to download of the whole model.
-fn missing_size(model: &LibraryModel) -> String {
+pub fn missing_size(model: &LibraryModel) -> String {
     size(&Memory {
         bytes: model.total.bytes.saturating_sub(model.downloaded.bytes),
     })
@@ -1222,6 +1364,22 @@ pub fn chat_model_of<'a>(fixed: Option<&'a str>, status: Option<&'a Status>) -> 
     fixed.or_else(|| status?.model.chosen.as_deref().filter(|id| !id.is_empty()))
 }
 
+/// Which models of the catalogue see images.
+pub fn sight(library: Option<&Library>, status: Option<&Status>) -> Sight {
+    let seeing: Vec<_> = (library.into_iter())
+        .flat_map(|library| &library.models)
+        .filter(|m| m.images && m.role != "draft")
+        .collect();
+    Sight {
+        listed: library.is_some(),
+        auto: chat_model_of(None, status).is_some_and(|id| seeing.iter().any(|m| m.id == id)),
+        models: seeing.iter().map(|m| m.id.clone()).collect(),
+        names: (seeing.iter())
+            .map(|m| model_name(&m.label).to_string())
+            .collect(),
+    }
+}
+
 /// The Auto row, naming the model it picks now, with that model's stars.
 fn auto_option(library: Option<&Library>, status: Option<&Status>) -> ChatModelOption {
     let picks = chat_model_of(None, status);
@@ -1229,12 +1387,16 @@ fn auto_option(library: Option<&Library>, status: Option<&Status>) -> ChatModelO
     let name = picked.map(|m| model_name(&m.label)).or(picks);
     ChatModelOption {
         id: "auto".into(),
-        label: name.map_or_else(|| tr("Auto"), |name| format!("{} · {name}", tr("Auto"))),
+        label: name.map_or_else(
+            || tr("Auto"),
+            |name| fill(&tr("{} · now {}"), &[&tr("Auto"), &name]),
+        ),
         sub: picked.map_or_else(String::new, |m| stars_text(m.stars)),
-        help: tr("IAMule picks the model according to what the network serves."),
+        help: String::new(),
         usable: Some(true),
         pc: false,
         net: false,
+        outcome: String::new(),
     }
 }
 
@@ -1252,11 +1414,17 @@ pub fn chat_model_options(
     library: Option<&Library>,
     status: Option<&Status>,
     fixed: Option<&str>,
+    duty: &Duty,
 ) -> Vec<ChatModelOption> {
-    let mut options = vec![auto_option(library, status)];
+    let mut auto = auto_option(library, status);
+    auto.outcome = auto_outcome(library, duty, status, fixed);
+    if duty.down.is_some() {
+        auto.usable = None;
+    }
+    let mut options = vec![auto];
     if let Some(library) = library {
         let choices = library.models.iter().filter(|m| m.role != "draft");
-        options.extend(choices.map(chat_model_option));
+        options.extend(choices.map(|model| chat_model_option(library, duty, model)));
     } else if let Some(status) = status {
         for id in status
             .network
@@ -1281,22 +1449,31 @@ pub fn chat_model_current(
     library: Option<&Library>,
     status: Option<&Status>,
     fixed: Option<&str>,
+    duty: &Duty,
 ) -> ChatModelOption {
     let mut current = match fixed {
         None => auto_option(library, status),
-        Some(id) => library_model(library, id).map_or_else(|| plain_option(id), chat_model_option),
+        Some(id) => (library.zip(library_model(library, id))).map_or_else(
+            || plain_option(id),
+            |(library, model)| chat_model_option(library, duty, model),
+        ),
     };
     let model = chat_model_of(fixed, status).and_then(|id| library_model(library, id));
     if fixed.is_none() {
-        current.usable = Some(model.is_none_or(usable));
+        // Auto's pick may still be spreading over the network.
+        current.usable = Some(model.is_none_or(|m| m.network_can || blocked(m, duty).is_none()));
     }
     (current.pc, current.net) = model.map_or((false, false), |m| (m.serving_here, m.serving_net));
-    current.help = match (current.pc, current.net) {
+    if duty.down.is_some() {
+        // Who served it is old news.
+        (current.pc, current.net, current.usable) = (false, false, None);
+    }
+    current.help = down_text(duty).unwrap_or_else(|| match (current.pc, current.net) {
         (true, true) => tr("Served now by this PC and the network"),
         (true, false) => tr("Served now by this PC"),
         (false, true) => tr("Served now by the network"),
         (false, false) => tr("Nobody is serving it now"),
-    };
+    });
     current
 }
 
@@ -1320,12 +1497,31 @@ pub struct DownloadQuestion {
     pub download: bool,
     /// It can be asked over the network with only the client part.
     pub network: bool,
+    /// Only a file it needs to work here is missing: it is downloaded before asking.
+    pub file: bool,
 }
 
-pub fn download_question(library: Option<&Library>, id: &str) -> Option<DownloadQuestion> {
+pub fn download_question(
+    library: Option<&Library>,
+    duty: &Duty,
+    id: &str,
+) -> Option<DownloadQuestion> {
     let model = library_model(library, id)?;
-    if chat_model_step(library, id) != ChatModelStep::Ask {
-        return None;
+    match chat_model_step(library, duty, id) {
+        ChatModelStep::Ask => {}
+        ChatModelStep::File => {
+            let name = model_name(&model.label);
+            return Some(DownloadQuestion {
+                title: tr("A file is missing"),
+                text: fill(
+                    &tr("{} still needs a download of {} to work in IAMule."),
+                    &[&name, &size(&model.to_download)],
+                ),
+                file: true,
+                ..DownloadQuestion::default()
+            });
+        }
+        _ => return None,
     }
     let (fits, covered) = (!model.needs_network, model.network_covers);
     let whole = missing_size(model);
@@ -1350,7 +1546,422 @@ pub fn download_question(library: Option<&Library>, id: &str) -> Option<Download
         text,
         download: fits,
         network: covered,
+        file: false,
     })
+}
+
+/// The name of `id` in the library, or the id itself.
+fn name_of<'a>(library: Option<&'a Library>, id: &'a str) -> &'a str {
+    library_model(library, id).map_or(id, |model| model_name(&model.label))
+}
+
+/// The notice of an older app's pin to `id` that was taken back to Auto.
+pub fn unpinned_text(library: Option<&Library>, id: &str) -> String {
+    fill(
+        &tr("This PC was pinned to {} and is back in Auto."),
+        &[&name_of(library, id)],
+    )
+}
+
+/// The models this PC serves now, other than `id`, as a person reads them.
+fn served_besides(library: &Library, id: &str) -> String {
+    let names: Vec<&str> = (library.models.iter())
+        .filter(|m| m.serving_here && m.role != "draft" && m.id != id)
+        .map(|m| model_name(&m.label))
+        .collect();
+    names.join(", ")
+}
+
+/// What it takes to download before `model` can be asked (step `Ask`).
+fn ask_size(model: &LibraryModel) -> String {
+    if model.network_covers {
+        size(&model.lacking_bytes)
+    } else {
+        missing_size(model)
+    }
+}
+
+/// What is said of every model while the node does not answer.
+fn down_text(duty: &Duty) -> Option<String> {
+    Some(match duty.down? {
+        Down::Stopped => tr("Your node is stopped: start it to ask"),
+        Down::Silent => tr("Your node is not answering yet: wait a moment to ask"),
+    })
+}
+
+/// Who serves a model whose layers are all served now.
+fn served_text(model: &LibraryModel) -> String {
+    match (model.serving_here, model.serving_net) {
+        (true, false) => tr("Your PC already serves it"),
+        (true, true) => tr("Ready: your PC and the network serve it between them"),
+        (false, _) => tr("Ready: the network serves it. Your PC does not change"),
+    }
+}
+
+/// What choosing `model` in a chat does, in one sentence. It follows the same steps as
+/// the chat itself: see [`chat_model_step`].
+pub fn model_outcome(library: &Library, duty: &Duty, model: &LibraryModel) -> String {
+    if let Some(down) = down_text(duty) {
+        return down;
+    }
+    let id = &model.id;
+    match blocked(model, duty) {
+        Some(Blocked::Pinned) => {
+            let pinned = duty.pinned.as_deref().unwrap_or_default();
+            return fill(
+                &tr("Not available: your PC is pinned to {} and nobody serves it"),
+                &[&name_of(Some(library), pinned)],
+            );
+        }
+        Some(Blocked::NotSharing) => {
+            return tr("Not available: your PC is not sharing or is stopped, and nobody serves it");
+        }
+        Some(Blocked::TooBig) => {
+            return tr("Not available: it does not fit on your PC and nobody serves it");
+        }
+        None => {}
+    }
+    if model.downloading {
+        return tr("It is downloading");
+    }
+    if duty.pinned.as_deref() == Some(id) {
+        return if model.serving_here {
+            tr("Your PC is pinned to it and already serves it")
+        } else {
+            tr("Your PC is pinned to it")
+        };
+    }
+    if duty.serves(id) && duty.loading {
+        return tr("Your PC is loading it");
+    }
+    let covered = model.network_covers;
+    if duty.serves(id) && model.serving_here {
+        return if covered {
+            served_text(model)
+        } else {
+            tr("Your PC already serves it")
+        };
+    }
+    if !covered && duty.fetching.contains(id) {
+        return tr("Your PC is downloading it");
+    }
+    match chat_model_step(Some(library), duty, id) {
+        ChatModelStep::File => fill(
+            &tr("A file is missing: {} to download. You will be asked first"),
+            &[&size(&model.to_download)],
+        ),
+        ChatModelStep::Ask if covered => {
+            let line = match (model.serving_here, model.serving_net) {
+                (true, false) => tr(
+                    "Your PC already serves it. Asking takes a download of {}. You will be asked first",
+                ),
+                (true, true) => tr(
+                    "Your PC and the network serve it. Asking takes a download of {}. You will be asked first",
+                ),
+                (false, _) => tr(
+                    "The network serves it. Asking takes a download of {}. You will be asked first",
+                ),
+            };
+            fill(&line, &[&ask_size(model)])
+        }
+        ChatModelStep::Ask => fill(
+            &tr("It has to be downloaded: {}. You will be asked first"),
+            &[&ask_size(model)],
+        ),
+        _ if covered => served_text(model),
+        _ if duty.settling => tr("Checking who serves it…"),
+        // Also a loan the node has not taken up.
+        step if step == ChatModelStep::Lend || (duty.serves(id) && duty.can_lend) => {
+            match served_besides(library, id) {
+                other if other.is_empty() => tr("Your PC will load it while you use it"),
+                other => fill(
+                    &tr("Your PC will load it and stop serving {} while you use it"),
+                    &[&other],
+                ),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// What choosing Auto does in a chat that has `fixed` now.
+fn auto_outcome(
+    library: Option<&Library>,
+    duty: &Duty,
+    status: Option<&Status>,
+    fixed: Option<&str>,
+) -> String {
+    if let Some(down) = down_text(duty) {
+        return down;
+    }
+    if let Some(pinned) = &duty.pinned {
+        return fill(
+            &tr("Auto uses {} while your PC is pinned to it"),
+            &[&name_of(library, pinned)],
+        );
+    }
+    if fixed.is_some() && fixed == duty.loan.as_ref().map(|(id, _)| id.as_str()) {
+        return tr("Your PC goes back to Auto");
+    }
+    let waited = auto_wait(library, duty, status, || duty.download);
+    match library.zip(waited.and_then(|id| library_model(library, &id))) {
+        Some((library, model)) => model_outcome(library, duty, model),
+        None => tr("Ready: IAMule picks the model. Your PC does not change"),
+    }
+}
+
+/// The line beside the box to write in: what this chat talks to, and what sending does.
+/// Empty for a model that cannot be chosen, which has its own notice.
+pub fn chat_uses(
+    library: Option<&Library>,
+    duty: &Duty,
+    status: Option<&Status>,
+    fixed: Option<&str>,
+) -> String {
+    let Some(id) = fixed else {
+        let picks = chat_model_of(None, status);
+        return picks.map_or_else(
+            || tr("This chat uses Auto. Each chat keeps its own model."),
+            |id| {
+                fill(
+                    &tr("This chat uses Auto (now {}). Each chat keeps its own model."),
+                    &[&name_of(library, id)],
+                )
+            },
+        );
+    };
+    let name = name_of(library, id);
+    let uses = fill(&tr("This chat uses {}."), &[&name]);
+    let Some((library, model)) = library.zip(library_model(library, id)) else {
+        return uses;
+    };
+    if let Some(down) = down_text(duty) {
+        return down;
+    }
+    if blocked(model, duty).is_some() {
+        return String::new();
+    }
+    let free = !model.downloading && duty.pinned.as_deref() != Some(id);
+    let lent = duty.serves(id);
+    if free && lent && !duty.loading && model.serving_here {
+        return fill(
+            &tr("This chat uses {}, loaded on your PC while you use it."),
+            &[&name],
+        );
+    }
+    let loads = chat_model_step(Some(library), duty, id) == ChatModelStep::Lend
+        || (lent && duty.can_lend && !duty.loading && !model.serving_here);
+    if free && loads && !model.network_covers {
+        return fill(
+            &tr(
+                "When you send, your PC loads {}. If you do not use it for {} min, it goes back to Auto.",
+            ),
+            &[&name, &(LOAN_SECS / 60)],
+        );
+    }
+    let outcome = model_outcome(library, duty, model);
+    if outcome.is_empty() {
+        uses
+    } else if outcome.ends_with('…') {
+        format!("{uses} {outcome}")
+    } else {
+        format!("{uses} {outcome}.")
+    }
+}
+
+/// What the app knows of this PC and the network for the two lines over the chat.
+#[derive(Clone, Copy)]
+pub struct Now<'a> {
+    pub library: Option<&'a Library>,
+    pub status: Option<&'a Status>,
+    /// The node is not running.
+    pub stopped: bool,
+    pub api_up: bool,
+}
+
+/// The name of a model the node announces, as the selector says it.
+fn announced_name<'a>(now: Now<'a>, announced: &'a str) -> &'a str {
+    let id = (now.status)
+        .and_then(|s| s.network.iter().find(|m| m.name == announced))
+        .and_then(|m| m.id.as_deref());
+    id.and_then(|id| library_model(now.library, id))
+        .map_or_else(|| model_name(announced), |m| model_name(&m.label))
+}
+
+/// Whether the ranges of layers together reach all `layers` of a model.
+fn all_layers<'a>(ranges: impl Iterator<Item = &'a (u32, u32)>, layers: u32) -> bool {
+    let mut ranges: Vec<_> = ranges.collect();
+    ranges.sort();
+    let reached = ranges.iter().fold(0, |reached, &&(start, end)| {
+        if start <= reached {
+            reached.max(end)
+        } else {
+            reached
+        }
+    });
+    reached >= layers
+}
+
+/// What this node serves now: the model, and "serving X" or "serving part of X".
+fn served_now<'a>(now: Now<'a>) -> Option<(&'a str, String)> {
+    let layers = &now.status?.nodes.local.layers;
+    let held = (layers.iter()).find(|l| !l.tramos.is_empty() || !l.disk.is_empty())?;
+    let part = (now.status?.network.iter())
+        .find(|m| m.name == held.model)
+        .and_then(|m| {
+            let local = m.nodes.iter().find(|n| n.local)?;
+            Some(!all_layers(
+                local.serving.iter().chain(&local.disk),
+                m.layers?,
+            ))
+        })
+        .unwrap_or(false);
+    let name = announced_name(now, &held.model);
+    let said = if part {
+        tr("serving part of {}")
+    } else {
+        tr("serving {}")
+    };
+    Some((name, fill(&said, &[&name])))
+}
+
+/// What this PC is doing now.
+fn pc_state(now: Now, duty: &Duty, phase: Option<&Startup>) -> String {
+    let loading = |name: &str| fill(&tr("loading {}…"), &[&name]);
+    match phase {
+        Some(Startup::Switching) => return tr("changing models…"),
+        Some(Startup::Loading { model } | Startup::Warming { model }) => {
+            let name = announced_name(now, model);
+            // It already serves that one: the phase is behind.
+            return match served_now(now) {
+                Some((held, said)) if held == name && now.api_up && !duty.loading => said,
+                _ => loading(name),
+            };
+        }
+        _ => {}
+    }
+    if let Some((lent, _)) = duty.loan.as_ref().filter(|_| duty.loading) {
+        return loading(name_of(now.library, lent));
+    }
+    if !now.api_up {
+        return tr("starting…");
+    }
+    if let Some((_, serving)) = served_now(now) {
+        return serving;
+    }
+    match phase {
+        Some(Startup::Starting) => tr("starting…"),
+        Some(Startup::Reviewing) => tr("reviewing your models…"),
+        Some(Startup::Downloading) => tr("downloading a model…"),
+        Some(Startup::Nothing { why }) => match why {
+            Idle::NotSharing => tr("not sharing: serving no model"),
+            Idle::NoDownload => tr("not allowed to download: serving no model"),
+            Idle::NothingToTake => {
+                tr("serving no model: the network covers it or there is no room here")
+            }
+        },
+        _ if duty.settling => tr("checking…"),
+        _ => tr("serving no model"),
+    }
+}
+
+/// "Your PC: Auto · serving X": pinned, loaded for a chat or in Auto, and what it is doing.
+pub fn this_pc_line(now: Now, duty: &Duty, phase: Option<&Startup>) -> String {
+    let state = if now.stopped {
+        tr("node stopped")
+    } else {
+        pc_state(now, duty, phase)
+    };
+    let said = match (&duty.pinned, loaded_for_chat(now.library, duty)) {
+        (Some(pinned), _) => {
+            let wish = fill(&tr("pinned to {}"), &[&name_of(now.library, pinned)]);
+            format!("{wish} · {state}")
+        }
+        (None, Some((why, back))) => {
+            let lent = duty.loan.as_ref().map(|(id, _)| id.as_str());
+            let name = name_of(now.library, lent.unwrap_or_default());
+            // That it serves the model just named goes without saying.
+            if state == fill(&tr("serving {}"), &[&name]) {
+                format!("{why} · {back}")
+            } else {
+                format!("{why} · {state} · {back}")
+            }
+        }
+        (None, None) => format!("{} · {state}", tr("Auto")),
+    };
+    fill(&tr("Your PC: {}"), &[&said])
+}
+
+/// One model of the network and how many PCs hold it; `None` if nobody does.
+fn network_entry(now: Now, model: &NetworkModel) -> Option<String> {
+    let holds = |n: &&NodeShare| !n.serving.is_empty() || !n.disk.is_empty();
+    let holders: Vec<&NodeShare> = model.nodes.iter().filter(holds).collect();
+    // Only the catalogue's models: any node can announce any name.
+    let name = name_of(now.library, model.id.as_deref()?);
+    let loading = || Some(fill(&tr("{} (loading)"), &[&name]));
+    if model.state == NetworkState::Loading {
+        return loading();
+    }
+    if holders.is_empty() {
+        let taking = model.nodes.iter().any(|n| !n.loading.is_empty());
+        return taking.then(loading).flatten();
+    }
+    if model.state == NetworkState::Missing {
+        return Some(fill(&tr("{} (incomplete)"), &[&name]));
+    }
+    let (count, local) = (holders.len(), holders.iter().any(|n| n.local));
+    let mut who = match (count, local) {
+        (1, true) => tr("only yours"),
+        (_, true) => fill(&tr("{} PCs, counting yours"), &[&count]),
+        (_, false) => tr_n("{} PC", "{} PCs", count as u64),
+    };
+    let in_parts = count > 1
+        && model.layers.is_some_and(|layers| {
+            !(holders.iter()).any(|n| all_layers(n.serving.iter().chain(&n.disk), layers))
+        });
+    if in_parts {
+        who = fill(&tr("in parts across {}"), &[&who]);
+    }
+    Some(format!("{name} ({who})"))
+}
+
+/// "The network: X (1 PC) · Y (2 PCs, counting yours)".
+pub fn network_line(now: Now, internet: bool) -> String {
+    let said = if now.stopped {
+        tr("no data while your node is stopped")
+    } else {
+        match now.status.filter(|_| now.api_up) {
+            None => tr("checking…"),
+            Some(status) if status.nodes.connected_count() == 0 => tr("no other PC connected"),
+            Some(status) => join_or(
+                (status.network.iter())
+                    .filter_map(|model| network_entry(now, model))
+                    .collect(),
+                &tr("nobody serves a model now"),
+            ),
+        }
+    };
+    let line = if internet {
+        tr("The network: {}")
+    } else {
+        tr("The network (local only): {}")
+    };
+    fill(&line, &[&said])
+}
+
+/// How a model loaded for a chat is said: which and why, then when this PC is back in Auto.
+fn loaded_for_chat(library: Option<&Library>, duty: &Duty) -> Option<(String, String)> {
+    let (id, left) = duty.loan.as_ref()?;
+    let why = fill(
+        &tr("{}, because you chose it in a chat"),
+        &[&name_of(library, id)],
+    );
+    let back = if duty.in_use {
+        tr("back to Auto once you stop using it")
+    } else {
+        fill(&tr("back to Auto in {} min"), &[&left.div_ceil(60)])
+    };
+    Some((why, back))
 }
 
 /// `0..19` as a person reads it, "0 to 18"; several runs joined.
@@ -1577,48 +2188,34 @@ pub fn library_model<'a>(library: Option<&'a Library>, id: &str) -> Option<&'a L
     library?.models.iter().find(|model| model.id == id)
 }
 
-/// Whether a model cannot be had at all: neither this PC nor the network can run it.
-fn model_unavailable(model: &LibraryModel) -> bool {
-    !model.downloading && !usable(model)
-}
-
 /// Whether a chat can ask `id` now. Auto, an unknown model or an unknown library do not
-/// wait: the node decides. A model on disk or without nodes is asked as soon as the node
-/// has taken the choice (`selected`): its import or its layers are then the node's to
-/// settle, and the question waits for them like any other (the chat retries while loading).
-/// A model that cannot be had does not wait either: the label already says so.
-pub fn chat_model_ready(library: Option<&Library>, id: &str) -> bool {
+/// wait: the node decides. A missing file is asked about first, and a model this PC is to
+/// serve waits until the question takes the loan (when it is sent) and the node has it.
+/// One that cannot be chosen does not wait: the answer says why.
+pub fn chat_model_ready(library: Option<&Library>, duty: &Duty, id: &str) -> bool {
     let Some(model) = library_model(library, id) else {
-        return true;
+        // With no catalogue yet and a node of ours, the question waits: sent now,
+        // nobody would take the loan it may need.
+        // Not for ever: a catalogue that does not come leaves it to the answer.
+        return library.is_some() || duty.catalogue_overdue || !(duty.can_lend || duty.settling);
     };
-    if model_unavailable(model) {
-        return true;
-    }
-    !model.downloading
-        && match model.status.as_str() {
-            "listo" => true,
-            "en disco" => model.selected,
-            "cliente" => model.nodes > 0 || model.selected,
-            _ => false,
+    match step_by_state(model, duty, id) {
+        ChatModelStep::File | ChatModelStep::Lend => false,
+        ChatModelStep::Blocked => true,
+        ChatModelStep::Nothing | ChatModelStep::Ask => {
+            !model.downloading
+                && match model.status.as_str() {
+                    "listo" | "en disco" => {
+                        model.network_covers || !(duty.loading && duty.serves(id))
+                    }
+                    "cliente" => model.nodes > 0 || duty.serves(id),
+                    _ => false,
+                }
         }
+    }
 }
 
-/// Whether the chat still has orders to give for `id`: it is not ready to be asked, or it
-/// cannot be had and the person is to be told.
-pub fn chat_needs_orders(library: Option<&Library>, id: &str) -> bool {
-    !chat_model_ready(library, id) || chat_model_step(library, id) == ChatModelStep::Unavailable
-}
-
-/// Whether the poll gives the chat's orders for `id` again: only for the chat on screen with a
-/// question waiting (else they are given when a question is sent, and a chat that is not
-/// looked at never overrules the model the node serves now), or to warn of a model that cannot
-/// be had.
-pub fn chat_orders_due(library: Option<&Library>, id: &str, question_waits: bool) -> bool {
-    chat_needs_orders(library, id)
-        && (question_waits || chat_model_step(library, id) == ChatModelStep::Unavailable)
-}
-
-/// What choosing a model in the chat sets going.
+/// What a chat's model needs before it can be asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatModelStep {
     /// Nothing to order: ready, unknown, already downloading, or waiting for the network
@@ -1626,54 +2223,64 @@ pub enum ChatModelStep {
     Nothing,
     /// It is not on this PC: ask the person before downloading anything.
     Ask,
-    /// Tell the node to choose it (it imports it, or asks the network for its layers).
-    Choose,
-    /// Neither this PC nor the network can run it: warn instead of waiting.
-    Unavailable,
+    /// A file it needs to work here is missing: ask before downloading it.
+    File,
+    /// It is on this PC and nobody serves it: this PC serves it once a question is sent.
+    Lend,
+    /// It cannot be chosen (see [`why_not`]).
+    Blocked,
 }
 
-pub fn chat_model_step(library: Option<&Library>, id: &str) -> ChatModelStep {
+pub fn chat_model_step(library: Option<&Library>, duty: &Duty, id: &str) -> ChatModelStep {
     let Some(model) = library_model(library, id) else {
         return ChatModelStep::Nothing;
     };
-    if model_unavailable(model) {
-        return ChatModelStep::Unavailable;
+    match step_by_state(model, duty, id) {
+        // Too soon to say who serves what: nothing is lent nor offered for download.
+        ChatModelStep::Lend if duty.may_be_getting(id) => ChatModelStep::Nothing,
+        // Layers of it on their way here do not hide the small download asking takes.
+        ChatModelStep::Ask if duty.settling => ChatModelStep::Nothing,
+        step => step,
     }
+}
+
+/// [`chat_model_step`] by what is known of the model, however new that knowledge is.
+fn step_by_state(model: &LibraryModel, duty: &Duty, id: &str) -> ChatModelStep {
     if model.downloading {
         return ChatModelStep::Nothing;
+    }
+    if blocked(model, duty).is_some() {
+        return ChatModelStep::Blocked;
     }
     let fits = !model.needs_network;
     match model.status.as_str() {
         "parcial" | "no disponible" if fits || model.network_covers => ChatModelStep::Ask,
-        "parcial" | "no disponible" => ChatModelStep::Nothing,
         // With the client part and the layers out there, it is asked as it is: the node
         // of this PC is not told to take any.
-        "cliente" if model.network_covers => ChatModelStep::Nothing,
-        "cliente" if fits => ChatModelStep::Ask,
-        _ if model.selected => ChatModelStep::Nothing,
-        _ => ChatModelStep::Choose,
+        "cliente" if !model.network_covers && fits => ChatModelStep::Ask,
+        "en disco" if model.to_download.bytes > 0 => ChatModelStep::File,
+        "listo" | "en disco" if !model.network_covers && !duty.serves(id) => ChatModelStep::Lend,
+        _ => ChatModelStep::Nothing,
     }
 }
 
 /// What to do with a chat that waits for a model, once its state changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp {
-    /// Tell the node to choose it.
-    Choose,
     /// Now it can be had: ask the person before downloading.
     Ask,
     Wait,
-    /// Not this chat's any more, or it cannot be had.
+    /// Not this chat's any more, or nothing is left to ask.
     Drop,
 }
 
 pub fn follow_up(step: ChatModelStep, same_chat: bool, answered: bool) -> FollowUp {
     match step {
         _ if !same_chat => FollowUp::Drop,
-        ChatModelStep::Choose => FollowUp::Choose,
-        ChatModelStep::Ask if !answered => FollowUp::Ask,
-        ChatModelStep::Ask | ChatModelStep::Nothing => FollowUp::Wait,
-        ChatModelStep::Unavailable => FollowUp::Drop,
+        ChatModelStep::Ask | ChatModelStep::File if !answered => FollowUp::Ask,
+        ChatModelStep::Ask | ChatModelStep::File | ChatModelStep::Nothing => FollowUp::Wait,
+        // The loan is taken by the question itself, when it is sent.
+        ChatModelStep::Lend | ChatModelStep::Blocked => FollowUp::Drop,
     }
 }
 
@@ -1701,17 +2308,62 @@ pub fn node_fetching(
 /// may `download`).
 pub fn auto_wait(
     library: Option<&Library>,
+    duty: &Duty,
     status: Option<&Status>,
     download: impl FnOnce() -> bool,
 ) -> Option<String> {
     let id = chat_model_of(None, status)?;
     let model = library_model(library, id)?;
+    let step = chat_model_step(library, duty, id);
+    // Whoever answers it, this PC needs the file.
+    if step == ChatModelStep::File {
+        return Some(id.to_string());
+    }
     let lacks = matches!(model.status.as_str(), "parcial" | "no disponible");
     if !lacks || (model.serving_here && download()) {
         return None;
     }
-    (model.downloading || chat_model_step(library, id) == ChatModelStep::Ask)
+    // While it is too soon to say what to do, the question waits.
+    (model.downloading || duty.may_be_getting(id) || step == ChatModelStep::Ask)
         .then(|| id.to_string())
+}
+
+/// What the wait of a chat says. Once a question was sent (`asked`) for a model this PC
+/// is getting ready, it is named; else [`prepare_progress`].
+pub fn waiting_text(
+    library: Option<&Library>,
+    duty: &Duty,
+    id: &str,
+    asked: bool,
+) -> Option<String> {
+    let model = library_model(library, id)?;
+    let here = model.downloading || (duty.serves(id) && !model.network_covers);
+    // Downloading what takes asking it over the network: this PC is not to serve it.
+    let asks =
+        model.downloading && !duty.serves(id) && (model.network_covers || model.needs_network);
+    let line = if asks {
+        tr("Downloading what is needed to ask {}…")
+    } else {
+        tr("Preparing {} on your PC…")
+    };
+    (asked && here).then(|| fill(&line, &[&model_name(&model.label)]))
+}
+
+/// The wait of a queued question that wants another model than the one before.
+pub fn next_model_text(library: Option<&Library>, id: &str) -> Option<String> {
+    let model = library_model(library, id)?;
+    let line = tr("The next question uses {}: preparing it…");
+    Some(fill(&line, &[&model_name(&model.label)]))
+}
+
+/// What the chats list says of a chat; empty for nothing.
+pub fn mark_text(mark: Option<Mark>) -> String {
+    match mark {
+        Some(Mark::Writing) => tr("writing"),
+        Some(Mark::NewAnswer) => tr("new answer"),
+        Some(Mark::Waiting) => tr("waiting"),
+        None => String::new(),
+    }
 }
 
 /// What is happening to a model the chat waits for, from the real state.
@@ -1785,6 +2437,18 @@ pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
     ]
 }
 
+/// Characters from which an answer without code is worth keeping in a file.
+const SAVEABLE_CHARS: usize = 200;
+
+/// Whether an answer can be saved to a file: a whole one, long or with code.
+pub fn saveable(message: &Message) -> bool {
+    message.role == "assistant"
+        && !message.cut
+        && !message.looped
+        && !message.interrupted
+        && (message.content.contains("```") || message.content.chars().count() >= SAVEABLE_CHARS)
+}
+
 /// The line under the selector: only when it adds something, another model answering
 /// than the one it names (`picked` is the one Auto picks now).
 pub fn model_label(fixed: Option<&str>, picked: Option<&str>, answering: &str) -> String {
@@ -1792,8 +2456,8 @@ pub fn model_label(fixed: Option<&str>, picked: Option<&str>, answering: &str) -
         return String::new();
     }
     match fixed {
-        None => fill(&tr("Model: Auto · {}"), &[&answering]),
-        Some(fixed) => fill(&tr("Model: {} · served by {}"), &[&fixed, &answering]),
+        None => fill(&tr("Model: Auto · last answer: {}"), &[&answering]),
+        Some(fixed) => fill(&tr("Model: {} · last answer: {}"), &[&fixed, &answering]),
     }
 }
 
@@ -1851,7 +2515,7 @@ mod tests {
     use super::*;
     use crate::agents::Route;
     use crate::i18n::{decimal_in, tr_in};
-    use crate::status::{ModelPieces, NodeShare, Progress, Vote};
+    use crate::status::{ModelPieces, NodeShare, Progress, Reviewing, Vote};
 
     const FIXTURE: &str = include_str!("../tests/fixtures/status.json");
 
@@ -1884,6 +2548,51 @@ mod tests {
         assert_eq!(
             value("Clients of this PC"),
             tr("Credits received include what the clients on this PC asked for through this node.")
+        );
+    }
+
+    #[test]
+    fn the_review_band_says_how_far_it_is_and_what_keeps_being_served() {
+        const REVIEWING: &str = "Reviewing the models you already have: {} of {} GB.";
+        const KEEPS: &str = "This PC keeps serving {}.";
+        assert_eq!(
+            tr_in("es", REVIEWING),
+            "Revisando los modelos que ya tienes: {} de {} GB."
+        );
+        assert_eq!(tr_in("es", KEEPS), "Este PC sigue sirviendo {}.");
+        let mut status = fixture();
+        status.nodes.local.layers.clear();
+        assert_eq!(review_text(&status), "");
+        status.reviewing = Some(Reviewing {
+            done: 12_000_000_000,
+            total: 57_000_000_000,
+        });
+        let so_far = fill(&tr(REVIEWING), &[&12, &57]);
+        assert_eq!(review_text(&status), so_far);
+        status.nodes.local.layers = vec![crate::status::LayerStatus {
+            model: "Qwen3-4B-Q4_K_M.gguf".into(),
+            tramos: vec![crate::status::Tramo {
+                tramo: "0..18".into(),
+                trunk: true,
+            }],
+            ..Default::default()
+        }];
+        let keeps = fill(&tr(KEEPS), &[&"Qwen3-4B-Q4_K_M"]);
+        assert_eq!(review_text(&status), format!("{so_far} {keeps}"));
+        // Never past the end, and no figure for less than a GB.
+        status.nodes.local.layers.clear();
+        status.reviewing = Some(Reviewing {
+            done: 60_000_000_000,
+            total: 57_000_000_000,
+        });
+        assert_eq!(review_text(&status), fill(&tr(REVIEWING), &[&57, &57]));
+        status.reviewing = Some(Reviewing {
+            done: 0,
+            total: 999_999_999,
+        });
+        assert_eq!(
+            review_text(&status),
+            tr("Reviewing the models you already have…")
         );
     }
 
@@ -2169,7 +2878,7 @@ mod tests {
             model.disk_bytes = Memory::default();
             model.selected = false;
         }
-        assert_eq!(disk_view(&library), DiskView::default());
+        assert_eq!(disk_view(&library, &Duty::default()), DiskView::default());
         let (whole, part) = (&mut 0, &mut 1);
         library.models[*whole].status = "listo".into();
         library.models[*whole].disk_bytes = Memory { bytes: 2 << 30 };
@@ -2178,7 +2887,7 @@ mod tests {
         library.models[*part].disk_bytes = Memory { bytes: 1 << 30 };
         library.models[*part].local_layers = vec!["0..12".into()];
         library.models[*part].deletable = false;
-        let view = disk_view(&library);
+        let view = disk_view(&library, &Duty::default());
         assert_eq!(view.total, "3,0 GiB");
         let rows: Vec<(&str, &str, bool)> = (view.rows.iter())
             .map(|r| (r.size.as_str(), r.note.as_str(), r.can_delete))
@@ -2192,13 +2901,13 @@ mod tests {
         );
         // The chosen model and a running download keep it from being deleted.
         library.models[0].selected = true;
-        assert!(!disk_view(&library).rows[0].can_delete);
-        assert_eq!(disk_view(&library).rows[0].note, "en uso");
+        assert!(!disk_view(&library, &Duty::default()).rows[0].can_delete);
+        assert_eq!(disk_view(&library, &Duty::default()).rows[0].note, "en uso");
         library.models[0].selected = false;
         library.download.running = true;
-        assert!(!disk_view(&library).rows[0].can_delete);
+        assert!(!disk_view(&library, &Duty::default()).rows[0].can_delete);
         assert_eq!(
-            disk_view(&library).rows[0].note,
+            disk_view(&library, &Duty::default()).rows[0].note,
             "hay una descarga en curso"
         );
     }
@@ -2474,7 +3183,7 @@ mod tests {
                 revoked: false,
             }
         );
-        assert_eq!(rows[1].name, "Desconocida (OpenCode)");
+        assert_eq!(rows[1].name, "Programas sin clave (OpenCode)");
         assert_eq!(rows[1].state, "Sin clave");
         assert!(!rows[1].known);
         assert_eq!(rows[2].state, "Sin acceso");
@@ -2680,6 +3389,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_whole_answer_of_some_length_is_saved() {
+        let answer = |content: &str| Message {
+            role: "assistant".into(),
+            content: content.into(),
+            ..Message::default()
+        };
+        assert!(!saveable(&answer("Madrid")));
+        assert!(saveable(&answer(&"a".repeat(SAVEABLE_CHARS))));
+        assert!(saveable(&answer("```\nx\n```")));
+        let interrupted = Message {
+            interrupted: true,
+            ..answer(&"a".repeat(SAVEABLE_CHARS))
+        };
+        assert!(!saveable(&interrupted));
+    }
+
+    #[test]
     fn the_model_label_says_who_really_answers() {
         // Nothing to add to the selector: nothing is said.
         assert_eq!(model_label(None, Some("qwen3-4b"), ""), "");
@@ -2689,11 +3415,11 @@ mod tests {
         // Another model answers.
         assert_eq!(
             model_label(None, Some("qwen3-14b"), "qwen3-4b"),
-            "Modelo: Auto · qwen3-4b"
+            "Modelo: Auto · última respuesta: qwen3-4b"
         );
         assert_eq!(
             model_label(Some("qwen3-14b"), None, "qwen3-4b"),
-            "Modelo: qwen3-14b · atendido por qwen3-4b"
+            "Modelo: qwen3-14b · última respuesta: qwen3-4b"
         );
     }
 
@@ -2743,6 +3469,7 @@ mod tests {
             model.needs_network = false;
             model.network_can = false;
             model.downloading = false;
+            model.network_covers = false;
         }
         library.models[0].network_can = true;
         library.models[0].status = "listo".into();
@@ -2751,13 +3478,13 @@ mod tests {
         let mut status = Status::default();
         status.model.chosen = Some("qwen3-4b".into());
 
-        let options = chat_model_options(Some(&library), Some(&status), None);
+        let options = chat_model_options(Some(&library), Some(&status), None, &lending());
         let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, ["auto", "qwen3-4b", "qwen3.5-0.8b", "hy3"]);
         // Auto names the model it uses and shows that model's stars.
-        assert_eq!(options[0].label, "Auto · Qwen3-4B");
+        assert_eq!(options[0].label, "Auto · ahora Qwen3-4B");
         assert_eq!(options[0].sub, options[1].sub);
-        let idle = &chat_model_options(Some(&library), None, None)[0];
+        let idle = &chat_model_options(Some(&library), None, None, &lending())[0];
         assert_eq!((idle.label.as_str(), idle.sub.as_str()), ("Auto", ""));
         // Every model row has its three ratings; what is not rated says so.
         assert_eq!(
@@ -2780,23 +3507,18 @@ mod tests {
             options[1].help,
             "Lo puede este PC y la red · Completo en este equipo"
         );
-        assert!(
-            options[2]
-                .help
-                .starts_with("Solo este PC puede · Sin descargar"),
-            "{}",
-            options[2].help
-        );
-        assert!(options[3].help.starts_with("Ni este PC ni la red pueden"));
+        // What the outcome says is not said twice.
+        assert_eq!(options[2].help, "Solo este PC puede");
+        assert_eq!(options[3].help, "");
 
         // Closed: the chosen one, with who serves it now.
-        let auto = chat_model_current(Some(&library), Some(&status), None);
-        assert_eq!(auto.label, "Auto · Qwen3-4B");
+        let auto = chat_model_current(Some(&library), Some(&status), None, &lending());
+        assert_eq!(auto.label, "Auto · ahora Qwen3-4B");
         assert_eq!(auto.sub, options[1].sub);
         assert_eq!((auto.usable, auto.pc, auto.net), (Some(true), false, true));
         assert_eq!(auto.help, "Ahora lo sirve la red");
         library.models[0].serving_here = true;
-        let fixed = chat_model_current(Some(&library), Some(&status), Some("qwen3-4b"));
+        let fixed = chat_model_current(Some(&library), Some(&status), Some("qwen3-4b"), &lending());
         assert_eq!(fixed.label, "Qwen3-4B");
         assert_eq!((fixed.pc, fixed.net), (true, true));
         assert_eq!(fixed.sub, options[1].sub);
@@ -2828,7 +3550,7 @@ mod tests {
         model.total = Memory { bytes: 18 << 30 };
         model.downloaded = Memory { bytes: 0 };
         model.lacking_bytes = Memory { bytes: 900 << 20 };
-        let ask = |library: &Library| download_question(Some(library), &id).unwrap();
+        let ask = |library: &Library| download_question(Some(library), &lending(), &id).unwrap();
         // Fits, not covered: only the whole download.
         let question = ask(&library);
         assert_eq!(question.title, "Qwen3-4B no está en este PC");
@@ -2851,7 +3573,7 @@ mod tests {
         assert!(!question.text.contains("18,0 GiB"), "{}", question.text);
         // Does not fit and the layers are not spread: nothing to ask yet.
         library.models[0].network_covers = false;
-        assert_eq!(download_question(Some(&library), &id), None);
+        assert_eq!(download_question(Some(&library), &lending(), &id), None);
     }
 
     #[test]
@@ -2929,90 +3651,380 @@ mod tests {
         (library, id)
     }
 
+    fn lending() -> Duty {
+        Duty {
+            can_lend: true,
+            ..Duty::default()
+        }
+    }
+
+    fn pinned_to(id: &str) -> Duty {
+        Duty {
+            pinned: Some(id.into()),
+            ..lending()
+        }
+    }
+
     #[test]
-    fn a_model_is_ready_when_this_pc_or_the_node_can_take_it() {
-        // (status, selected, nodes, ready)
-        for (status, selected, nodes, ready) in [
-            ("listo", false, 0, true),
-            // On disk: the node imports it once it chose it, so the wait ends then.
+    fn a_model_is_ready_when_somebody_will_answer() {
+        // (status, served by this PC, nodes, ready)
+        for (status, serves, nodes, ready) in [
+            // Nobody serves it: this PC takes it when the question is sent.
+            ("listo", false, 0, false),
             ("en disco", false, 0, false),
             ("en disco", true, 0, true),
-            // A client with nodes is ready; without them the node's choice settles it.
+            // A client with nodes is ready; without them this PC's wish settles it.
             ("cliente", false, 2, true),
             ("cliente", false, 0, false),
             ("cliente", true, 0, true),
             ("parcial", true, 0, false),
             ("no disponible", false, 0, false),
         ] {
-            let (library, id) = with_state(status, selected, nodes);
+            let (mut library, id) = with_state(status, false, nodes);
+            library.models[0].network_covers = false;
+            let duty = if serves { pinned_to(&id) } else { lending() };
             assert_eq!(
-                chat_model_ready(Some(&library), &id),
+                chat_model_ready(Some(&library), &duty, &id),
                 ready,
-                "{status} selected={selected} nodes={nodes}"
+                "{status} serves={serves} nodes={nodes}"
             );
         }
         let (library, _) = with_state("listo", false, 0);
-        assert!(chat_model_ready(Some(&library), "auto"));
-        assert!(chat_model_ready(None, "qwen3-4b"));
+        assert!(chat_model_ready(Some(&library), &lending(), "auto"));
+        // With no catalogue and no node to lend, the node decides.
+        assert!(chat_model_ready(None, &Duty::default(), "qwen3-4b"));
+    }
+
+    #[test]
+    fn a_model_nobody_serves_is_taken_by_this_pc() {
+        for status in ["listo", "en disco"] {
+            let (mut library, id) = with_state(status, false, 0);
+            library.models[0].network_covers = false;
+            let step = |library: &Library, duty: &Duty| chat_model_step(Some(library), duty, &id);
+            assert_eq!(step(&library, &lending()), ChatModelStep::Lend);
+            assert!(!chat_model_ready(Some(&library), &lending(), &id));
+            // What the network serves is not what this PC is told to serve.
+            library.models[0].selected = true;
+            assert_eq!(step(&library, &lending()), ChatModelStep::Lend);
+            // Lent or pinned: it is asked, once the node has it up.
+            let lent = Duty {
+                loan: Some((id.clone(), 900)),
+                ..lending()
+            };
+            for duty in [&lent, &pinned_to(&id)] {
+                assert_eq!(step(&library, duty), ChatModelStep::Nothing);
+                assert!(chat_model_ready(Some(&library), duty, &id));
+            }
+            let switching = Duty {
+                loading: true,
+                ..lent.clone()
+            };
+            assert!(!chat_model_ready(Some(&library), &switching, &id));
+            // Pinned to another, or not sharing: it cannot be chosen, and nothing waits.
+            for duty in [&pinned_to("other"), &Duty::default()] {
+                assert_eq!(step(&library, duty), ChatModelStep::Blocked);
+                assert!(chat_model_ready(Some(&library), duty, &id));
+                assert!(!why_not(Some(&library), duty, &id).is_empty());
+            }
+            // Somebody serves it: asked with no more ado.
+            library.models[0].network_covers = true;
+            assert_eq!(step(&library, &lending()), ChatModelStep::Nothing);
+            assert!(chat_model_ready(Some(&library), &lending(), &id));
+        }
     }
 
     #[test]
     fn choosing_a_model_orders_what_its_state_needs() {
-        // (status, selected, nodes, step)
-        for (status, selected, nodes, step) in [
-            ("listo", false, 0, ChatModelStep::Choose),
-            ("listo", true, 0, ChatModelStep::Nothing),
-            // On disk the node is told to choose it, which imports it.
-            ("en disco", false, 0, ChatModelStep::Choose),
+        // (status, step)
+        for (status, step) in [
+            ("listo", ChatModelStep::Lend),
+            ("en disco", ChatModelStep::Lend),
             // Only the client part, nobody covers it and it fits: ask for the whole.
-            ("cliente", false, 0, ChatModelStep::Ask),
-            ("parcial", false, 0, ChatModelStep::Ask),
-            ("no disponible", false, 0, ChatModelStep::Ask),
+            ("cliente", ChatModelStep::Ask),
+            ("parcial", ChatModelStep::Ask),
+            ("no disponible", ChatModelStep::Ask),
         ] {
-            let (library, id) = with_state(status, selected, nodes);
+            let (mut library, id) = with_state(status, false, 0);
+            library.models[0].network_covers = false;
             assert_eq!(
-                chat_model_step(Some(&library), &id),
+                chat_model_step(Some(&library), &lending(), &id),
                 step,
-                "{status} selected={selected}"
+                "{status}"
             );
         }
+        let step = |library: &Library, id: &str| chat_model_step(Some(library), &lending(), id);
         // Downloading: nothing more to order.
         let (mut library, id) = with_state("parcial", false, 0);
         library.models[0].downloading = true;
-        assert_eq!(chat_model_step(Some(&library), &id), ChatModelStep::Nothing);
-        // Neither this PC nor the network: warn, do not download.
+        assert_eq!(step(&library, &id), ChatModelStep::Nothing);
+        // Too big and nobody serves it: warn, do not download, whatever the network offers.
         let (mut library, id) = with_state("no disponible", false, 0);
         library.models[0].needs_network = true;
-        assert_eq!(
-            chat_model_step(Some(&library), &id),
-            ChatModelStep::Unavailable
-        );
-        assert!(chat_model_ready(Some(&library), &id), "it does not wait");
-        // The network offers the memory but has not spread the layers: wait, ask nothing.
         library.models[0].network_can = true;
-        assert_eq!(chat_model_step(Some(&library), &id), ChatModelStep::Nothing);
+        assert_eq!(step(&library, &id), ChatModelStep::Blocked);
+        assert!(
+            chat_model_ready(Some(&library), &lending(), &id),
+            "it does not wait"
+        );
         // It covers it all: it can be asked over the network.
         library.models[0].network_covers = true;
-        assert_eq!(chat_model_step(Some(&library), &id), ChatModelStep::Ask);
-        // With the client part there, it is asked as it is: no node is told anything.
+        assert_eq!(step(&library, &id), ChatModelStep::Ask);
+        // With the client part there, it is asked as it is: nothing is told to this PC.
         library.models[0].status = "cliente".into();
         library.models[0].nodes = 1;
-        assert_eq!(chat_model_step(Some(&library), &id), ChatModelStep::Nothing);
-        assert_eq!(chat_model_step(None, &id), ChatModelStep::Nothing);
+        assert_eq!(step(&library, &id), ChatModelStep::Nothing);
+        assert_eq!(
+            chat_model_step(None, &lending(), &id),
+            ChatModelStep::Nothing
+        );
 
-        // A model that is not ready, or cannot be had, still has orders; a ready one has none.
-        let (ready, id) = with_state("listo", true, 0);
-        assert!(!chat_needs_orders(Some(&ready), &id));
-        let (disk, id) = with_state("en disco", false, 0);
-        assert!(chat_needs_orders(Some(&disk), &id));
-        assert!(!chat_needs_orders(None, &id));
-        // Orders again only for a waiting question (or to warn); never for a chat nobody asks.
-        assert!(chat_orders_due(Some(&disk), &id, true));
-        assert!(!chat_orders_due(Some(&disk), &id, false));
-        let (mut gone, id) = with_state("no disponible", false, 0);
-        gone.models[0].needs_network = true;
-        assert!(chat_orders_due(Some(&gone), &id, false));
-        assert!(!chat_orders_due(Some(&ready), &id, true));
+        // What is on this PC and ready does not wait; what nobody serves yet does.
+        let (ready, id) = with_state("listo", false, 0);
+        assert!(chat_model_ready(Some(&ready), &pinned_to(&id), &id));
+        let (mut disk, id) = with_state("en disco", false, 0);
+        disk.models[0].network_covers = false;
+        assert!(!chat_model_ready(Some(&disk), &lending(), &id));
+    }
+
+    #[test]
+    fn a_question_sent_while_the_node_settles_waits() {
+        for status in ["listo", "en disco"] {
+            let (mut library, id) = with_state(status, false, 0);
+            library.models[0].network_covers = false;
+            let settling = Duty {
+                settling: true,
+                ..lending()
+            };
+            let fetching = Duty {
+                fetching: [id.clone()].into(),
+                ..lending()
+            };
+            let not_sharing = Duty {
+                settling: true,
+                ..Duty::default()
+            };
+            for duty in [&settling, &fetching, &not_sharing] {
+                let step = chat_model_step(Some(&library), duty, &id);
+                assert_eq!(step, ChatModelStep::Nothing, "{duty:?}");
+                assert!(!chat_model_ready(Some(&library), duty, &id), "{duty:?}");
+                assert!(why_not(Some(&library), duty, &id).is_empty(), "{duty:?}");
+            }
+            let other = Duty {
+                fetching: ["other".to_string()].into(),
+                ..lending()
+            };
+            let step = chat_model_step(Some(&library), &other, &id);
+            assert_eq!(step, ChatModelStep::Lend);
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_asked_about_whoever_answers() {
+        let (mut library, id) = with_state("en disco", false, 1);
+        library.models[0].to_download = Memory { bytes: 11 << 20 };
+        for covers in [false, true] {
+            library.models[0].network_covers = covers;
+            let step = chat_model_step(Some(&library), &lending(), &id);
+            assert_eq!(step, ChatModelStep::File);
+            assert!(!chat_model_ready(Some(&library), &lending(), &id));
+        }
+        let question = download_question(Some(&library), &lending(), &id).unwrap();
+        assert_eq!(
+            question.text,
+            "A Qwen3-4B le falta por descargar 11,0 MiB para funcionar en IAMule."
+        );
+        assert_eq!(
+            (question.file, question.download, question.network),
+            (true, false, false)
+        );
+        let mut status = Status::default();
+        status.model.chosen = Some(id.clone());
+        let waits = auto_wait(Some(&library), &lending(), Some(&status), || true);
+        assert_eq!(waits, Some(id.clone()), "an Auto chat too");
+        // It cannot be chosen: nothing is downloaded for it.
+        library.models[0].network_covers = false;
+        let step = chat_model_step(Some(&library), &Duty::default(), &id);
+        assert_eq!(step, ChatModelStep::Blocked);
+    }
+
+    #[test]
+    fn a_model_nobody_covers_that_does_not_fit_is_not_waited_for() {
+        for status in ["cliente", "parcial", "no disponible", "listo", "en disco"] {
+            let (mut library, id) = with_state(status, false, 0);
+            let model = &mut library.models[0];
+            model.needs_network = true;
+            model.network_can = true;
+            model.network_covers = false;
+            let step = chat_model_step(Some(&library), &lending(), &id);
+            assert_eq!(step, ChatModelStep::Blocked, "{status}");
+            assert!(
+                chat_model_ready(Some(&library), &lending(), &id),
+                "{status}"
+            );
+            assert_eq!(
+                why_not(Some(&library), &lending(), &id),
+                "Nadie está sirviendo Qwen3-4B ahora, y no cabe entero en este PC.",
+            );
+            // The first reason that applies is the one said.
+            assert_eq!(
+                why_not(Some(&library), &pinned_to("qwen3.5-0.8b"), &id),
+                "Nadie está sirviendo Qwen3-4B ahora, y este PC está fijado a Qwen3.5-0.8B."
+            );
+            assert_eq!(
+                why_not(Some(&library), &Duty::default(), &id),
+                "Nadie está sirviendo Qwen3-4B ahora, y este PC no está compartiendo o su \
+                 nodo está parado."
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_and_a_loan_are_both_served() {
+        let both = Duty {
+            pinned: Some("qwen3.5-0.8b".into()),
+            loan: Some(("qwen3-4b".into(), 61)),
+            ..lending()
+        };
+        assert!(both.serves("qwen3-4b") && both.serves("qwen3.5-0.8b"));
+        assert!(!both.serves("hy3"));
+    }
+
+    #[test]
+    fn only_a_whole_model_that_is_not_the_draft_can_be_pinned() {
+        let mut library = library_fixture();
+        library.download.running = false;
+        for model in &mut library.models {
+            model.disk_bytes = Memory { bytes: 1 << 30 };
+            model.selected = false;
+            model.deletable = true;
+            model.status = "listo".into();
+        }
+        let id = library.models[0].id.clone();
+        library.models[1].status = "parcial".into();
+        library.models[2].role = "draft".into();
+        let rows = disk_view(&library, &Duty::default()).rows;
+        let pins: Vec<bool> = rows.iter().map(|r| r.can_pin).collect();
+        assert_eq!(pins[..3], [true, false, false]);
+        library.models[0].status = "en disco".into();
+        assert!(disk_view(&library, &Duty::default()).rows[0].can_pin);
+        // Pinned: nothing to pin, said in its note, and not deleted.
+        let row = &disk_view(&library, &pinned_to(&id)).rows[0];
+        assert_eq!(
+            (row.can_pin, row.can_delete, row.note.as_str()),
+            (false, false, "fijado")
+        );
+        // Lent: in use.
+        let lent = Duty {
+            loan: Some((id, 60)),
+            ..lending()
+        };
+        let row = &disk_view(&library, &lent).rows[0];
+        assert_eq!(
+            (row.can_pin, row.can_delete, row.note.as_str()),
+            (true, false, "en uso")
+        );
+    }
+
+    #[test]
+    fn the_selector_and_the_chat_follow_one_rule() {
+        struct Case {
+            name: &'static str,
+            status: &'static str,
+            needs_network: bool,
+            covers: bool,
+            duty: Duty,
+            usable: bool,
+        }
+        let case = |name, status, needs_network, covers, duty, usable| Case {
+            name,
+            status,
+            needs_network,
+            covers,
+            duty,
+            usable,
+        };
+        let settling = Duty {
+            settling: true,
+            ..Duty::default()
+        };
+        for c in [
+            case(
+                "in the network",
+                "no disponible",
+                true,
+                true,
+                Duty::default(),
+                true,
+            ),
+            case("fits", "listo", false, false, lending(), true),
+            case(
+                "fits, to download",
+                "no disponible",
+                false,
+                false,
+                lending(),
+                true,
+            ),
+            case(
+                "does not fit",
+                "no disponible",
+                true,
+                false,
+                lending(),
+                false,
+            ),
+            case("disk only", "en disco", true, false, lending(), false),
+            case(
+                "pinned elsewhere",
+                "listo",
+                false,
+                false,
+                pinned_to("hy3"),
+                false,
+            ),
+            case(
+                "pinned to it",
+                "en disco",
+                true,
+                false,
+                pinned_to("qwen3-4b"),
+                true,
+            ),
+            case("not sharing", "listo", false, false, Duty::default(), false),
+            case(
+                "not sharing, to download",
+                "no disponible",
+                false,
+                false,
+                Duty::default(),
+                false,
+            ),
+            case("just started", "listo", false, false, settling, true),
+        ] {
+            let (mut library, id) = with_state(c.status, false, 0);
+            let model = &mut library.models[0];
+            model.needs_network = c.needs_network;
+            model.network_covers = c.covers;
+            // What the network could run if it were asked to is not enough.
+            model.network_can = true;
+            let row = &chat_model_options(Some(&library), None, None, &c.duty)[1];
+            assert_eq!(row.usable, Some(c.usable), "{}: selector", c.name);
+            let step = chat_model_step(Some(&library), &c.duty, &id);
+            assert_eq!(step != ChatModelStep::Blocked, c.usable, "{}: chat", c.name);
+            if !c.usable {
+                assert!(
+                    row.outcome.starts_with("No disponible"),
+                    "{}: {}",
+                    c.name,
+                    row.outcome
+                );
+                assert!(
+                    !why_not(Some(&library), &c.duty, &id).is_empty(),
+                    "{}",
+                    c.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -3038,12 +4050,14 @@ mod tests {
     fn a_chat_waiting_for_a_model_asks_once_it_can_be_had() {
         use ChatModelStep::*;
         for (step, same_chat, answered, follow) in [
-            (Choose, true, false, FollowUp::Choose),
+            (Lend, true, false, FollowUp::Drop),
+            (Blocked, true, false, FollowUp::Drop),
+            (File, true, false, FollowUp::Ask),
+            (File, true, true, FollowUp::Wait),
             (Ask, true, false, FollowUp::Ask),
             // Answered already: the download is on its way or said why it failed.
             (Ask, true, true, FollowUp::Wait),
             (Nothing, true, false, FollowUp::Wait),
-            (Unavailable, true, false, FollowUp::Drop),
             (Ask, false, false, FollowUp::Drop),
         ] {
             assert_eq!(
@@ -3059,8 +4073,9 @@ mod tests {
         let (mut library, id) = with_state("no disponible", false, 0);
         let mut status = Status::default();
         status.model.chosen = Some(id.clone());
-        let waits =
-            |library: &Library, download| auto_wait(Some(library), Some(&status), || download);
+        let waits = |library: &Library, download| {
+            auto_wait(Some(library), &lending(), Some(&status), || download)
+        };
         assert_eq!(waits(&library, false), Some(id.clone()));
         assert_eq!(waits(&library, true), Some(id.clone()));
         // The node holds layers of it and may download: it brings the rest itself.
@@ -3080,7 +4095,7 @@ mod tests {
             library.models[0].needs_network = false;
             assert_eq!(waits(&library, false), None, "{status_text}");
         }
-        assert_eq!(auto_wait(None, Some(&status), || false), None);
+        assert_eq!(auto_wait(None, &lending(), Some(&status), || false), None);
     }
 
     #[test]
@@ -3100,22 +4115,6 @@ mod tests {
         .unwrap();
         assert!(node_fetching(None, Some(&rows), "hy3"));
         assert!(!node_fetching(None, Some(&rows), "qwen3-14b"));
-    }
-
-    #[test]
-    fn a_model_whole_on_disk_can_be_chosen_however_big() {
-        for status in ["listo", "en disco"] {
-            let (mut library, id) = with_state(status, false, 0);
-            library.models[0].needs_network = true;
-            library.models[0].network_can = false;
-            assert_eq!(
-                chat_model_step(Some(&library), &id),
-                ChatModelStep::Choose,
-                "{status}"
-            );
-            let row = &chat_model_options(Some(&library), None, None)[1];
-            assert_eq!((row.usable, row.pc), (Some(true), true), "{status}");
-        }
     }
 
     #[test]
@@ -3201,5 +4200,483 @@ mod tests {
         assert_eq!(prepare_progress(Some(&library), &id), "Importando modelo…");
         library.models[0].status = "cliente".into();
         assert_eq!(prepare_progress(Some(&library), &id), "Repartiendo capas…");
+    }
+
+    /// With the start screen skipped the catalogue may not be there yet: a question to
+    /// a fixed model waits for it, so that its loan is taken.
+    #[test]
+    fn a_question_before_the_catalogue_waits_for_it() {
+        assert!(!chat_model_ready(None, &lending(), "qwen3-4b"));
+        assert!(
+            chat_model_ready(None, &Duty::default(), "qwen3-4b"),
+            "no node of ours"
+        );
+    }
+
+    /// The node bringing layers of a model the network already serves does not hide the
+    /// small download that asking it takes.
+    #[test]
+    fn a_download_is_offered_while_the_node_brings_the_model() {
+        let (mut library, id) = with_state("no disponible", false, 2);
+        library.models[0].network_covers = true;
+        let fetching = Duty {
+            fetching: [id.clone()].into(),
+            ..lending()
+        };
+        let step = chat_model_step(Some(&library), &fetching, &id);
+        assert_eq!(step, ChatModelStep::Ask);
+        assert!(download_question(Some(&library), &fetching, &id).is_some());
+    }
+
+    /// Nothing is offered for download while it is too soon to say who serves what.
+    #[test]
+    fn a_download_is_not_offered_while_the_node_settles() {
+        let (library, id) = with_state("no disponible", false, 0);
+        let settling = Duty {
+            settling: true,
+            ..lending()
+        };
+        let step = chat_model_step(Some(&library), &settling, &id);
+        assert_eq!(step, ChatModelStep::Nothing);
+        assert!(!chat_model_ready(Some(&library), &settling, &id));
+        assert_eq!(download_question(Some(&library), &settling, &id), None);
+        let mut status = Status::default();
+        status.model.chosen = Some(id.clone());
+        let waits = auto_wait(Some(&library), &settling, Some(&status), || true);
+        assert_eq!(waits, Some(id), "an Auto chat waits too");
+    }
+
+    /// The fixture's first model (on this PC, fits, served by nobody) with `change`
+    /// applied, and a second one that this PC serves whole.
+    fn served_library(change: impl FnOnce(&mut LibraryModel)) -> Library {
+        let mut library = library_fixture();
+        for model in &mut library.models {
+            (model.serving_here, model.serving_net) = (false, false);
+            model.network_covers = false;
+            model.downloading = false;
+        }
+        let other = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        (other.serving_here, other.network_covers) = (true, true);
+        change(&mut library.models[0]);
+        library
+    }
+
+    /// This PC holds it whole.
+    fn whole_here(model: &mut LibraryModel) {
+        (model.serving_here, model.network_covers) = (true, true);
+    }
+
+    /// Part of its layers are here and the rest elsewhere.
+    fn split(model: &mut LibraryModel) {
+        whole_here(model);
+        model.serving_net = true;
+    }
+
+    fn only_network(model: &mut LibraryModel) {
+        (model.serving_net, model.network_covers) = (true, true);
+    }
+
+    fn lent_to(id: &str) -> Duty {
+        Duty {
+            loan: Some((id.into(), 600)),
+            ..lending()
+        }
+    }
+
+    fn outcome(library: &Library, duty: &Duty) -> String {
+        model_outcome(library, duty, &library.models[0])
+    }
+
+    fn uses(library: &Library, duty: &Duty) -> String {
+        chat_uses(Some(library), duty, None, Some("qwen3-4b"))
+    }
+
+    #[test]
+    fn a_covered_model_says_who_serves_it() {
+        for (change, list, line) in [
+            (
+                whole_here as fn(&mut LibraryModel),
+                "Tu PC ya lo sirve",
+                "Este chat usa Qwen3-4B. Tu PC ya lo sirve.",
+            ),
+            (
+                split,
+                "Listo: lo sirven entre tu PC y la red",
+                "Este chat usa Qwen3-4B. Listo: lo sirven entre tu PC y la red.",
+            ),
+            (
+                only_network,
+                "Listo: lo sirve la red. Tu PC no cambia",
+                "Este chat usa Qwen3-4B. Listo: lo sirve la red. Tu PC no cambia.",
+            ),
+        ] {
+            let library = served_library(change);
+            assert_eq!(outcome(&library, &lending()), list);
+            assert_eq!(uses(&library, &lending()), line);
+        }
+        let asked = served_library(|m| {
+            only_network(m);
+            m.status = "no disponible".into();
+            m.lacking_bytes.bytes = 1 << 30;
+        });
+        assert_eq!(
+            outcome(&asked, &lending()),
+            "Lo sirve la red. Para preguntarle hay que descargar 1,0 GiB. Se te preguntará antes"
+        );
+    }
+
+    #[test]
+    fn a_model_nobody_serves_says_what_this_pc_will_do() {
+        let library = served_library(|_| {});
+        assert_eq!(
+            outcome(&library, &lending()),
+            "Lo cargará tu PC y dejará de servir Qwen3.5-0.8B mientras lo uses"
+        );
+        assert_eq!(
+            uses(&library, &lending()),
+            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
+        );
+        // Only a part here: it loads the rest.
+        let part = served_library(|m| m.serving_here = true);
+        assert_eq!(
+            outcome(&part, &lending()),
+            "Lo cargará tu PC y dejará de servir Qwen3.5-0.8B mientras lo uses"
+        );
+        assert_eq!(
+            uses(&part, &lending()),
+            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
+        );
+        let settling = Duty {
+            settling: true,
+            ..lending()
+        };
+        assert_eq!(outcome(&library, &settling), "Comprobando quién lo sirve…");
+        let fetching = Duty {
+            fetching: ["qwen3-4b".to_string()].into(),
+            ..lending()
+        };
+        assert_eq!(outcome(&library, &fetching), "Tu PC lo está descargando");
+        let downloading = served_library(|m| m.downloading = true);
+        assert_eq!(outcome(&downloading, &lending()), "Se está descargando");
+        let missing = served_library(|m| {
+            m.status = "no disponible".into();
+            m.downloaded.bytes = 0;
+        });
+        assert_eq!(
+            outcome(&missing, &lending()),
+            "Hay que descargar 2,9 GiB. Se te preguntará antes"
+        );
+    }
+
+    #[test]
+    fn a_model_on_loan_is_loaded_only_once_this_pc_serves_it() {
+        let lent = lent_to("qwen3-4b");
+        let loaded = served_library(whole_here);
+        assert_eq!(outcome(&loaded, &lent), "Tu PC ya lo sirve");
+        assert_eq!(
+            uses(&loaded, &lent),
+            "Este chat usa Qwen3-4B, cargado en tu PC mientras lo uses."
+        );
+        let not_yet = served_library(|_| {});
+        let loading = Duty {
+            loading: true,
+            ..lent.clone()
+        };
+        assert_eq!(outcome(&not_yet, &loading), "Tu PC lo está cargando");
+        assert_eq!(
+            uses(&not_yet, &loading),
+            "Este chat usa Qwen3-4B. Tu PC lo está cargando."
+        );
+        assert_eq!(
+            uses(&not_yet, &lent),
+            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_chosen_says_why() {
+        let library = served_library(|_| {});
+        assert_eq!(
+            outcome(&library, &pinned_to("hy3")),
+            "No disponible: tu PC está fijado a Hy3 y nadie lo sirve"
+        );
+        assert_eq!(
+            outcome(&library, &Duty::default()),
+            "No disponible: tu PC no comparte o está parado, y nadie lo sirve"
+        );
+        let big = served_library(|m| m.needs_network = true);
+        assert_eq!(
+            outcome(&big, &lending()),
+            "No disponible: no cabe en tu PC y nadie lo sirve"
+        );
+        // The box has its own notice.
+        assert_eq!(uses(&library, &Duty::default()), "");
+    }
+
+    #[test]
+    fn a_pin_says_it_serves_only_when_it_does() {
+        let pinned = pinned_to("qwen3-4b");
+        assert_eq!(
+            outcome(&served_library(|_| {}), &pinned),
+            "Tu PC está fijado a él"
+        );
+        assert_eq!(
+            uses(&served_library(whole_here), &pinned),
+            "Este chat usa Qwen3-4B. Tu PC está fijado a él y ya lo sirve."
+        );
+    }
+
+    #[test]
+    fn a_node_that_does_not_answer_says_only_that() {
+        let library = served_library(whole_here);
+        for (down, said) in [
+            (
+                Down::Stopped,
+                "Tu nodo está parado: arráncalo para preguntar",
+            ),
+            (
+                Down::Silent,
+                "Tu nodo aún no responde: espera un momento para preguntar",
+            ),
+        ] {
+            let duty = Duty {
+                down: Some(down),
+                ..lending()
+            };
+            for row in chat_model_options(Some(&library), None, None, &duty) {
+                assert_eq!(row.outcome, said, "{}", row.id);
+                // Neither green nor red: nobody can tell.
+                assert!(row.usable.is_none(), "{}", row.id);
+            }
+            assert_eq!(uses(&library, &duty), said);
+            assert_eq!(why_not(Some(&library), &duty, "hy3"), "");
+            let closed = chat_model_current(Some(&library), None, Some("qwen3-4b"), &duty);
+            assert_eq!((closed.help.as_str(), closed.pc), (said, false));
+        }
+    }
+
+    #[test]
+    fn choosing_auto_says_what_happens_to_this_pc() {
+        let lent = lent_to("qwen3-4b");
+        let said = |duty: &Duty, fixed| auto_outcome(None, duty, None, fixed);
+        assert_eq!(said(&lent, Some("qwen3-4b")), "Tu PC vuelve a Auto");
+        assert_eq!(
+            said(&lent, Some("hy3")),
+            "Listo: IAMule elige el modelo. Tu PC no cambia"
+        );
+        assert_eq!(
+            said(&pinned_to("hy3"), None),
+            "Auto usa hy3 mientras tu PC esté fijado a él"
+        );
+        assert_eq!(
+            chat_uses(None, &lending(), None, None),
+            "Este chat usa Auto. Cada chat guarda su modelo."
+        );
+        // What Auto picks has to be downloaded, unless the node does it by itself.
+        let status = holding((0, 36), &[]);
+        let mut picked = status.clone();
+        picked.model.chosen = Some("qwen3-4b".into());
+        let library = served_library(|m| {
+            split(m);
+            m.status = "parcial".into();
+            m.lacking_bytes.bytes = 1 << 30;
+        });
+        let auto = |duty: &Duty| auto_outcome(Some(&library), duty, Some(&picked), None);
+        assert_eq!(
+            auto(&lending()),
+            "Lo sirven entre tu PC y la red. Para preguntarle hay que descargar 1,0 GiB. Se te \
+             preguntará antes"
+        );
+        let may = Duty {
+            download: true,
+            ..lending()
+        };
+        assert_eq!(auto(&may), "Listo: IAMule elige el modelo. Tu PC no cambia");
+    }
+
+    fn node_now<'a>(library: &'a Library, status: &'a Status) -> Now<'a> {
+        Now {
+            library: Some(library),
+            status: Some(status),
+            stopped: false,
+            api_up: true,
+        }
+    }
+
+    /// A status where this node holds `range` of the 36 layers of Qwen3-4B, and each
+    /// peer of `peers` another range.
+    fn holding(range: (u32, u32), peers: &[(u32, u32)]) -> Status {
+        let mut status = Status::default();
+        let share = |local, range| NodeShare {
+            local,
+            serving: vec![range],
+            ..NodeShare::default()
+        };
+        let mut nodes = vec![share(true, range)];
+        nodes.extend(peers.iter().map(|&range| share(false, range)));
+        status.nodes.connected = peers.len() as u32;
+        status.nodes.local.layers = vec![LayerStatus {
+            model: "Qwen3-4B.gguf".into(),
+            tramos: vec![Default::default()],
+            ..LayerStatus::default()
+        }];
+        status.network = vec![NetworkModel {
+            name: "Qwen3-4B.gguf".into(),
+            id: Some("qwen3-4b".into()),
+            layers: Some(36),
+            covered: 36,
+            state: NetworkState::Ready,
+            tokens_per_second: None,
+            nodes,
+        }];
+        status
+    }
+
+    #[test]
+    fn the_line_of_this_pc_says_pin_or_loan_and_what_it_does() {
+        let library = library_fixture();
+        let status = holding((0, 36), &[]);
+        let now = node_now(&library, &status);
+        let line = |duty: &Duty, phase: Option<&Startup>| this_pc_line(now, duty, phase);
+        assert_eq!(line(&lending(), None), "Tu PC: Auto · sirviendo Qwen3-4B");
+        assert_eq!(
+            line(&pinned_to("qwen3-4b"), None),
+            "Tu PC: fijado a Qwen3-4B · sirviendo Qwen3-4B"
+        );
+        let lent = Duty {
+            loan: Some(("qwen3-4b".into(), 61)),
+            loading: true,
+            ..lending()
+        };
+        assert_eq!(
+            line(&lent, None),
+            "Tu PC: Qwen3-4B, porque lo elegiste en un chat · cargando Qwen3-4B… · vuelve a \
+             Auto en 2 min"
+        );
+        let used = Duty {
+            loading: false,
+            in_use: true,
+            ..lent.clone()
+        };
+        assert_eq!(
+            line(&used, None),
+            "Tu PC: Qwen3-4B, porque lo elegiste en un chat · vuelve a Auto cuando dejes de \
+             usarlo"
+        );
+        // It serves what the phase still says it is loading.
+        let behind = Startup::Loading {
+            model: "Qwen3-4B.gguf".into(),
+        };
+        assert_eq!(
+            line(&lending(), Some(&behind)),
+            "Tu PC: Auto · sirviendo Qwen3-4B"
+        );
+        assert_eq!(
+            this_pc_line(
+                node_now(&library, &Status::default()),
+                &lending(),
+                Some(&behind)
+            ),
+            "Tu PC: Auto · cargando Qwen3-4B…"
+        );
+        assert_eq!(
+            line(&lending(), Some(&Startup::Switching)),
+            "Tu PC: Auto · cambiando de modelo…"
+        );
+        let nothing = Status::default();
+        let idle = Startup::Nothing {
+            why: Idle::NothingToTake,
+        };
+        assert_eq!(
+            this_pc_line(node_now(&library, &nothing), &lending(), Some(&idle)),
+            "Tu PC: Auto · sin modelo: la red ya lo cubre o aquí no cabe"
+        );
+        let stopped = Now {
+            stopped: true,
+            ..now
+        };
+        assert_eq!(
+            this_pc_line(stopped, &lending(), None),
+            "Tu PC: Auto · nodo parado"
+        );
+        let part = holding((0, 18), &[(18, 36)]);
+        assert_eq!(
+            this_pc_line(node_now(&library, &part), &lending(), None),
+            "Tu PC: Auto · sirviendo parte de Qwen3-4B"
+        );
+    }
+
+    #[test]
+    fn the_line_of_the_network_counts_who_holds_each_model() {
+        let library = library_fixture();
+        let line = |status: &Status| network_line(node_now(&library, status), true);
+        assert_eq!(
+            line(&holding((0, 36), &[])),
+            "La red: no hay otros PC conectados"
+        );
+        assert_eq!(
+            line(&holding((0, 36), &[(0, 36)])),
+            "La red: Qwen3-4B (2 PC, contando el tuyo)"
+        );
+        assert_eq!(
+            line(&holding((0, 18), &[(18, 36)])),
+            "La red: Qwen3-4B (por partes entre 2 PC, contando el tuyo)"
+        );
+        let mut mine = holding((0, 36), &[]);
+        mine.nodes.connected = 1;
+        assert_eq!(line(&mine), "La red: Qwen3-4B (solo el tuyo)");
+        let mut loading = holding((0, 36), &[(0, 36)]);
+        loading.network[0].state = NetworkState::Loading;
+        assert_eq!(line(&loading), "La red: Qwen3-4B (cargando)");
+        mine.network.clear();
+        assert_eq!(
+            network_line(node_now(&library, &mine), false),
+            "La red (solo local): nadie sirve ningún modelo ahora"
+        );
+    }
+
+    #[test]
+    fn the_line_of_the_network_names_only_catalogue_models() {
+        let library = library_fixture();
+        let line = |status: &Status| network_line(node_now(&library, status), true);
+        let mut status = holding((0, 36), &[(0, 36)]);
+        let mut other = status.network[0].clone();
+        other.name = "Any name a node says".into();
+        other.id = None;
+        status.network.push(other);
+        assert_eq!(line(&status), "La red: Qwen3-4B (2 PC, contando el tuyo)");
+        status.network.remove(0);
+        assert_eq!(line(&status), "La red: nadie sirve ningún modelo ahora");
+    }
+
+    #[test]
+    fn a_question_sent_names_the_model_this_pc_is_getting_ready() {
+        let library = served_library(|_| {});
+        let lent = Duty {
+            loan: Some(("qwen3-4b".into(), 600)),
+            loading: true,
+            ..lending()
+        };
+        assert_eq!(
+            waiting_text(Some(&library), &lent, "qwen3-4b", true).as_deref(),
+            Some("Preparando Qwen3-4B en tu PC…")
+        );
+        assert_eq!(waiting_text(Some(&library), &lent, "qwen3-4b", false), None);
+        let asking = served_library(|m| {
+            only_network(m);
+            m.downloading = true;
+        });
+        assert_eq!(
+            waiting_text(Some(&asking), &lending(), "qwen3-4b", true).as_deref(),
+            Some("Descargando lo necesario para preguntar a Qwen3-4B…")
+        );
+        assert_eq!(
+            waiting_text(Some(&library), &lending(), "qwen3-4b", true),
+            None
+        );
     }
 }

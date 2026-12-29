@@ -412,16 +412,26 @@ impl Supervisor {
         }
     }
 
+    /// Whether switching from Local to Internet now lets the node download on its
+    /// own for the first time, the person never having said.
+    pub fn internet_starts_downloads(&self) -> bool {
+        self.mode() == Mode::Local
+            && read_saved_download(&beside(&self.identity, DOWNLOAD_FILE)).is_none()
+    }
+
     /// Whether a mode was ever chosen.
     pub fn mode_saved(&self) -> bool {
         beside(&self.identity, MODE_FILE).exists()
     }
 
     /// Saves the answers of the first run. Choosing Internet there is its confirmation.
-    /// The mode goes last: if saving fails, the person is asked again.
-    pub fn first_choice(&mut self, mode: Mode, download: bool) -> Result<(), ControlError> {
+    /// The mode goes last: if saving fails, the person is asked again. With `download`
+    /// `None` they did not say: nothing is saved about it, and the mode's default holds.
+    pub fn first_choice(&mut self, mode: Mode, download: Option<bool>) -> Result<(), ControlError> {
         let save = |e: anyhow::Error| ControlError::Save(format!("{e:#}"));
-        write_download(&beside(&self.identity, DOWNLOAD_FILE), download, mode).map_err(save)?;
+        if let Some(download) = download {
+            write_download(&beside(&self.identity, DOWNLOAD_FILE), download, mode).map_err(save)?;
+        }
         write_atomic(&beside(&self.identity, MODE_FILE), mode.as_str()).map_err(save)?;
         self.confirmed_this_session = mode == Mode::Internet;
         Ok(())
@@ -609,6 +619,24 @@ mod tests {
             });
             assert_eq!(node.iter().any(|a| a == "--ask-upgrade"), ask_upgrade);
             assert!(!api.iter().any(|a| a == "--ask-upgrade"));
+        }
+    }
+
+    #[test]
+    fn a_node_that_may_download_is_still_asked_before_moving_up() {
+        let identity = Path::new("identity.key");
+        for download in [true, false] {
+            let (node, _) = child_args(&Spec {
+                mode: Mode::Internet,
+                share: true,
+                download,
+                identity,
+                model: None,
+                origin: ORIGIN,
+                api: API_HTTP,
+                ask_upgrade: true,
+            });
+            assert!(node.iter().any(|a| a == "--ask-upgrade"), "{download}");
         }
     }
 
@@ -824,6 +852,31 @@ mod tests {
     }
 
     #[test]
+    fn internet_starts_downloads_only_for_who_never_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sup = supervisor(dir.path());
+        assert!(sup.internet_starts_downloads());
+        sup.set_download(true, None).unwrap();
+        assert!(!sup.internet_starts_downloads(), "already downloading");
+        sup.set_download(false, None).unwrap();
+        assert!(!sup.internet_starts_downloads(), "turned off: it stays off");
+        fs::remove_file(dir.path().join(DOWNLOAD_FILE)).unwrap();
+        crate::write_atomic(&dir.path().join(MODE_FILE), "internet").unwrap();
+        assert!(!sup.internet_starts_downloads(), "there already");
+    }
+
+    #[test]
+    fn a_first_choice_that_says_nothing_of_downloads_leaves_the_modes_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sup = supervisor(dir.path());
+        sup.first_choice(Mode::Local, None).unwrap();
+        assert!(!dir.path().join(DOWNLOAD_FILE).exists());
+        assert!(!sup.download(), "Local downloads only when asked");
+        crate::write_atomic(&dir.path().join(MODE_FILE), "internet").unwrap();
+        assert!(sup.download(), "Internet downloads unless turned off");
+    }
+
+    #[test]
     fn the_first_choice_saves_mode_and_download_and_confirms_internet() {
         let dir = tempfile::tempdir().unwrap();
         for (mode, download, word) in [
@@ -832,7 +885,7 @@ mod tests {
             (Mode::Internet, true, "on"),
         ] {
             let mut sup = supervisor(dir.path());
-            sup.first_choice(mode, download).unwrap();
+            sup.first_choice(mode, Some(download)).unwrap();
             let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
             assert_eq!(read(MODE_FILE), mode.as_str());
             assert_eq!(read(DOWNLOAD_FILE), word);

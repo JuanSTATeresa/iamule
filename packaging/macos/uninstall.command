@@ -36,6 +36,18 @@ if [ "${1:-}" = "--purge-models" ]; then
     "$macos/iamule" models --purge -y
 fi
 
+# Starting on login, only if it starts this app, and its marker.
+entry="$HOME/Library/LaunchAgents/org.iamule.app.plist"
+program=$(printf '%s' "$macos/iamule-app" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+if [ -f "$entry" ] && grep -qF "<string>$program</string>" "$entry"; then
+    rm -f "$entry"
+fi
+marker="${XDG_CONFIG_HOME:-$HOME/.config}/iamule/autostart-set"
+# Another copy took it over: what the person turned off there stays off.
+if [ ! -s "$marker" ] || [ "$(cat "$marker")" = "$macos/iamule-app" ]; then
+    rm -f "$marker"
+fi
+
 rm -rf "$app"
 say "IAMule se ha quitado de $app." "IAMule removed from $app."
 say "Se conserva: tu configuración en ~/.config/iamule" "Kept: your configuration in ~/.config/iamule"

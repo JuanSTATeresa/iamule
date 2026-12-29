@@ -6,9 +6,11 @@
 //! before: it keeps the tokenizer, the embedding and the LM head, and every
 //! transformer layer runs on other nodes.
 
-use std::io::Write;
+use std::borrow::Cow;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use clap::Args;
@@ -17,6 +19,7 @@ use iamule_net::{NodeConfig, PeerId};
 use crate::asker::{Asker, Heard, Question, Restart, is_left_to_this_machine};
 use crate::chain::COVERAGE_WAIT;
 use crate::client::{ChatClient, Downloads, Message, new_session, no_chain};
+use crate::measure::Measured;
 use crate::models::ModelId;
 use crate::remote::Recomputed;
 
@@ -32,6 +35,11 @@ pub struct AskArgs {
     /// (downloading them), and the nodes run only the layers. To compare.
     #[arg(long)]
     pub local: bool,
+    /// Append to this file, as one JSON line, where the time of the answer went:
+    /// each node's computing and network, and this machine's share. Figures only,
+    /// never the text.
+    #[arg(long, value_name = "FILE", requires = "local")]
+    measure: Option<PathBuf>,
 }
 
 /// Asks `model`, or without it the model the network serves.
@@ -40,19 +48,22 @@ pub async fn run(
     config: NodeConfig,
     model: Option<ModelId>,
     assume_yes: bool,
+    status_file: &std::path::Path,
 ) -> Result<()> {
     ensure!(!args.prompt.trim().is_empty(), "the question is empty");
     let question = vec![Message {
         role: "user".into(),
         content: args.prompt,
         reasoning_content: None,
+        images: Vec::new(),
     }];
     let downloads = Downloads::asking(assume_yes);
     if args.local {
         let client = ChatClient::start(config, model, downloads).await?;
-        return generate_here(&client, model, question, args.max_tokens).await;
+        let measure = args.measure.as_deref();
+        return generate_here(&client, model, question, args.max_tokens, measure).await;
     }
-    let asker = Asker::start(config, model, downloads)?;
+    let asker = Asker::start(config, model, downloads)?.on_node(status_file);
     let asked = model;
     let model = asker.model(model).await;
     if asked.is_none() {
@@ -60,12 +71,13 @@ pub async fn run(
     }
     eprintln!("Looking for nodes that can answer with {model}...");
     let mut stdout = std::io::stdout();
+    let terminal = stdout.is_terminal();
     let mut said = false;
     let mut asking_peer = None;
     let mut on = |heard: Heard<'_>| match heard {
         Heard::Text(text) => {
             said = true;
-            let _ = write!(stdout, "{text}");
+            let _ = write!(stdout, "{}", printable(text, terminal));
             let _ = stdout.flush();
         }
         other => {
@@ -108,19 +120,20 @@ pub async fn run(
                 eprintln!("\n\n[the answer starts over on this machine]");
             }
             eprintln!("{e}: this machine writes the answer itself, the nodes running the layers.");
-            generate_here(&asker.local(), Some(model), question, args.max_tokens).await
+            generate_here(&asker.local(), Some(model), question, args.max_tokens, None).await
         }
         Err(e) => Err(e),
     }
 }
 
 /// Answers `question` with `client`, which generates here: with `model`, or
-/// without it the model the network serves.
+/// without it the model the network serves. Appends where the time went to `measure`.
 async fn generate_here(
     client: &ChatClient,
     model: Option<ModelId>,
     question: Vec<Message>,
     max_tokens: usize,
+    measure: Option<&Path>,
 ) -> Result<()> {
     let model = match model {
         Some(model) => model,
@@ -151,17 +164,25 @@ async fn generate_here(
 
     eprintln!();
     let mut stdout = std::io::stdout();
+    let terminal = stdout.is_terminal();
+    let mut prepared = client
+        .prepare(
+            Arc::new(move |_| question.clone()),
+            Some(max_tokens),
+            Some(model),
+        )
+        .await?;
+    if measure.is_some() {
+        prepared = prepared.measured();
+    }
+    let started = Instant::now();
+    let mut first_text = None;
     let done = client
         .complete(
-            client
-                .prepare(
-                    Arc::new(move |_| question.clone()),
-                    Some(max_tokens),
-                    Some(model),
-                )
-                .await?,
+            prepared,
             |text| {
-                let _ = write!(stdout, "{text}");
+                first_text.get_or_insert_with(|| started.elapsed());
+                let _ = write!(stdout, "{}", printable(text, terminal));
                 let _ = stdout.flush();
             },
             None,
@@ -197,7 +218,24 @@ async fn generate_here(
             done.recomputed_note()
         }
     );
+    if let Some(file) = measure {
+        let measured = Measured::of(&done, first_text, |peer| client.rtt(peer));
+        eprint!("{}", measured.table());
+        measured.append(file)?;
+    }
     Ok(())
+}
+
+/// The model's text as written to stdout. On a terminal it loses the control characters
+/// other than newlines and tabs, with which the node that writes the answer could rewrite
+/// lines, the title or the clipboard; redirected, it stays exact.
+fn printable(text: &str, terminal: bool) -> Cow<'_, str> {
+    let unwanted = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if terminal && text.contains(unwanted) {
+        text.replace(unwanted, "").into()
+    } else {
+        text.into()
+    }
 }
 
 /// Tells on stderr what the network does with a question: whom it asks, who
@@ -279,5 +317,12 @@ mod tests {
             "  every coordinator is busy"
         );
         assert_eq!(say(Heard::Text("hi")), None);
+    }
+
+    #[test]
+    fn an_answer_on_a_terminal_carries_no_control_characters() {
+        assert_eq!(printable("a\x1b[2Jb\r\n\tc", true), "a[2Jb\n\tc");
+        // Redirected, it stays exact.
+        assert_eq!(printable("a\x1b[2Jb", false), "a\x1b[2Jb");
     }
 }

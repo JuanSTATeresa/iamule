@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,40 @@ pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cached_tokens: u64,
+}
+
+/// What a file attached to a question holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttachmentKind {
+    /// The only kind: an earlier version must still open the chat, so pictures and
+    /// audio are told apart by the fields of [`Attachment`].
+    #[default]
+    Text,
+}
+
+/// A file the person attached to a question, as it was read then.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    /// The file name, never its path.
+    pub name: String,
+    /// Shared: the messages are copied on every redraw.
+    pub text: Arc<str>,
+    /// The pictures the model gets with the question: JPEG files in base64.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Arc<str>>,
+    /// A small PNG of a picture or a video, in base64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<Arc<str>>,
+    /// `text` is what is said in an audio or a video file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
+    /// A picture, or a video without speech: nothing of it reaches a model that
+    /// cannot see.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sight_only: bool,
 }
 
 /// One web result the model was given.
@@ -55,6 +90,51 @@ pub struct Message {
     /// Only in a message of role `search`: the search done at this point of the chat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<Search>,
+    /// The files that go with the person's question.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// The answer stopped at its length limit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// The answer was stopped because the model was repeating itself; `content`
+    /// keeps the repeated stretch once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// The person stopped the answer to this question before anything of it was written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// In the file only: the answer to this question is being written. Found when a chat
+    /// is loaded at the start, the app was closed meanwhile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asking: Option<Asking>,
+    /// The app was closed while this answer was being written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+}
+
+/// How a question being answered was asked, and what of its answer is written.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asking {
+    pub model: Option<String>,
+    pub system: String,
+    pub answer: String,
+    pub writer: String,
+}
+
+/// A question waiting for its turn to be asked.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queued {
+    /// The order of arrival among the questions of every chat.
+    pub asked: u64,
+    pub content: String,
+    /// The model chosen when it was written; `None` is Auto.
+    pub model: Option<String>,
+    /// The system message of the chat when it was written: it names that model.
+    pub system: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -74,6 +154,9 @@ pub struct Chat {
     /// there was one). Fixed for the chat: changing it would throw the nodes' cache away.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub system: String,
+    /// The questions not asked yet, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queue: Vec<Queued>,
 }
 
 /// A chat as the list shows it.
@@ -82,6 +165,30 @@ pub struct Summary {
     pub id: u64,
     pub title: String,
     pub updated: u64,
+}
+
+/// What the list needs of a chat file.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Head {
+    id: u64,
+    title: String,
+    updated: u64,
+    /// Read apart: a queue that does not parse does not hide its chat.
+    queue: serde_json::Value,
+}
+
+/// Read apart too: messages that do not parse do not hide their chat.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Body {
+    messages: Vec<Unfinished>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Unfinished {
+    asking: Option<serde::de::IgnoredAny>,
 }
 
 pub struct ChatStore {
@@ -102,9 +209,17 @@ impl ChatStore {
 
     /// The chats, the latest first. Files that do not parse are skipped, never deleted.
     pub fn list(&self) -> Vec<Summary> {
+        self.index().0
+    }
+
+    /// [`Self::list`], the questions every chat has waiting, with the id of its chat, and
+    /// the chats left with a question being answered, reading each file once.
+    pub fn index(&self) -> (Vec<Summary>, Vec<(u64, Queued)>, Vec<u64>) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
+            return Default::default();
         };
+        let mut waiting = Vec::new();
+        let mut unfinished = Vec::new();
         let mut chats: Vec<Summary> = entries
             .flatten()
             .filter_map(|entry| {
@@ -112,15 +227,25 @@ impl ChatStore {
                 let id = path.file_stem()?.to_str()?.parse::<u64>().ok()?;
                 (path.extension()? == "json").then_some(id)
             })
-            .filter_map(|id| self.load(id))
-            .map(|chat| Summary {
-                id: chat.id,
-                title: chat.title,
-                updated: chat.updated,
+            .filter_map(|id| {
+                // Only what is used here: the attached files can be megabytes.
+                let file = fs::read(self.file(id)).ok()?;
+                let head: Head = serde_json::from_slice(&file).ok()?;
+                let queue = Vec::<Queued>::deserialize(head.queue).unwrap_or_default();
+                waiting.extend(queue.into_iter().map(|question| (id, question)));
+                let body: Body = serde_json::from_slice(&file).unwrap_or_default();
+                if body.messages.iter().any(|m| m.asking.is_some()) {
+                    unfinished.push(id);
+                }
+                Some(Summary {
+                    id: head.id,
+                    title: head.title,
+                    updated: head.updated,
+                })
             })
             .collect();
         chats.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
-        chats
+        (chats, waiting, unfinished)
     }
 
     pub fn load(&self, id: u64) -> Option<Chat> {
@@ -131,8 +256,19 @@ impl ChatStore {
     pub fn save(&self, chat: &Chat) -> Result<(), String> {
         let text =
             serde_json::to_string(chat).map_err(|e| format!("could not write the chat: {e}"))?;
-        iamule_control::write_atomic(&self.file(chat.id), &text)
+        iamule_control::private_dir(&self.dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| iamule_control::write_atomic(&self.file(chat.id), &text))
             .map_err(|e| format!("could not write the chat: {e:#}"))
+    }
+
+    /// Takes the chats folder away from the other accounts of the PC, for one that an
+    /// earlier version left open to them.
+    pub fn close_to_others(&self) {
+        if self.dir.is_dir() {
+            // Best effort: `save` asks again, and says if it cannot.
+            let _ = iamule_control::private_dir(&self.dir);
+        }
     }
 
     /// Deletes a chat; one that is already gone is not an error.
@@ -158,6 +294,17 @@ pub fn title_of(first: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_reads_no_more_than_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::beside(&dir.path().join("identity.key"));
+        store.save(&chat(1, 10)).unwrap();
+        let odd = r#"{"id":5,"title":"t","updated":30,"messages":"not a list"}"#;
+        fs::write(store.file(5), odd).unwrap();
+        let ids: Vec<u64> = store.list().iter().map(|chat| chat.id).collect();
+        assert_eq!(ids, [5, 1]);
+    }
 
     fn chat(id: u64, updated: u64) -> Chat {
         Chat {
@@ -185,7 +332,25 @@ mod tests {
                 cached_tokens: 8,
             }),
             system: "You are IAMule.".into(),
+            queue: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_message_without_attachments_writes_no_field_and_old_chats_load() {
+        let text = serde_json::to_string(&chat(1, 2)).unwrap();
+        assert!(!text.contains("attachments"), "{text}");
+        let old = r#"{"id":1,"messages":[{"role":"user","content":"hola","model":""}]}"#;
+        let loaded: Chat = serde_json::from_str(old).unwrap();
+        assert!(loaded.messages[0].attachments.is_empty());
+        let mut with = chat(1, 2);
+        with.messages[0].attachments.push(Attachment {
+            name: "a.txt".into(),
+            text: "x".into(),
+            ..Attachment::default()
+        });
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<Chat>(&text).unwrap(), with);
     }
 
     fn store(dir: &tempfile::TempDir) -> ChatStore {
@@ -216,6 +381,25 @@ mod tests {
         assert_eq!(store.load(9), Some(saved));
         let plain = serde_json::to_string(&chat(7, 10)).unwrap();
         assert!(!plain.contains("search"), "{plain}");
+    }
+
+    #[test]
+    fn a_queue_is_saved_with_its_chat_and_an_old_file_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let plain = serde_json::to_string(&chat(1, 2)).unwrap();
+        assert!(!plain.contains("queue"), "{plain}");
+        let mut with = chat(2, 3);
+        with.queue.push(Queued {
+            asked: 4,
+            content: "next".into(),
+            ..Queued::default()
+        });
+        store.save(&with).unwrap();
+        fs::write(store.file(1), r#"{"id":1,"title":"old","messages":[]}"#).unwrap();
+        assert_eq!(store.load(1).unwrap().queue, []);
+        assert_eq!(store.load(2), Some(with.clone()));
+        assert_eq!(store.index().1, [(2, with.queue[0].clone())]);
     }
 
     #[test]
@@ -317,5 +501,22 @@ mod tests {
                 .unwrap()
                 .contains("\"failed\":\"x\"")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_chats_and_their_folder_are_only_the_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::beside(&dir.path().join("identity.key"));
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o077;
+        // A folder an earlier version left open to others.
+        fs::create_dir(&store.dir).unwrap();
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        store.close_to_others();
+        assert_eq!(mode(&store.dir), 0);
+        store.save(&chat(1, 10)).unwrap();
+        assert_eq!(mode(&store.file(1)), 0);
     }
 }

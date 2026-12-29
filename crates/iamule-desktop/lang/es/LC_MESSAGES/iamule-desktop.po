@@ -28,12 +28,6 @@ msgstr "Copiar"
 msgid "Copy {}"
 msgstr "Copiar {}"
 
-msgid "The network can run {}."
-msgstr "La red puede con {}."
-
-msgid "Switch and download"
-msgstr "Cambiar y descargar"
-
 msgid "Not now"
 msgstr "Ahora no"
 
@@ -141,17 +135,17 @@ msgstr "Créditos"
 msgid "Connect to the internet?"
 msgstr "¿Conectar a internet?"
 
-msgid "The node will be visible outside your local network."
-msgstr "El nodo será visible fuera de tu red local."
+msgid "Other computers on the internet will see your IP address, and whoever answers can read what you write."
+msgstr "Otros ordenadores de internet verán tu dirección IP, y quien responda podrá leer lo que escribas."
+
+msgid "IAMule will also download on its own what it needs of the model the network recommends. You can turn that off in Settings."
+msgstr "IAMule también descargará por su cuenta lo que necesite del modelo que recomiende la red. Puedes quitarlo en Ajustes."
 
 msgid "Local only"
 msgstr "Solo local"
 
 msgid "Connect"
 msgstr "Conectar"
-
-msgid "Open"
-msgstr "Abrir"
 
 msgid "Quit"
 msgstr "Salir"
@@ -162,14 +156,14 @@ msgstr "Modelo del chat"
 msgid "Copy chat"
 msgstr "Copiar chat"
 
-msgid "Delete chat"
-msgstr "Borrar chat"
+msgid "Delete chat: {}"
+msgstr "Borrar chat: {}"
 
 msgid "Welcome to IAMule"
 msgstr "Te damos la bienvenida a IAMule"
 
-msgid "Type to start. The chat stays on this computer."
-msgstr "Escribe para empezar. El chat se queda en este equipo."
+msgid "Type to start. The chat is saved on this computer, and whoever answers can read it."
+msgstr "Escribe para empezar. El chat se guarda en este equipo, y quien responda puede leerlo."
 
 msgid "Searched: {}"
 msgstr "Buscado: {}"
@@ -189,9 +183,6 @@ msgstr "Copiar mensaje"
 msgid "Could not answer: {}"
 msgstr "No se pudo responder: {}"
 
-msgid "Retry"
-msgstr "Reintentar"
-
 msgid "Message"
 msgstr "Mensaje"
 
@@ -204,8 +195,8 @@ msgstr "Detener"
 msgid "Delete this chat?"
 msgstr "¿Borrar este chat?"
 
-msgid "It is deleted from this computer and cannot be recovered."
-msgstr "Se borra de este equipo y no se puede recuperar."
+msgid "“{}” is deleted from this computer and cannot be recovered."
+msgstr "“{}” se borra de este equipo y no se puede recuperar."
 
 msgid "Delete"
 msgstr "Borrar"
@@ -375,8 +366,8 @@ msgstr "Apagado: este equipo usa la red sin servir modelos."
 msgid "Download model pieces"
 msgstr "Descargar trozos de modelos"
 
-msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
-msgstr "Activado: este nodo puede descargar los trozos de los modelos de la red que elige servir, hasta el 70 % del espacio libre en disco, y las librerías de GPU que necesite. Apagado: sirve solo lo que ya hay en este equipo. En modo Local solo descarga si lo has activado tú."
+msgid "On: this node may download by itself the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Before moving up to a bigger model, the app asks you. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
+msgstr "Activado: este nodo puede descargar por su cuenta los trozos de los modelos de la red que elige servir, hasta el 70 % del espacio libre en disco, y las librerías de GPU que necesite. Antes de pasar a un modelo mayor, la app te pregunta. Apagado: sirve solo lo que ya hay en este equipo. En modo Local solo descarga si lo has activado tú."
 
 msgid "Memory"
 msgstr "Memoria"
@@ -444,8 +435,8 @@ msgstr "Apagado: cerrar la ventana sale de IAMule y para el nodo."
 msgid "Tell the model this computer's hardware"
 msgstr "Decir al modelo el hardware de este equipo"
 
-msgid "The chat tells the model the system, CPU, RAM and GPU. Off by default."
-msgstr "El chat le cuenta al modelo el sistema, la CPU, la RAM y la GPU. Apagado por defecto."
+msgid "The chat sends your system, CPU, RAM and GPU to whoever answers. Off by default."
+msgstr "El chat envía tu sistema, CPU, RAM y GPU a quien responda. Apagado por defecto."
 
 msgid "Search the internet from the chat"
 msgstr "Buscar en internet desde el chat"
@@ -708,8 +699,8 @@ msgid "Has access"
 msgstr "Con acceso"
 
 msgctxt "rust"
-msgid "Unknown ({})"
-msgstr "Desconocida ({})"
+msgid "Programs without a key ({})"
+msgstr "Programas sin clave ({})"
 
 msgctxt "rust"
 msgid "No key"
@@ -744,12 +735,12 @@ msgid "Credits"
 msgstr "Créditos"
 
 msgctxt "rust"
-msgid "Model: Auto · {}"
-msgstr "Modelo: Auto · {}"
+msgid "Model: Auto · last answer: {}"
+msgstr "Modelo: Auto · última respuesta: {}"
 
 msgctxt "rust"
-msgid "Model: {} · served by {}"
-msgstr "Modelo: {} · atendido por {}"
+msgid "Model: {} · last answer: {}"
+msgstr "Modelo: {} · última respuesta: {}"
 
 msgctxt "rust"
 msgid "No results."
@@ -892,8 +883,16 @@ msgid "Writing on this machine…"
 msgstr "Escribiendo en esta máquina…"
 
 msgctxt "rust"
-msgid "This machine answers by itself…"
-msgstr "Esta máquina responde sola…"
+msgid "No other computer could take this on: this one does…"
+msgstr "Ningún otro ordenador ha podido encargarse: lo hace este equipo…"
+
+msgctxt "rust"
+msgid "A computer failed or lost what it had read: starting over (attempt {} of {})"
+msgstr "Un ordenador ha fallado o ha perdido lo que había leído: se vuelve a empezar (intento {} de {})"
+
+msgctxt "rust"
+msgid "A computer failed or lost what it had read: starting over"
+msgstr "Un ordenador ha fallado o ha perdido lo que había leído: se vuelve a empezar"
 
 msgctxt "rust"
 msgid "The nodes are serving the layers…"
@@ -1309,14 +1308,6 @@ msgid "Auto"
 msgstr "Auto"
 
 msgctxt "rust"
-msgid "Does not fit and the network does not serve it"
-msgstr "No cabe y la red no lo sirve"
-
-msgctxt "rust"
-msgid "Not downloaded: {} to download"
-msgstr "Sin descargar: se bajan {}"
-
-msgctxt "rust"
 msgid "Preparing the model…"
 msgstr "Preparando modelo…"
 
@@ -1374,8 +1365,8 @@ msgstr "¿Cómo quieres usar IAMule?"
 msgid "You can change it later, whenever you want."
 msgstr "Puedes cambiarlo después, cuando quieras."
 
-msgid "Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router."
-msgstr "Conecta con nodos de todo el mundo. Otros nodos verán tu dirección IP y la app intentará abrir un puerto en tu router."
+msgid "Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router. Whoever answers from the internet can read what you write."
+msgstr "Conecta con nodos de todo el mundo. Otros nodos verán tu dirección IP y la app intentará abrir un puerto en tu router. Quien responda desde internet puede leer lo que escribas."
 
 msgid "Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours."
 msgstr "Solo habla con los equipos de tu red. Necesitarás un modelo descargado aquí o en otro equipo tuyo."
@@ -1409,10 +1400,6 @@ msgstr "Descargarlo ocupa {}."
 msgctxt "rust"
 msgid "Downloading {} · {} % · {} of {}"
 msgstr "Descargando {} · {} % · {} de {}"
-
-msgctxt "rust"
-msgid "IAMule picks the model according to what the network serves."
-msgstr "IAMule elige el modelo según lo que sirva la red."
 
 msgctxt "rust"
 msgid "Neither this PC nor the network can run it"
@@ -1500,8 +1487,8 @@ msgctxt "rust"
 msgid "Could not check for updates: GitHub did not answer."
 msgstr "No se ha podido buscar actualizaciones: GitHub no ha respondido."
 
-msgid "Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads."
-msgstr "Cuál depende de la memoria de este PC y de la red; puede ocupar muchos GB, hasta el 70 % del espacio libre en disco. También permite descargar las librerías de GPU. Puedes seguirlo en Descargas."
+msgid "IAMule then downloads by itself the model the network recommends, up to 70 % of the free disk space, and the GPU libraries. Before downloading a bigger one later, it asks you. Remove it here or in Settings → Download model pieces. With Local only the tick it starts with does not count: untick and tick it again to download."
+msgstr "IAMule descarga entonces por su cuenta el modelo que recomiende la red, hasta el 70 % del espacio libre en disco, y las librerías de GPU. Más adelante, antes de descargar uno mayor, te pregunta. Se quita aquí o en Ajustes → Descargar trozos de modelos. Con Solo local la marca puesta de inicio no cuenta: quítala y vuelve a ponerla para descargar."
 
 msgctxt "rust"
 msgid "The network does not have all the layers of the model right now"
@@ -1535,8 +1522,12 @@ msgid "The port could not be opened."
 msgstr "No se ha podido abrir el puerto."
 
 msgctxt "rust"
-msgid "The router did not answer: it may have UPnP off, or the firewall may be blocking IAMule."
-msgstr "El router no ha contestado: puede tener UPnP apagado o el cortafuegos estar bloqueando IAMule."
+msgid "The router answered but refused to open the port: another device or program may be using it."
+msgstr "El router ha contestado, pero se ha negado a abrir el puerto: puede que lo esté usando otro equipo o programa."
+
+msgctxt "rust"
+msgid "The router did not answer. Turn on UPnP in your router's settings and IAMule will open the port by itself in a few minutes. If it is already on, the firewall may be blocking IAMule."
+msgstr "El router no ha contestado. Activa UPnP en la configuración de tu router e IAMule abrirá el puerto solo en unos minutos. Si ya está activado, puede que el cortafuegos esté bloqueando IAMule."
 
 msgctxt "rust"
 msgid "The router is not on the internet itself (another router or your provider is in between), so it cannot open the port."
@@ -1549,6 +1540,16 @@ msgstr "El router ha abierto el puerto, pero las conexiones siguen sin entrar: p
 msgctxt "rust"
 msgid "This PC does not accept connections from the internet: it only connects with nodes that do."
 msgstr "Este PC no acepta conexiones desde internet: solo conecta con los nodos que sí."
+
+msgctxt "rust"
+msgid "You are connected to {} node and can take part."
+msgid_plural "You are connected to {} nodes and can take part."
+msgstr[0] "Estás conectado a {} nodo y puedes participar."
+msgstr[1] "Estás conectado a {} nodos y puedes participar."
+
+msgctxt "rust"
+msgid "Others cannot connect to this PC from the internet yet."
+msgstr "Otros todavía no pueden conectarse a este PC desde internet."
 
 msgctxt "rust"
 msgid "Windows Firewall may be blocking IAMule."
@@ -1619,3 +1620,829 @@ msgstr "Nada que cargar: la red ya lo cubre o aquí no hay sitio."
 msgctxt "rust"
 msgid "It is taking longer than usual."
 msgstr "Está tardando más de lo normal."
+
+msgctxt "rust"
+msgid "{} was not attached: it is not UTF-8 text."
+msgstr "{} no se ha adjuntado: no es texto UTF-8."
+
+msgctxt "rust"
+msgid "{} was not attached: it is empty."
+msgstr "{} no se ha adjuntado: está vacío."
+
+msgctxt "rust"
+msgid "{} could not be read."
+msgstr "No se ha podido leer {}."
+
+msgctxt "rust"
+msgid "The attached file is too long for this model."
+msgstr "El fichero adjunto es demasiado largo para este modelo."
+
+msgctxt "rust"
+msgid "The file could not be saved: {}"
+msgstr "No se ha podido guardar el fichero: {}"
+
+msgctxt "rust"
+msgid "The page could not be opened: {}"
+msgstr "No se ha podido abrir la página: {}"
+
+msgid "Attached file: {}"
+msgstr "Fichero adjunto: {}"
+
+msgid "Remove {}"
+msgstr "Quitar {}"
+
+msgid "Images"
+msgstr "Imágenes"
+
+msgid "This model does not understand images"
+msgstr "Este modelo no entiende imágenes"
+
+msgid "Audio"
+msgstr "Audio"
+
+msgid "Attached files travel with the conversation: the node that coordinates the answer can read them."
+msgstr "Los ficheros adjuntos viajan con la conversación: el nodo que coordina la respuesta puede leerlos."
+
+msgid "Got it"
+msgstr "Entendido"
+
+msgctxt "rust"
+msgid "Attach files"
+msgstr "Adjuntar ficheros"
+
+msgid "Save code"
+msgstr "Guardar código"
+
+msgid "Save as…"
+msgstr "Guardar como…"
+
+msgid "Saved as written by the model: check it before opening it."
+msgstr "Se guarda tal como lo escribió el modelo: revísalo antes de abrirlo."
+
+msgid "The answer was cut off because it reached the length limit."
+msgstr "La respuesta se ha cortado porque ha llegado al límite de longitud."
+
+msgctxt "rust"
+msgid "The answer was cut off because it reached the length limit."
+msgstr "La respuesta se ha cortado porque ha llegado al límite de longitud."
+
+msgctxt "rust"
+msgid "{} is too big to attach: the limit is 4 MB of text, or 32 MB for a PDF."
+msgstr "{} es demasiado grande para adjuntarlo: el límite son 4 MB de texto, o 32 MB si es un PDF."
+
+msgctxt "rust"
+msgid "{} was not attached: this PDF is made of images and has no text."
+msgstr "{} no se ha adjuntado: este PDF son imágenes y no tiene texto."
+
+msgctxt "rust"
+msgid "{}: not all its pages fit in a question, so pages {} were left out."
+msgstr "{}: no caben todas sus páginas en una pregunta; se quedan fuera las páginas {}."
+
+msgctxt "rust"
+msgid "{}: pages {} could not be drawn, so they do not go."
+msgstr "{}: no se han podido dibujar las páginas {}, así que no van."
+
+msgctxt "rust"
+msgid "{} was not attached: reading this PDF takes too long."
+msgstr "{} no se ha adjuntado: leer este PDF tarda demasiado."
+
+msgctxt "rust"
+msgid "Text, code and PDF files"
+msgstr "Ficheros de texto, código y PDF"
+
+msgid "Reading the files…"
+msgstr "Leyendo los ficheros…"
+
+msgid "Save as PDF…"
+msgstr "Guardar como PDF…"
+
+msgctxt "rust"
+msgid "No font was found on this PC to write the PDF."
+msgstr "No se ha encontrado ningún tipo de letra en este PC para escribir el PDF."
+
+msgctxt "rust"
+msgid "{} could not be read: the PDF is damaged."
+msgstr "No se ha podido leer {}: el PDF está dañado."
+
+msgctxt "rust"
+msgid "{} was not attached: this PDF needs a password."
+msgstr "No se ha adjuntado {}: este PDF pide contraseña."
+
+msgctxt "rust"
+msgid "{} was not attached: reading this PDF takes too much memory."
+msgstr "No se ha adjuntado {}: leer este PDF pide demasiada memoria."
+
+msgctxt "rust"
+msgid "The PDF could not be made: something went wrong while writing it."
+msgstr "No se ha podido hacer el PDF: algo ha fallado al escribirlo."
+
+msgctxt "rust"
+msgid "The PDF could not be made with the fonts of this PC."
+msgstr "No se ha podido hacer el PDF con los tipos de letra de este PC."
+
+msgid "Open without scripts"
+msgstr "Abrir sin scripts"
+
+msgid "Open"
+msgstr "Abrir"
+
+msgctxt "rust"
+msgid "Reviewing the models you already have…"
+msgstr "Revisando los modelos que ya tienes…"
+
+msgctxt "rust"
+msgid "Reviewing the models you already have: {} of {} GB."
+msgstr "Revisando los modelos que ya tienes: {} de {} GB."
+
+msgctxt "rust"
+msgid "This PC keeps serving {}."
+msgstr "Este PC sigue sirviendo {}."
+
+msgid "Pin"
+msgstr "Fijar"
+
+msgid "Pin this PC to {}"
+msgstr "Fijar este PC a {}"
+
+msgid "This PC will serve only {}, whatever the network needs, until you go back to Auto."
+msgstr "Este PC servirá solo {}, necesite lo que necesite la red, hasta que vuelvas a Auto."
+
+msgid "Back to Auto"
+msgstr "Volver a Auto"
+
+msgid "Pin it again"
+msgstr "Volver a fijarlo"
+
+msgctxt "rust"
+msgid "{} · now {}"
+msgstr "{} · ahora {}"
+
+msgctxt "rust"
+msgid "Nobody is serving {} now, and this PC is pinned to {}."
+msgstr "Nadie está sirviendo {} ahora, y este PC está fijado a {}."
+
+msgctxt "rust"
+msgid "pinned"
+msgstr "fijado"
+
+msgctxt "rust"
+msgid "This PC was pinned to {} and is back in Auto."
+msgstr "Este PC estaba fijado a {} y ha vuelto a Auto."
+
+msgctxt "rust"
+msgid "Nobody is serving {} now, and it does not fit whole on this PC."
+msgstr "Nadie está sirviendo {} ahora, y no cabe entero en este PC."
+
+msgid "The network can use {}. To help, this PC has to download it."
+msgstr "La red puede usar {}. Para ayudar, este PC tiene que descargarlo."
+
+msgid "The network can use {}. To help, this PC has to download up to {}."
+msgstr "La red puede usar {}. Para ayudar, este PC tiene que descargar hasta {}."
+
+msgid "Use Auto"
+msgstr "Usar Auto"
+
+msgctxt "rust"
+msgid "A file is missing"
+msgstr "Falta un fichero"
+
+msgctxt "rust"
+msgid "Nobody is serving {} now, and this PC is not sharing or its node is stopped."
+msgstr "Nadie está sirviendo {} ahora, y este PC no está compartiendo o su nodo está parado."
+
+msgctxt "rust"
+msgid "{} still needs a download of {} to work in IAMule."
+msgstr "A {} le falta por descargar {} para funcionar en IAMule."
+
+msgctxt "rust"
+msgid "another download is already running"
+msgstr "ya hay otra descarga en marcha"
+
+msgctxt "rust"
+msgid "Not available: your PC is pinned to {} and nobody serves it"
+msgstr "No disponible: tu PC está fijado a {} y nadie lo sirve"
+
+msgctxt "rust"
+msgid "Not available: your PC is not sharing or is stopped, and nobody serves it"
+msgstr "No disponible: tu PC no comparte o está parado, y nadie lo sirve"
+
+msgctxt "rust"
+msgid "Not available: it does not fit on your PC and nobody serves it"
+msgstr "No disponible: no cabe en tu PC y nadie lo sirve"
+
+msgctxt "rust"
+msgid "It is downloading"
+msgstr "Se está descargando"
+
+msgctxt "rust"
+msgid "Your PC is loading it"
+msgstr "Tu PC lo está cargando"
+
+msgctxt "rust"
+msgid "Your PC already serves it"
+msgstr "Tu PC ya lo sirve"
+
+msgctxt "rust"
+msgid "A file is missing: {} to download. You will be asked first"
+msgstr "Falta un archivo: hay que descargar {}. Se te preguntará antes"
+
+msgctxt "rust"
+msgid "The network serves it. Asking takes a download of {}. You will be asked first"
+msgstr "Lo sirve la red. Para preguntarle hay que descargar {}. Se te preguntará antes"
+
+msgctxt "rust"
+msgid "It has to be downloaded: {}. You will be asked first"
+msgstr "Hay que descargar {}. Se te preguntará antes"
+
+msgctxt "rust"
+msgid "Ready: the network serves it. Your PC does not change"
+msgstr "Listo: lo sirve la red. Tu PC no cambia"
+
+msgctxt "rust"
+msgid "Checking who serves it…"
+msgstr "Comprobando quién lo sirve…"
+
+msgctxt "rust"
+msgid "Your PC will load it while you use it"
+msgstr "Lo cargará tu PC mientras lo uses"
+
+msgctxt "rust"
+msgid "Your PC will load it and stop serving {} while you use it"
+msgstr "Lo cargará tu PC y dejará de servir {} mientras lo uses"
+
+msgctxt "rust"
+msgid "Auto uses {} while your PC is pinned to it"
+msgstr "Auto usa {} mientras tu PC esté fijado a él"
+
+msgctxt "rust"
+msgid "Your PC goes back to Auto"
+msgstr "Tu PC vuelve a Auto"
+
+msgctxt "rust"
+msgid "Ready: IAMule picks the model. Your PC does not change"
+msgstr "Listo: IAMule elige el modelo. Tu PC no cambia"
+
+msgctxt "rust"
+msgid "This chat uses Auto. Each chat keeps its own model."
+msgstr "Este chat usa Auto. Cada chat guarda su modelo."
+
+msgctxt "rust"
+msgid "This chat uses Auto (now {}). Each chat keeps its own model."
+msgstr "Este chat usa Auto (ahora {}). Cada chat guarda su modelo."
+
+msgctxt "rust"
+msgid "serving part of {}"
+msgstr "sirviendo parte de {}"
+
+msgctxt "rust"
+msgid "serving {}"
+msgstr "sirviendo {}"
+
+msgctxt "rust"
+msgid "loading {}…"
+msgstr "cargando {}…"
+
+msgctxt "rust"
+msgid "changing models…"
+msgstr "cambiando de modelo…"
+
+msgctxt "rust"
+msgid "starting…"
+msgstr "arrancando…"
+
+msgctxt "rust"
+msgid "reviewing your models…"
+msgstr "revisando tus modelos…"
+
+msgctxt "rust"
+msgid "downloading a model…"
+msgstr "descargando un modelo…"
+
+msgctxt "rust"
+msgid "not sharing: serving no model"
+msgstr "no comparte: no sirve ningún modelo"
+
+msgctxt "rust"
+msgid "not allowed to download: serving no model"
+msgstr "sin permiso para descargar: no sirve ningún modelo"
+
+msgctxt "rust"
+msgid "serving no model: the network covers it or there is no room here"
+msgstr "sin modelo: la red ya lo cubre o aquí no cabe"
+
+msgctxt "rust"
+msgid "checking…"
+msgstr "comprobando…"
+
+msgctxt "rust"
+msgid "serving no model"
+msgstr "no sirve ningún modelo"
+
+msgctxt "rust"
+msgid "pinned to {}"
+msgstr "fijado a {}"
+
+msgctxt "rust"
+msgid "node stopped"
+msgstr "nodo parado"
+
+msgctxt "rust"
+msgid "Your PC: {}"
+msgstr "Tu PC: {}"
+
+msgctxt "rust"
+msgid "{} (loading)"
+msgstr "{} (cargando)"
+
+msgctxt "rust"
+msgid "{} (incomplete)"
+msgstr "{} (incompleto)"
+
+msgctxt "rust"
+msgid "only yours"
+msgstr "solo el tuyo"
+
+msgctxt "rust"
+msgid "{} PCs, counting yours"
+msgstr "{} PC, contando el tuyo"
+
+msgctxt "rust"
+msgid "{} PC"
+msgid_plural "{} PCs"
+msgstr[0] "{} PC"
+msgstr[1] "{} PC"
+
+msgctxt "rust"
+msgid "in parts across {}"
+msgstr "por partes entre {}"
+
+msgctxt "rust"
+msgid "no data while your node is stopped"
+msgstr "sin datos con el nodo parado"
+
+msgctxt "rust"
+msgid "no other PC connected"
+msgstr "no hay otros PC conectados"
+
+msgctxt "rust"
+msgid "nobody serves a model now"
+msgstr "nadie sirve ningún modelo ahora"
+
+msgctxt "rust"
+msgid "The network: {}"
+msgstr "La red: {}"
+
+msgctxt "rust"
+msgid "The network (local only): {}"
+msgstr "La red (solo local): {}"
+
+msgctxt "rust"
+msgid "Preparing {} on your PC…"
+msgstr "Preparando {} en tu PC…"
+
+msgctxt "rust"
+msgid "{}, because you chose it in a chat"
+msgstr "{}, porque lo elegiste en un chat"
+
+msgctxt "rust"
+msgid "back to Auto once you stop using it"
+msgstr "vuelve a Auto cuando dejes de usarlo"
+
+msgctxt "rust"
+msgid "back to Auto in {} min"
+msgstr "vuelve a Auto en {} min"
+
+msgctxt "rust"
+msgid "When you send, your PC loads {}. If you do not use it for {} min, it goes back to Auto."
+msgstr "Al enviar, tu PC cargará {}. Si no lo usas en {} min, vuelve a Auto."
+
+msgid "Back to Auto now"
+msgstr "Volver ya a Auto"
+
+msgctxt "rust"
+msgid "Your node is stopped: start it to ask"
+msgstr "Tu nodo está parado: arráncalo para preguntar"
+
+msgctxt "rust"
+msgid "Your node is not answering yet: wait a moment to ask"
+msgstr "Tu nodo aún no responde: espera un momento para preguntar"
+
+msgctxt "rust"
+msgid "Ready: your PC and the network serve it between them"
+msgstr "Listo: lo sirven entre tu PC y la red"
+
+msgctxt "rust"
+msgid "Your PC is pinned to it and already serves it"
+msgstr "Tu PC está fijado a él y ya lo sirve"
+
+msgctxt "rust"
+msgid "Your PC is pinned to it"
+msgstr "Tu PC está fijado a él"
+
+msgctxt "rust"
+msgid "Your PC is downloading it"
+msgstr "Tu PC lo está descargando"
+
+msgctxt "rust"
+msgid "Your PC already serves it. Asking takes a download of {}. You will be asked first"
+msgstr "Tu PC ya lo sirve. Para preguntarle hay que descargar {}. Se te preguntará antes"
+
+msgctxt "rust"
+msgid "Your PC and the network serve it. Asking takes a download of {}. You will be asked first"
+msgstr "Lo sirven entre tu PC y la red. Para preguntarle hay que descargar {}. Se te preguntará antes"
+
+msgctxt "rust"
+msgid "This chat uses {}."
+msgstr "Este chat usa {}."
+
+msgctxt "rust"
+msgid "This chat uses {}, loaded on your PC while you use it."
+msgstr "Este chat usa {}, cargado en tu PC mientras lo uses."
+
+msgctxt "rust"
+msgid "Downloading what is needed to ask {}…"
+msgstr "Descargando lo necesario para preguntar a {}…"
+
+msgctxt "rust"
+msgid "Getting {} ready to answer you…"
+msgstr "Preparando {} para contestarte…"
+
+msgctxt "rust"
+msgid "Waiting for the network to have the whole model…"
+msgstr "Esperando a que la red tenga el modelo entero…"
+
+msgctxt "rust"
+msgid "The other computers are busy: it asks again shortly…"
+msgstr "Los demás equipos están ocupados: se vuelve a preguntar enseguida…"
+
+msgctxt "rust"
+msgid "Every computer that can answer is busy. Try again in a while."
+msgstr "Todos los equipos que pueden contestar están ocupados. Prueba dentro de un rato."
+
+msgctxt "rust"
+msgid "No computer could answer. Try again in a while."
+msgstr "Ningún equipo ha podido contestar. Prueba dentro de un rato."
+
+msgctxt "rust"
+msgid "The computer that was writing the answer stopped."
+msgstr "El equipo que estaba escribiendo la respuesta se ha parado."
+
+msgctxt "rust"
+msgid "A computer failed: asking another one…"
+msgstr "Un equipo ha fallado: se pregunta a otro…"
+
+msgctxt "rust"
+msgid "{} needs the network: no computer can hold it alone."
+msgstr "{} necesita la red: ningún equipo puede con él solo."
+
+msgctxt "rust"
+msgid "The computer that answers has no room left for this conversation"
+msgstr "El equipo que contesta no tiene sitio para esta conversación"
+
+msgctxt "rust"
+msgid "IAMule failed (error {}). The log of the computer that answered says why."
+msgstr "IAMule ha fallado (error {}). El registro del equipo que ha contestado dice por qué."
+
+msgctxt "rust"
+msgid "The conversation is too long for this model."
+msgstr "La conversación es demasiado larga para este modelo."
+
+msgctxt "rust"
+msgid "Reading the images…"
+msgstr "Leyendo las imágenes…"
+
+msgctxt "rust"
+msgid "Reading the images: {} of {}"
+msgstr "Leyendo las imágenes: {} de {}"
+
+msgctxt "rust"
+msgid "Waiting for a turn…"
+msgstr "Esperando turno…"
+
+msgctxt "rust"
+msgid "The nodes are working on it…"
+msgstr "Los nodos están trabajando en ello…"
+
+msgctxt "rust"
+msgid "A computer is writing the answer…"
+msgstr "Un equipo está escribiendo la respuesta…"
+
+msgctxt "rust"
+msgid "This PC has lost its network. IAMule will reconnect by itself when it is back"
+msgstr "Este PC se ha quedado sin red. IAMule volverá a conectarse solo cuando vuelva"
+
+msgctxt "rust"
+msgid "This PC has lost the internet. IAMule will reconnect by itself when it is back"
+msgstr "Este PC se ha quedado sin internet. IAMule volverá a conectarse solo cuando vuelva"
+
+msgctxt "rust"
+msgid "The connection was lost while the answer was being written"
+msgstr "Se ha cortado la conexión mientras se escribía la respuesta"
+
+msgid "Programs that asked for answers without an agent key, grouped by kind of program."
+msgstr "Programas que han pedido respuestas sin una clave de agente. Se agrupan según el tipo de programa."
+
+msgid "Take off the list"
+msgstr "Quitar de la lista"
+
+msgid "Take {} off the list?"
+msgstr "¿Quitar {} de la lista?"
+
+msgid "They come back if they ask again without a key. Their past activity stays in the totals."
+msgstr "Vuelven a salir si entra otra petición sin clave. Su actividad anterior sigue en los totales."
+
+msgid "Confirm take off the list"
+msgstr "Confirmar que se quita"
+
+msgctxt "rust"
+msgid "writing"
+msgstr "escribiendo"
+
+msgctxt "rust"
+msgid "waiting"
+msgstr "en espera"
+
+msgctxt "rust"
+msgid "new answer"
+msgstr "respuesta nueva"
+
+msgctxt "rust"
+msgid "The next question uses {}: preparing it…"
+msgstr "La siguiente pregunta usa {}: preparándolo…"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Continue"
+msgstr "Continuar"
+
+msgid "The queue is paused."
+msgstr "La cola está en pausa."
+
+msgid "Files"
+msgstr "Ficheros"
+
+msgid "Attach text, code, PDF, image, audio and video files"
+msgstr "Adjuntar ficheros de texto, código, PDF, imágenes, audio y vídeo"
+
+msgid "Attach images"
+msgstr "Adjuntar imágenes"
+
+msgid "Attach audio"
+msgstr "Adjuntar audio"
+
+msgid "Write the answer again"
+msgstr "Volver a generar la respuesta"
+
+msgid "The answer was cut off: {}"
+msgstr "La respuesta se cortó: {}"
+
+msgctxt "rust"
+msgid "The computer that answers is getting ready to read images (only the first time)"
+msgstr "El PC que responde está preparando la lectura de imágenes (solo la primera vez)"
+
+msgctxt "rust"
+msgid "The computer that answers is still not ready to read images. Try again in a while."
+msgstr "El PC que responde todavía no puede leer imágenes. Inténtalo dentro de un rato."
+
+msgctxt "rust"
+msgid "This model cannot see images."
+msgstr "Este modelo no entiende imágenes."
+
+msgctxt "rust"
+msgid "The question was not sent: no model in the list can see images on this computer."
+msgstr "No se ha enviado la pregunta: ningún modelo de la lista entiende imágenes en este equipo."
+
+msgctxt "rust"
+msgid "The question was not sent: the model that answers this chat cannot see images. These can: {}"
+msgstr "No se ha enviado la pregunta: el modelo que responde en este chat no entiende imágenes. Estos sí: {}"
+
+msgctxt "rust"
+msgid "The question was not sent: it has too many images. Remove one of its files."
+msgstr "No se ha enviado la pregunta: lleva demasiadas imágenes. Quita uno de sus ficheros."
+
+msgctxt "rust"
+msgid "{} was not attached: a question carries at most 8 images (a video counts each of its frames) and 12 MB of them."
+msgstr "No se ha adjuntado {}: una pregunta admite como mucho 8 imágenes (cada fotograma de un vídeo cuenta) y 12 MB entre todas."
+
+msgctxt "rust"
+msgid "You stopped the answer."
+msgstr "Has parado la respuesta."
+
+msgctxt "rust"
+msgid "This question has no answer."
+msgstr "Esta pregunta no tiene respuesta."
+
+msgctxt "rust"
+msgid "The computer that coordinates the answer receives the images and video frames. The original audio never leaves this PC: only its text."
+msgstr "El ordenador que coordina la respuesta recibe las imágenes y los fotogramas del vídeo. El audio original no sale nunca de este PC: solo su texto."
+
+msgctxt "rust"
+msgid "{} was not attached: only text, code, PDF, image, audio and video files can be attached."
+msgstr "No se ha adjuntado {}: solo se pueden adjuntar ficheros de texto, código, PDF, imágenes, audio y vídeo."
+
+msgctxt "rust"
+msgid "{}: this model cannot see images, so only the sound of the video goes."
+msgstr "{}: este modelo no entiende imágenes, así que solo va el sonido del vídeo."
+
+msgctxt "rust"
+msgid "Downloading what audio needs, only the first time: {} %"
+msgstr "Bajando lo necesario para el audio, solo la primera vez: {} %"
+
+msgctxt "rust"
+msgid "Turning the audio into text: {} %"
+msgstr "Pasando el audio a texto: {} %"
+
+msgctxt "rust"
+msgid "Reading the file: {} %"
+msgstr "Leyendo el fichero: {} %"
+
+msgctxt "rust"
+msgid "{} was not attached: this format cannot be read."
+msgstr "No se ha adjuntado {}: este formato no se puede leer."
+
+msgctxt "rust"
+msgid "{} was not attached: it is too big or too long."
+msgstr "No se ha adjuntado {}: es demasiado grande o demasiado largo."
+
+msgctxt "rust"
+msgid "{} was not attached: no sound with speech could be taken from it."
+msgstr "No se ha adjuntado {}: no se ha podido sacar de él ningún sonido con voz."
+
+msgctxt "rust"
+msgid "{} was not attached: what reading audio needs could not be downloaded. Check the connection and try again."
+msgstr "No se ha adjuntado {}: no se ha podido bajar lo necesario para leer audio. Revisa la conexión y vuelve a intentarlo."
+
+msgctxt "rust"
+msgid "{} was not attached: this PC does not have enough free memory to turn audio into text now. Close other programs and try again."
+msgstr "No se ha adjuntado {}: ahora este PC no tiene memoria libre suficiente para pasar el audio a texto. Cierra otros programas y vuelve a intentarlo."
+
+msgctxt "rust"
+msgid "{} was not attached: reading it failed."
+msgstr "No se ha adjuntado {}: ha fallado al leerlo."
+
+msgctxt "rust"
+msgid "{}: it is too long, so only part of it was read."
+msgstr "{}: es demasiado largo, así que solo se ha leído una parte."
+
+msgctxt "rust"
+msgid "{}: the video is long, so its frames are far apart."
+msgstr "{}: el vídeo es largo, así que sus fotogramas están muy separados."
+
+msgctxt "rust"
+msgid "{}: it has no sound, so only its frames go."
+msgstr "{}: no tiene sonido, así que solo van sus fotogramas."
+
+msgctxt "rust"
+msgid "{}: its sound could not be read, so only its frames go."
+msgstr "{}: no se ha podido leer su sonido, así que solo van sus fotogramas."
+
+msgctxt "rust"
+msgid "{}: this PC does not have enough free memory to turn its sound into text now, so only its frames go. Close other programs and attach it again."
+msgstr "{}: este PC no tiene ahora memoria libre para pasar su sonido a texto, así que solo van sus fotogramas. Cierra otros programas y adjúntalo otra vez."
+
+msgctxt "rust"
+msgid "{}: some frames could not be read."
+msgstr "{}: no se han podido leer algunos fotogramas."
+
+msgctxt "rust"
+msgid "{}: some stretches of speech could not be turned into text."
+msgstr "{}: algunos tramos hablados no se han podido pasar a texto."
+
+msgctxt "rust"
+msgid "Images"
+msgstr "Imágenes"
+
+msgctxt "rust"
+msgid "Audio"
+msgstr "Audio"
+
+msgctxt "rust"
+msgid "Video"
+msgstr "Vídeo"
+
+msgctxt "rust"
+msgid "All files that can be attached"
+msgstr "Todos los ficheros que se pueden adjuntar"
+
+msgctxt "rust"
+msgid "{} was not attached: the model that answers this chat cannot see images. These can: {}"
+msgstr "No se ha adjuntado {}: el modelo que responde en este chat no entiende imágenes. Estos sí: {}"
+
+msgctxt "rust"
+msgid "{} was not attached: no model in the list can see images on this computer."
+msgstr "No se ha adjuntado {}: ningún modelo de la lista entiende imágenes en este equipo."
+
+msgctxt "rust"
+msgid "The question was not sent: the list of models is still loading. Wait a moment and try again."
+msgstr "La pregunta no se ha enviado: todavía se está cargando la lista de modelos. Espera un momento y vuelve a intentarlo."
+
+msgctxt "rust"
+msgid "{}: the model that answers cannot see images, so only the sound of the video goes."
+msgstr "{}: el modelo que contesta no ve imágenes, así que del vídeo solo va el sonido."
+
+msgctxt "rust"
+msgid "No connected computer can read images for {} right now. Remove the photo or choose another model, and write the answer again."
+msgstr "Ahora mismo ningún ordenador conectado puede leer imágenes para {}. Quita la foto o elige otro modelo y vuelve a generar la respuesta."
+
+msgctxt "rust"
+msgid "No connected computer can read images right now. Remove the photo or try again in a while."
+msgstr "Ahora mismo ningún ordenador conectado puede leer imágenes. Quita la foto o prueba dentro de un rato."
+
+msgctxt "rust"
+msgid "{}: the list of models is still loading, so only the sound of the video goes. Attach it again in a moment."
+msgstr "{}: todavía se está cargando la lista de modelos, así que del vídeo solo va el sonido. Vuelve a adjuntarlo en un momento."
+
+msgctxt "rust"
+msgid "{} was not attached: the list of models is still loading. Wait a moment and try again."
+msgstr "{} no se ha adjuntado: todavía se está cargando la lista de modelos. Espera un momento y vuelve a intentarlo."
+
+msgctxt "rust"
+msgid "{} was not attached: reading it takes too much memory."
+msgstr "{} no se ha adjuntado: leerlo pide demasiada memoria."
+
+msgctxt "rust"
+msgid "{} was not attached: there is no room on the disk for what audio needs."
+msgstr "{} no se ha adjuntado: no hay sitio en el disco para lo que necesita el audio."
+
+msgctxt "rust"
+msgid "{}: the picture of the video could not be read (format not supported), so only the sound goes."
+msgstr "{}: no se ha podido leer la imagen del vídeo: formato no admitido; solo va el sonido."
+
+msgctxt "rust"
+msgid "Files of another chat are still being read: wait for it to end."
+msgstr "Todavía se están leyendo archivos de otro chat: espera a que termine."
+
+msgid "Another chat is getting image reading ready. Waiting to send: {}"
+msgstr "Otro chat está preparando la lectura de imágenes. Pendiente de enviar: {}"
+
+msgctxt "rust"
+msgid "The app was closed before this question was answered."
+msgstr "La aplicación se cerró antes de contestar esta pregunta."
+
+msgctxt "rust"
+msgid "The app was closed while this answer was being written."
+msgstr "La aplicación se cerró mientras se escribía esta respuesta."
+
+msgctxt "rust"
+msgid "No computer can read images now: the photos of earlier messages were not sent."
+msgstr "Ahora ningún ordenador puede leer imágenes: no se han enviado las fotos de mensajes anteriores."
+
+msgctxt "rust"
+msgid "Waiting for a computer that can read images…"
+msgstr "Esperando a un ordenador que pueda leer imágenes…"
+
+msgctxt "rust"
+msgid "The model is still loading: try again in a few seconds."
+msgstr "El modelo se está cargando; vuelve a intentarlo en unos segundos."
+
+msgctxt "rust"
+msgid "from {} to {}"
+msgstr "de {} a {}"
+
+msgctxt "rust"
+msgid "and more"
+msgstr "y más"
+
+msgctxt "rust"
+msgid "{}: some stretches of speech could not be turned into text ({})."
+msgstr "{}: algunos tramos hablados no se han podido pasar a texto ({})."
+
+msgctxt "rust"
+msgid "Downloading what reading scanned pages needs, only the first time: {} %"
+msgstr "Bajando lo necesario para leer las páginas escaneadas, solo la primera vez: {} %"
+
+msgctxt "rust"
+msgid "Reading the text of the scanned pages: {} %"
+msgstr "Leyendo el texto de las páginas escaneadas: {} %"
+
+msgctxt "rust"
+msgid "{} was not attached: this PDF is made of images and what turns them into text could not be loaded. Check the connection and the free disk space, or use a model that sees images."
+msgstr "No se ha adjuntado {}: este PDF son imágenes y no se ha podido cargar lo que las pasa a texto. Comprueba la conexión y el espacio libre en disco, o usa un modelo que entienda imágenes."
+
+msgctxt "rust"
+msgid "{}: what reads the text of scanned pages could not be loaded, so its pages go as pictures."
+msgstr "{}: no se ha podido cargar lo que lee el texto de las páginas escaneadas, así que sus páginas van como imágenes."
+
+msgctxt "rust"
+msgid "{}: some of its pages are mostly pictures, which this model cannot see."
+msgstr "{}: algunas de sus páginas son sobre todo imágenes, que este modelo no puede ver."
+
+msgctxt "rust"
+msgid "{}: its pages without text could not be read, so they do not go."
+msgstr "{}: no se han podido leer sus páginas sin texto, así que no van."
+
+msgid "The answer was cut off because the model was repeating itself."
+msgstr "La respuesta se ha cortado porque el modelo se estaba repitiendo."
+
+msgctxt "rust"
+msgid "The answer was cut off because the model was repeating itself."
+msgstr "La respuesta se ha cortado porque el modelo se estaba repitiendo."
+
+msgctxt "rust"
+msgid "Watching the video: moment {} of {}"
+msgstr "Viendo el vídeo: momento {} de {}"
+
+msgctxt "rust"
+msgid "Watching the video…"
+msgstr "Viendo el vídeo…"

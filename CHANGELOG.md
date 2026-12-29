@@ -9,7 +9,91 @@ of each tag are its section below.
 
 ## [Unreleased]
 
+### Added
+
+- Pictures are read on an NVIDIA GPU when the engine that computes the text already uses CUDA through ggml and there is memory to spare at that moment (the `mmproj` plus some 1.25 GiB); otherwise on the CPU, as before. No layer or conversation is given up for it.
+- A question with several pictures says which one is being read (`3 of 8`).
+- Desktop app: each chat of the list has its own delete button, which replaces "Delete chat" above the conversation.
+- Internal, not wired yet: reading a video as frames with their timestamps plus its sound (#252).
+- `iamule ask --local --measure FILE` appends where the time of the answer went: computing and network of each node, and this machine's share. Figures only, never the text.
+- API: tool calling with MiniCPM5-15B-A2.5B, in its own `<function name="…">` format, so agents can use it. Its past answers now keep their reasoning in the prompt, as its chat template does. A node of an earlier version that coordinates the answer drops the marks of the calls.
+- Desktop chat: ask while an answer is being written, in the same chat or another. Questions wait in a visible queue and go one at a time, in the order they were asked; each keeps the model chosen and the files attached when it was written, and can be edited or removed. "Stop" and a failure pause the queue of that chat until "Continue"; after a restart every queue is paused, so nothing is sent by itself.
+- Desktop chat: switching to another chat no longer stops the answer, and the chats list says which one is being written, which are waiting and which have a new answer.
+- Desktop chat: "Regenerate" the last answer, with a button of two circling arrows; also a question whose answer was stopped before anything was written, after a restart too.
+- Desktop chat: the pages of a PDF without text of their own, as in a scan, are read on your PC with OCR (PP-OCRv6 tiny, 6 MB downloaded the first time) and go as text, also to a model that does not understand images. A page with little text, or mostly a photo or a chart, goes as a picture too to a model that does, among the 8 of a question, saying which are left out. If the OCR cannot be loaded, the pages go as pictures.
+- Desktop chat: attach audio and video, turned into text on your PC, and pictures and video frames (experimental, Windows x64 only for now, with a model that understands images), with thumbnails, the progress of the reading and a way to cancel it.
+- Desktop chat: an answer cut off half written says why at its foot, with the button to write it again.
+
+### Changed
+
+- Network: the network version goes to 0.13.0, so a 0.12.x node no longer finds a 0.13.0 one. A stage call now says where each of its rows sits for the rotary embedding, apart from how many rows the node's cache holds (`/iamule/stage/0.5.0`), in preparation for images (experimental, below). Text is computed as before.
+- Desktop chat: the model is told to answer in the language of your latest message, even if an attached file, audio or video is in another one, unless you ask for a different one. Chats already started keep their instructions.
+- Desktop chat: while the frames of a video are read it says which moment of the video is being watched, instead of counting images.
+- API: a message with an image or another media part is no longer dropped in silence: it is answered with an error that says the model cannot read it (503 with Auto when no connected node can).
+- Auto sends every request, short ones too, to the most capable model the network serves (one that needs layers from disk goes last), and a PC only moves to a smaller model if those moved can hold it whole in memory.
+- Privacy: a picture leaves the PC of who asks with nothing but what draws it. Location and the rest of the EXIF, XMP, IPTC, comments, embedded thumbnails, colour profiles and anything appended after the end of the file are taken out without recompressing; only the orientation is kept. A picture that cannot be taken apart is refused.
+- Images, experimental and not yet verified against real models: on Windows x64, a node that coordinates a model with a vision file (`mmproj`) can read the pictures of a question with llama.cpp's encoder, on the CPU. At the first picture, and only with leave to download, it fetches the vision libraries and the `mmproj` (205 to 928 MB); meanwhile the question is answered that the node is still preparing. Its answers have not been compared with llama.cpp yet.
+- Network: the requests to compute layers and experts send their data along with the protocol they propose, one round trip less per token and node. Nodes of earlier versions understand it: only the one that asks has to be updated.
+
+### Fixed
+
+- An answer that falls into a loop, the same stretch over and over, is stopped and says so, instead of going on up to the length limit; this works with every model, on the node that generates it. The desktop app keeps one copy of the repeated stretch.
+- Desktop chat: switching chats starts the new one from empty rows, at its end, so nothing of the other one is left on screen.
+- Desktop chat: the reason why a question failed is shown whole when it takes several lines, and one saved by an earlier version is shown in the person's language.
+- Desktop chat: a question stopped before anything of its answer was written can be asked again.
+- A node with little free GPU memory no longer forgets the conversation a question goes on to make room for it: the second question of a chat read the whole conversation again. When a conversation outgrows its room on the GPU, the old one is freed before the new one is made, so it stays on the fast engine more often; that turn still reads the conversation again.
+- An automatic node no longer grows, shrinks or moves its layers in memory while it answers just because the free memory changed, which made the answer start over: it leaves it for when the answers under way end, and decides then with the memory of that moment. It still does it at once when the PC is about to run out of memory, when the network lacks layers of the model, and after waiting four minutes. It also keeps the layers it holds while they fit and the network serves the whole model, instead of letting one go when it had just been able to take more.
+
+## [0.12.3]
+
+Security and privacy fixes, and choosing the model in each chat. No network change: 0.12.3 nodes work with 0.12.2 ones, and each security and privacy fix protects the node that runs it.
+
+### Added
+
+- Desktop: in Internet mode, a warning on every page when this PC loses its network or the internet, which goes away by itself once it is back. An answer cut off half written by it says so, with "Retry". No new service is asked: the node looks whether the system has a way out and whether the public network it already uses still answers.
+- Desktop: the rows for programs that asked without an agent key are now called "Programs without a key", say what they are, and can be taken off the list (`DELETE /api/agents/_unknown/{kind}`, protected as the other agent routes). They come back if they ask again, and their activity stays in the totals.
+- Desktop chat: attach text, code and PDF files to a question. Their text goes with the conversation and is saved with the chat on your disk. PDF files are read by a separate process with limits of time and memory; scanned and password-protected ones are refused. A row under the chat box says what the model takes (none takes images or audio yet).
+- Desktop chat: save each block of code of an answer to a file, and the whole answer as Markdown or as PDF. Scripts Windows would run on a double click are saved as text.
+- Desktop chat: open HTML and SVG blocks in the browser, shut in a closed frame that loads nothing from the internet and does not run scripts.
+- Desktop: a model that lacks a file it needs (one brought from another program, say) asks before sending the question, whoever answers: how much is left to download, "Download" or "Cancel". The question goes by itself once it is there.
+- Desktop: a line on every page says what your PC serves now and, over the chat, what the network serves; each model in the selector says what choosing it would do, and a line beside the chat box says which model the chat uses. Stopping sharing also releases the model loaded for a chat.
+
+### Changed
+
+- API served on another address (`--http`): other computers now need an agent key on every `/v1/…` request. If a client of yours stops working, create an agent in the app (or `POST /api/agents` on the computer running the API, with `Origin: http://127.0.0.1:4666` and the `x-iamule-local` token from the `local.token` file of IAMule's config folder) and use its key as the API key. Clients on the same computer are unaffected. The API warns at start that this connection is not encrypted.
+- Local only (`--no-internet`): the node now neither dials nor accepts addresses outside the local network, other than those written with `--peer` or `peers.txt`, and uses no relay, not even one on your network. Peers reached over a VPN in `100.64/10` (Tailscale and the like) have to be listed there, and so do machines on your network with public or `100.64/10` addresses: they are no longer let in just because they were found on the network (mDNS).
+- Choosing a coordinator: this PC's node goes first when it has the whole model on its GPU; other nodes are ordered by the speed of the text this PC has received from them, not by what they announce or declare, and a conversation stays with its coordinator while it answers.
+- Desktop chat: choosing a model nobody serves no longer asks to lend the PC: it takes the model when you send the question, which waits and is sent by itself. A model that cannot be had now is shown disabled with the reason, and a "Use Auto" button when you had it selected.
+- Network: before an automatic node changes models on its own it takes no new turns and lets the answers under way end, for two minutes at most; whoever is turned away goes to another node or tries again. Pinning, "back to Auto" and closing the app do not wait. A question for a model that only nodes changing models can answer now waits for them up to 150 seconds; API clients that do not stream get no sign of it until the answer or the error comes.
+- Desktop: the question about a model is also asked for one the other automatic PCs serve and this one does not accept, says how much is left to download, and "Not now" holds until the app is restarted (before, 7 days). Pinned PCs have no say in it.
+- Desktop: on the first screen the download box is ticked from the start for the Internet only: with Local only nothing is downloaded unless you set it yourself. A saved «off» stays off. With downloads allowed, the app still asks before moving up to a bigger model.
+- Desktop chat: longer answers (up to 4096 tokens, 1024 when there is no memory for that), and a notice when an answer was cut off at its limit.
+- Web panel: open it with `iamule ui --open` or its shortcut, which opens the browser also when it starts the panel. The link works once and expires after 5 minutes; a bookmark or a new tab only shows the state and says how to get back in.
+- Agent routes (`/api/agents*`): they now need the panel's `Origin` and the local token, as model orders do. The desktop app sends both; your own scripts must send `Origin: http://127.0.0.1:4666` and `x-iamule-local`.
+
+### Fixed
+
+- The chat could lose its own node for good when the node started again, at a change of model for instance, and saw only part of the network until the app was reopened. It now goes back to it within seconds, also on a PC with several networks (Wi-Fi, a VPN, WSL...).
+- Network: a question is no longer handed to a coordinator this computer has no direct connection to, which ended with it answering alone.
+- Network status: with the network split in two groups, the "Network model" line adds up only what the computers of this group offer, and says how many are left out. The API log names the model this computer really answers with.
+- Chat: when a computer fails or loses what it had read and the answer has to read it all again, the chat says so.
+- Node log: it now says why the memory of a conversation is dropped.
+- Desktop: the steps of the startup screen are in the middle of the window, and do not move when their texts change.
+- Desktop: in the Network screen the columns of the nodes and of the votes line up with their headers.
+- Desktop chat: what the node says while an answer waits, and why it fails, is no longer shown in English in the middle of another language.
+- Desktop chat: a box of code is as tall as its wrapped text, also while the answer is written, and long lines are wrapped at their spaces.
+- Privacy: the documentation, the chat screen, the first-run screen, the question before connecting to the internet and the hardware setting now say plainly that whoever answers can read what you write.
+- Network: an automatic node no longer goes back and forth between two models every few seconds, without ever loading one, when another node holds the larger one alone. Having followed the others to a model, it stays on it for ten minutes.
+
+### Security
+
+- Security and privacy hardening of the local API, the panel, the installer and the network between nodes. Updating is recommended.
+- `peers.txt` is read only next to the program, no longer from the folder the command runs in (a warning says so if there is one there).
+- A `models` folder in the folder the command runs in is no longer used on its own: run `iamule models --adopt <folder>` to keep using it.
+
 ## [0.12.2] - 2026-12-23
+
+If you installed the release candidate (0.12.2-rc1), install this one by hand: both call themselves 0.12.2, so the app does not offer the update.
 
 ### Changed
 
@@ -18,6 +102,7 @@ of each tag are its section below.
 ### Added
 
 - Installers: on Windows, a `setup.exe` wizard (*Next, Next*) with the app's look and the list of its steps; on Linux, a wizard in the terminal that asks for the folders. The Linux and macOS installers and uninstallers speak Spanish on a Spanish system and English on any other.
+- Installers: once installed, IAMule starts when you log in, in the background with its icon in the tray (`iamule-app --background`). It is turned on once, by the installation or by the first update of an earlier one; if you turn it off, updates do not turn it back on. The README says how to stop it on each system.
 - Desktop: a first-run screen to choose how to use IAMule, and a startup screen that says what the node is loading and enters when it is ready.
 - Desktop: before moving up to a more capable model, the app asks ("The network can run X": "Switch and download" or "Not now", asked again after 7 days or for another model). Until you answer it keeps serving the current one. Moving down, the first choice, models with pieces already on disk, the command line and the web panel are unchanged.
 - Desktop: the chat's model selector shows for each model an orientative rating of 1 to 4 stars in reasoning, code and agents, or «no data». A model whose tool format IAMule does not speak has no stars for agents. `GET /api/models` carries it as `stars`.
@@ -33,6 +118,8 @@ of each tag are its section below.
 ### Fixed
 
 - Network: UPnP on a PC with virtual adapters (Hyper-V, WSL). The node asked the router to forward its port to every private address it listens on, in no fixed order; a router that accepted the virtual one refused the real one as a conflict, so the port led nowhere while UPnP reported it open. It now always asks for the address this PC reaches the router from. Also, on routers that only offer `WANPPPConnection` (PPPoE fiber), requests now name that service instead of `WANIPConnection` (lenient routers accepted it, strict ones need not). Both in a patched copy of `libp2p-upnp` (`vendor/libp2p-upnp`, on `igd-next` 0.18).
+- Network: UPnP asks the router of each local network directly before searching by multicast, so a VPN on the default route no longer hides it. The router is searched for again while there is none, a mapping that disappears from it is asked for again within 5 minutes, and the log says why a search or a mapping failed.
+- Desktop: with nodes connected, the notice about the closed port says first that you are connected and can take part, and then what to turn on in the router.
 - Desktop: the Continue configuration that «Copiar configuración» gives (and the README) limits the answer with `defaultCompletionOptions` (`maxTokens: 1024`, `contextLength: 32768`), like OpenCode's `limit`, so Continue's Agent mode no longer fails with `no-room-memory` on an 8 GB GPU; the `no-room-memory` error now suggests asking for fewer response tokens (#231).
 - Desktop: the Downloads screen shows an import from a local copy as an import, not a download (#233). It says «Importando», its cut reads «Interrumpida: IAMule se cerró mientras importaba» and its origin «Copia local en este equipo: no usa internet»; the models adopted at start (new transfer purpose `adopted`, «Ya estaba en este equipo») no longer say «Uso como cliente».
 - Memory: the KV cache grows to the exact granule (no more one and a half times), an announced turn reserves exactly that, and the GPU memory pool is trimmed when a turn ends (#189).

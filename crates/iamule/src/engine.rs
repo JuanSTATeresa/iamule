@@ -102,6 +102,11 @@ pub fn wants_package(runs: Runs, asked: Asked) -> Result<bool> {
     }
 }
 
+/// Whether this run loads ggml's CUDA trunk: asked for, or by itself on a node.
+pub fn wants_trunk(runs: Runs, asked: Asked) -> bool {
+    asked == Asked::Ggml || (asked == Asked::Auto && runs == Runs::Node)
+}
+
 /// Whether a node's coordinator answers its own turns with llama.dll. `whole_local` means
 /// the node holds every layer on its GPU and the whole GGUF is on disk. Asked explicitly,
 /// a node that llama.dll cannot serve still answers with candle.
@@ -127,6 +132,19 @@ pub fn choose(asked: Asked, facts: Facts) -> Result<Engine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cuda_trunk_loads_when_asked_and_by_itself_on_a_node() {
+        let bench = Runs::Bench { fits: true };
+        assert!(wants_trunk(Runs::Node, Asked::Auto));
+        assert!(!wants_trunk(bench, Asked::Auto));
+        assert!(!wants_trunk(Runs::Other, Asked::Auto));
+        for runs in [Runs::Node, bench, Runs::Other] {
+            assert!(wants_trunk(runs, Asked::Ggml));
+            assert!(!wants_trunk(runs, Asked::Candle));
+            assert!(!wants_trunk(runs, Asked::Llama));
+        }
+    }
 
     const ALL: Facts = Facts {
         whole_local: true,

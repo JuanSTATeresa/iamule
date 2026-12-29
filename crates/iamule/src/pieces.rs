@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::node::lock;
+use crate::outward::outward;
 use crate::peers::{PeerEntry, PeerTable};
 use crate::store::{PeerPieces, PieceStore};
 use crate::transfers::{self, PeerRow};
@@ -46,6 +47,9 @@ const PEER_CHUNK: u64 = 1000;
 
 /// Requests this node answers at once: serving must not slow its own work.
 const MAX_SERVING: usize = 2;
+/// The most bytes given in one request: what a node asks for ([`PEER_CHUNK`],
+/// 0.12.x included). The protocol allows more.
+const MAX_ASKED: u32 = 4 << 20;
 
 /// How often a node that serves pieces says so in the log.
 const SERVING_LOG_EVERY: Duration = Duration::from_secs(30);
@@ -173,6 +177,9 @@ impl PieceLane {
         let store = (self.stores.iter())
             .find(|s| s.manifest().model == request.model)
             .ok_or(PIECE_NOT_STORED)?;
+        if request.len > MAX_ASKED {
+            return Err("too many bytes in one request".to_string());
+        }
         // Only what a node may hold: the ends and the MTP are for clients.
         match PieceId::parse(&request.key) {
             Some(id @ (PieceId::Trunk(_) | PieceId::Expert { .. })) => Ok((store.clone(), id)),
@@ -216,7 +223,7 @@ fn read_range(store: &PieceStore, id: &PieceId, request: &PieceRequest) -> Resul
         .ok_or("the range is too long")?;
     store
         .read_trusted(id, request.offset..end)
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| outward(&e))
 }
 
 // ---- Asking ----
@@ -856,6 +863,18 @@ mod tests {
         assert_eq!(err, PIECES_BUSY);
         drop(held);
         assert!(ask_lane(&lane, request(&full, &id, 0, 1)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_lane_refuses_more_than_a_node_asks_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = tiny_store(&dir, "full", true);
+        let id = node_pieces(&full)[0];
+        let lane = test_lane(vec![full.clone()]);
+        let err = ask_lane(&lane, request(&full, &id, 0, (4 << 20) + 1))
+            .await
+            .unwrap_err();
+        assert!(err.contains("too many bytes"), "{err}");
     }
 
     /// A node on loopback that serves the pieces of `store` and holds `holdings`.

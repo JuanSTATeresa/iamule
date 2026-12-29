@@ -7,8 +7,10 @@
 use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 const LOCK_FILE: &str = "import.lock";
@@ -128,9 +130,9 @@ pub(crate) struct Import {
 }
 
 impl Import {
-    /// Waits for the other reader, if any, and takes its place. A store folder
-    /// that cannot hold the lock file is imported without it.
-    pub(crate) fn begin(dir: &Path, model: &str) -> Self {
+    /// Waits for the other reader, if any, until `cancel` is set, and takes its
+    /// place. A store folder that cannot hold the lock file is imported without it.
+    pub(crate) fn begin(dir: &Path, model: &str, cancel: &AtomicBool) -> Result<Self> {
         let lock = OpenOptions::new()
             .create(true)
             .write(true)
@@ -144,6 +146,7 @@ impl Import {
                 match lock.try_lock() {
                     Ok(()) => break,
                     Err(TryLockError::WouldBlock) => {
+                        crate::local_gguf::go_on(cancel)?;
                         if !waiting || said.elapsed() >= WAIT_REPORT_EVERY {
                             tracing::info!(
                                 "{model} is already being imported by another reader: waiting for it"
@@ -168,10 +171,10 @@ impl Import {
             done_at: 0,
             speed: 0,
         }));
-        Self {
+        Ok(Self {
             _lock: lock,
             progress: Some(file),
-        }
+        })
     }
 }
 

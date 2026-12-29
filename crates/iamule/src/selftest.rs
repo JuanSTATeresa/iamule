@@ -363,6 +363,7 @@ async fn coordinated(
         role: "user".into(),
         content: PROMPT.into(),
         reasoning_content: None,
+        images: Vec::new(),
     }];
     // Says what the network does, not the text of the answer.
     let mut asking = None;
@@ -427,13 +428,16 @@ async fn measure(
         model: model.to_string(),
         chain,
         asker: PeerId::random(),
+        conversation: None,
         session: new_session(),
         finder,
         turn: Default::default(),
         mtp: None,
         audit: None,
+        audited: false,
         seen: Vec::new(),
         whole: Default::default(),
+        media: Default::default(),
     });
     let mut breakdown = Vec::new();
     let outcome = async {

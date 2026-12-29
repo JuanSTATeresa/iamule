@@ -21,6 +21,7 @@
 //!   of its own, its generation on a blocking thread (it computes the ends and
 //!   the draft), so neither the node's loops nor the runtime wait on one.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,20 +37,24 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::admission;
+use crate::asker::Aliases;
 use crate::auto::GpuSide;
 use crate::chain::{COVERAGE_WAIT, NOTICE_EVERY, Uncovered};
 use crate::client::{
-    Downloads, MAX_PARALLEL, Message, ModelParts, Needed, Origin, Prepared, SmallDraft,
-    cut_head_bytes, default_store, needed, unfit,
+    CannotSee, ContextExceeded, Downloads, MAX_PARALLEL, Message, ModelParts, Needed, Prepared,
+    SmallDraft, cut_head_bytes, default_store, needed, unfit,
 };
+use crate::conversation::Origin;
 use crate::engine::{Asked, Facts, serves_whole};
+use crate::image_encoder::{BadImage, Preparing, encoder_memory};
 use crate::llama::{self, LlamaModel};
 use crate::manifest::Manifest;
 use crate::memory::{self, Meter, fits};
 use crate::models::{self, ModelId};
 use crate::node::{Memory, Shared, current, lock};
+use crate::outward::outward;
 use crate::peers::PeerTable;
-use crate::remote::{NoRoom, Stages};
+use crate::remote::{NoRoom, Restarts, Stages};
 use crate::store::PieceStore;
 use crate::ui_status::Counters;
 use crate::whole::{WholeLocal, whole_on_gpu};
@@ -62,6 +67,11 @@ const WHOLE_RETRY: Duration = Duration::from_secs(300);
 const QUESTIONS: usize = 16;
 /// The same for one PC.
 const QUESTIONS_PER_PC: usize = 4;
+/// Bytes of text a token is at most taken to stand for: a question with more than
+/// this per position of the context does not fit. Text, code and Chinese run at 2 to 6.
+const MOST_BYTES_PER_TOKEN: usize = 16;
+/// Above this many bytes of text, questions are tokenized one at a time.
+const LARGE_TEXT: usize = 1 << 20;
 
 /// Of the [`TURNS`], the most `pc` has at once: the share of a PC with no history,
 /// as of a node's cache memory. Credits do not count here: a chat question comes
@@ -129,6 +139,8 @@ struct Kept {
     bytes: u64,
     /// In RAM or on the node's GPU.
     memory: Memory,
+    /// Bytes in RAM besides, when `memory` is the GPU: the token table.
+    ram: u64,
 }
 
 impl Kept {
@@ -228,18 +240,52 @@ impl Refusal {
         if let Some(room) = e.downcast_ref::<NoRoom>() {
             return Self::new(ChatErrorKind::NoRoom, room.to_string());
         }
+        // Another coordinator may have what reads them; none would read a broken one.
+        if let Some(cannot) = e.downcast_ref::<CannotSee>() {
+            return Self::new(ChatErrorKind::CannotSee, cannot.to_string());
+        }
+        if let Some(preparing) = e.downcast_ref::<Preparing>() {
+            return Self::new(ChatErrorKind::CannotSee, preparing.to_string());
+        }
+        if let Some(bad) = e.downcast_ref::<BadImage>() {
+            return Self::new(ChatErrorKind::BadImage, bad.to_string());
+        }
         // The same for every coordinator: the client does not ask another.
         if let Some(uncovered) = Uncovered::cause_of(e) {
             return Self::new(ChatErrorKind::NotCovered, uncovered.facts());
         }
         match unfit(e) {
             Some(said) => Self::new(ChatErrorKind::ContextTooLong, said),
-            None => Self::internal(format!("{e:#}")),
+            None => Self::internal(e),
         }
     }
 
+    /// A failure of this PC's, said outside as [`outward`] says it.
     fn internal(e: impl std::fmt::Display) -> Self {
-        Self::new(ChatErrorKind::Internal, e.to_string())
+        Self::new(ChatErrorKind::Internal, outward(&anyhow::anyhow!("{e:#}")))
+    }
+}
+
+/// Waits for `generating`, cancelling it if the client goes: its result, and whether
+/// the client went.
+async fn unless_gone<T>(
+    reply: &mpsc::Sender<ChatChunk>,
+    cancel: oneshot::Sender<()>,
+    generating: tokio::task::JoinHandle<T>,
+) -> (Result<T, tokio::task::JoinError>, bool) {
+    let mut generating = generating;
+    tokio::select! {
+        biased;
+        done = &mut generating => {
+            // Held until here: dropped earlier it would read as a cancellation and
+            // cut the turn before its conversation (the prefix seen) is kept.
+            drop(cancel);
+            (done, false)
+        }
+        _ = reply.closed() => {
+            let _ = cancel.send(());
+            (generating.await, true)
+        }
     }
 }
 
@@ -259,13 +305,8 @@ impl From<Refusal> for Unanswered {
 
 /// A turn counts for others only if it was answered (not a refusal, a wait,
 /// or a question whose client left) and this PC did not ask it.
-fn note_turn(
-    counters: &Counters,
-    peers: &Mutex<PeerTable>,
-    peer: &PeerId,
-    answered: &Result<ChatChunk, Unanswered>,
-) {
-    if answered.is_ok() && !lock(peers).is_local(peer) {
+fn note_turn(counters: &Counters, own: bool, answered: &Result<ChatChunk, Unanswered>) {
+    if answered.is_ok() && !own {
         counters.turn_for_peer();
     }
 }
@@ -282,6 +323,10 @@ pub(crate) struct Coordinator {
     loads: Arc<Loads>,
     /// Turns answered for others, published in the node's JSON.
     counters: Arc<Counters>,
+    /// The ids the nodes of its chains know conversations by.
+    aliases: Aliases,
+    /// The one large text being tokenized (see [`LARGE_TEXT`]).
+    large_texts: Arc<Semaphore>,
 }
 
 /// What a coordinator loaded, by model, and what the conversations it answers
@@ -316,6 +361,8 @@ impl Coordinator {
             turns: Turns::default(),
             loads,
             counters,
+            aliases: Aliases::new(),
+            large_texts: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -324,17 +371,31 @@ impl Coordinator {
         self.loads.clone()
     }
 
-    /// Answers `request` of `peer` through `reply`, in a task of its own.
+    /// Answers `request` of `peer` through `reply`, in a task of its own;
+    /// `own`: the client runs on this PC.
     pub(crate) fn ask(
         self: &Arc<Self>,
         peer: PeerId,
+        own: bool,
         request: ChatRequest,
         reply: mpsc::Sender<ChatChunk>,
     ) {
         let coordinator = self.clone();
+        let drain = lock(&self.peers).drain();
         tokio::spawn(async move {
-            let answered = coordinator.answer(peer, request, &reply).await;
-            note_turn(&coordinator.counters, &coordinator.peers, &peer, &answered);
+            // Held until the question is over, however it ends.
+            let Some(_question) = drain.question() else {
+                // Busy to whoever asks: it tries another coordinator, or again.
+                let _ = reply
+                    .send(ChatChunk::Error {
+                        kind: ChatErrorKind::NoRoom,
+                        message: iamule_control::CHANGING_MODELS.into(),
+                    })
+                    .await;
+                return;
+            };
+            let answered = coordinator.answer(peer, own, request, &reply).await;
+            note_turn(&coordinator.counters, own, &answered);
             let last = match answered {
                 Ok(done) => done,
                 Err(Unanswered::Refused(Refusal { kind, message })) => {
@@ -352,6 +413,7 @@ impl Coordinator {
     async fn answer(
         self: &Arc<Self>,
         peer: PeerId,
+        own: bool,
         request: ChatRequest,
         reply: &mpsc::Sender<ChatChunk>,
     ) -> Result<ChatChunk, Unanswered> {
@@ -364,7 +426,7 @@ impl Coordinator {
         }
         drop(held);
         let narrator = Arc::new(Narrator::new(reply.clone()));
-        let place = self.turns.admit(peer)?;
+        let place = self.turns.admit(peer, own)?;
         if place.must_wait() {
             narrator.say(WAITING_FOR_TURN);
         }
@@ -386,26 +448,78 @@ impl Coordinator {
         let messages: Vec<Message> = request.messages.into_iter().map(Message::from).collect();
         let max_tokens = request.max_tokens.map(|n| n as usize);
         let parts = kept.parts.clone();
+        if own {
+            parts.mark_own(peer);
+        }
+        let session = request.conversation.map(|id| self.aliases.of(&peer, id));
+        // Refused by its size before paying for the tokenizer, which takes many times
+        // the text's size in memory.
+        let bytes: usize = messages
+            .iter()
+            .map(|m| m.content.len() + m.reasoning_content.as_ref().map_or(0, String::len))
+            .sum();
+        let context = parts.context();
+        if bytes > context.saturating_mul(MOST_BYTES_PER_TOKEN) {
+            let long = ContextExceeded {
+                limit: context,
+                prompt: bytes / MOST_BYTES_PER_TOKEN,
+                requested: max_tokens.unwrap_or(1),
+            };
+            return Err(Refusal::failed(&long.into()).into());
+        }
+        let large = if bytes > LARGE_TEXT {
+            let permit = tokio::select! {
+                permit = self.large_texts.clone().acquire_owned() => permit.expect("open"),
+                _ = reply.closed() => return Err(Unanswered::Gone),
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let images = messages.iter().flat_map(|m| &m.images);
+        let (count, bytes) = images.fold((0, 0), |(n, b), image| (n + 1, b + image.len()));
+        if count > 0 {
+            room_to_read(parts.id, parts.image_bytes(), &*self.meter)?;
+            // Never what they show: how many and how large.
+            info!(%peer, images = count, bytes, "a question with images");
+        }
         // Tokenizing a long conversation takes a while: off the runtime's threads.
-        let ready = parts.clone();
+        let (ready, asked) = (parts.clone(), reply.clone());
+        let telling = narrator.clone();
         let prepared = tokio::task::spawn_blocking(move || {
+            // Held while it tokenizes, also if the client leaves meanwhile.
+            let _large = large;
+            let (unread, at) = (ready.unread(&messages), Cell::new(0));
+            let next = |image: &[u8]| {
+                if ready.must_read(image) {
+                    at.set(at.get() + 1);
+                    telling.say(&reading_images(at.get(), unread));
+                }
+                // Not the next picture for an asker that went away.
+                !asked.is_closed()
+            };
+            let prompt = ready.prompt_while(&messages, &next)?;
             // The asker is the PC that sent the question, not this node picking
-            // the chain; the session is the id that PC keeps across its turns.
+            // the chain; the session, its conversation's id as the nodes know it.
             ready.ready(
                 &messages,
-                None,
+                Some(prompt),
                 max_tokens,
                 false,
                 None,
                 Origin {
                     asker: peer,
-                    session: request.conversation,
+                    session,
                 },
             )
         })
         .await
-        .map_err(Refusal::internal)?
-        .map_err(|e| Refusal::failed(&e))?;
+        .map_err(Refusal::internal)?;
+        if reply.is_closed() {
+            return Err(Unanswered::Gone);
+        }
+        let prepared = prepared.map_err(|e| Refusal::failed(&e))?;
+        narrator.working();
         // The room for its draft's cache is kept once the turn knows it drafts with the
         // small model: a turn that does not would leave the nodes' caches, often on the same
         // GPU, short by what a long prompt's draft cache takes.
@@ -413,12 +527,20 @@ impl Coordinator {
         let prepared = prepared.keeping_draft_room(Box::new(move |bytes| {
             Box::new(loads.answering(memory, bytes)) as Box<dyn Send>
         }));
+        // The conversation it goes on is held first, or making room for it below would forget it
+        // and the question would read it all again.
+        let prepared = prepared.holding_its_chat();
         // Conversations kept for later turns hold llama.cpp sessions on the GPU too: with no room
-        // for this one they go (this question's own conversation among them).
-        if let Some(whole) = &whole
-            && !whole.has_room(prepared.positions(), LOOKUP_MAX)
-        {
-            parts.forget_pooled();
+        // for this one they go, others' first; this PC's only for a question of this PC.
+        if let Some(whole) = &whole {
+            let seat = prepared.seat_bytes();
+            let fits = || whole.has_room(seat, prepared.positions(), LOOKUP_MAX);
+            if !fits() {
+                parts.forget_strangers();
+                if own && !fits() {
+                    parts.forget_pooled();
+                }
+            }
         }
         // Its llama.cpp session's cache is on the GPU, whatever the parts' memory is.
         let _seat = (whole.as_ref()).map(|whole| {
@@ -451,6 +573,9 @@ impl Coordinator {
         // Dropped once the text ends or the client goes: the generation stops there.
         let (cancel, cancelled) = oneshot::channel::<()>();
         let stages = self.stages.clone().with_whole(whole);
+        let telling = narrator.clone();
+        let prepared =
+            prepared.telling_restarts(Restarts::new(move |note| telling.restarted(note)));
         let runtime = tokio::runtime::Handle::current();
         let waiting_for = narrator.clone();
         let generating = tokio::task::spawn_blocking(move || {
@@ -507,23 +632,15 @@ impl Coordinator {
             }
         };
         // Its turn and its memory are the question's until the generation stops:
-        // a client that went away cancels the generation instead of waiting for
-        // it to finish a turn nobody will read.
-        let done = if gone {
+        // a client that went away, also after a stop text, cancels the generation
+        // instead of waiting for it to finish a turn nobody will read.
+        let (done, left) = unless_gone(reply, cancel, generating).await;
+        if gone || left {
             info!("the client went away: its turn is cancelled");
-            let _ = cancel.send(());
-            generating.await.map_err(Refusal::internal)?
-        } else {
-            // Keep the cancel sender alive until the generation ends: dropping it
-            // would look like a cancellation and cut the turn before its
-            // conversation (the prefix the client saw) is kept.
-            let done = generating.await.map_err(Refusal::internal)?;
-            drop(cancel);
-            done
-        };
-        if gone {
             return Err(Unanswered::Gone);
         }
+        narrator.stop();
+        let done = done.map_err(Refusal::internal)?;
         // Cut at a stop text: the tokens of what was said.
         let Some(done) = done else {
             return Ok(ChatChunk::Done {
@@ -567,6 +684,10 @@ impl Coordinator {
         let model = kept.parts.id;
         let config = kept.parts.whole_config()?;
         let held = current(&self.shared);
+        // With the trunk in ggml, llama.dll's whole model would be a second engine's copy.
+        if held.trunk.iter().any(|stage| stage.cache_is_whole()) {
+            return None;
+        }
         let facts = Facts {
             whole_local: model.files().len() == 1
                 && held.model.as_ref() == name
@@ -695,7 +816,7 @@ impl Coordinator {
         let (store, needed) = tokio::task::spawn_blocking(move || Source::needed(&stores, model))
             .await
             .map_err(Refusal::internal)?
-            .map_err(|e| Refusal::internal(format!("{e:#}")))?;
+            .map_err(Refusal::internal)?;
         let lacking: u64 = (needed.iter()).filter(|n| !n.here).map(|n| n.bytes).sum();
         if self.source.downloads == Downloads::No && lacking > 0 {
             return Err(not_served(format!(
@@ -710,23 +831,34 @@ impl Coordinator {
         let files: u64 = needed.iter().map(|n| n.bytes).sum();
         let head = cut_head_bytes(model).map_err(Refusal::internal)?;
         let need = files + head;
+        // The token table stays in RAM when the rest goes to a GPU.
+        let table = match &self.source.gpu {
+            Some(gpu) if !gpu.device.is_cpu() => {
+                let store = store.clone();
+                let layout =
+                    tokio::task::spawn_blocking(move || store.manifest().layout(&store.headers()?));
+                let layout = layout.await.map_err(Refusal::internal)?;
+                layout.map_or(0, |layout| layout.table_off_gpu_bytes())
+            }
+            _ => 0,
+        };
         // On the GPU if they fit there: the ends and what drafts (the small model, or
         // GLM's MTP).
-        let gpu = (self.source.gpu.as_ref()).filter(|gpu| fits(&*gpu.meter, need));
+        let gpu =
+            (self.source.gpu.as_ref()).filter(|gpu| fits(&*gpu.meter, need.saturating_sub(table)));
         if gpu.is_none() && !fits(&*self.meter, need) {
             let free = self.meter.free_ram().unwrap_or(0);
             return Err(no_room_memory(model, free, need));
         }
-        let (meter, device, memory) = match gpu {
-            Some(gpu) => (&gpu.meter, gpu.device.clone(), Memory::Gpu),
-            None => (&self.meter, Device::Cpu, Memory::Ram),
+        let (meter, device, memory, ram) = match gpu {
+            Some(gpu) => (&gpu.meter, gpu.device.clone(), Memory::Gpu, table),
+            None => (&self.meter, Device::Cpu, Memory::Ram, 0),
         };
         let before = meter.own_ram().ok();
         let (peers, downloads) = (self.peers.clone(), self.source.downloads);
         let parts = ModelParts::load(model, store, peers, downloads, &self.drafts, device);
         let parts = (parts.await).map_err(|e| {
-            let e = e.context(format!("loading what coordinating {model} takes"));
-            Refusal::internal(format!("{e:#}"))
+            Refusal::internal(e.context(format!("loading what coordinating {model} takes")))
         })?;
         // Measured, but within what the files make likely: other memory moving
         // meanwhile (a tramo loaded, a cache trimmed) would show in it.
@@ -734,8 +866,9 @@ impl Coordinator {
         let measured = after.zip(before).map_or(0, |(a, b)| a.saturating_sub(b));
         Ok(Kept {
             parts: Arc::new(parts),
-            bytes: measured.clamp(files, 2 * files),
+            bytes: measured.clamp(files.saturating_sub(ram), 2 * files),
             memory,
+            ram,
         })
     }
 }
@@ -763,6 +896,7 @@ impl Loads {
                 parts: parts.clone(),
                 bytes: *bytes,
                 memory: Memory::Ram,
+                ram: 0,
             };
             Arc::new(Slot::new(parts.finder.model.clone(), Some(kept)))
         };
@@ -852,10 +986,16 @@ impl Loads {
                 continue;
             };
             let pooled = kept.parts.pooled_bytes();
-            let idle = if kept.in_use() { 0 } else { kept.bytes };
+            let pictures = kept.parts.image_bytes();
+            let in_use = kept.in_use();
             let side = usage.of_mut(kept.memory);
             side.held += kept.bytes + pooled;
-            side.droppable += pooled + idle;
+            side.droppable += pooled + if in_use { 0 } else { kept.bytes };
+            // What reads pictures is in RAM, wherever the rest of the parts is, and
+            // so is the token table of parts on the GPU.
+            let apart = pictures + kept.ram;
+            usage.ram.held += apart;
+            usage.ram.droppable += if in_use { 0 } else { apart };
         }
         usage
     }
@@ -901,8 +1041,13 @@ impl Loads {
                 break;
             }
             let mut kept = lock(&slot.kept);
-            if let Some(k) = kept.as_ref().filter(|k| k.memory == memory && !k.in_use()) {
-                freed += k.bytes;
+            let apart = |k: &Kept| match memory {
+                Memory::Ram => k.parts.image_bytes() + k.ram,
+                Memory::Gpu => 0,
+            };
+            let goes = |k: &&Kept| (k.memory == memory || apart(k) > 0) && !k.in_use();
+            if let Some(k) = kept.as_ref().filter(goes) {
+                freed += apart(k) + if k.memory == memory { k.bytes } else { 0 };
                 warn!(
                     model = slot.name,
                     ?memory,
@@ -947,29 +1092,51 @@ fn no_room_memory(model: ModelId, free: u64, files: u64) -> Refusal {
     )
 }
 
+/// Refuses if the picture encoder of `model` is not loaded yet (`loaded` is what
+/// reading pictures takes now) and this PC has no room for it.
+fn room_to_read(model: ModelId, loaded: u64, meter: &dyn Meter) -> Result<(), Refusal> {
+    match model.mmproj() {
+        Some(mmproj) if loaded == 0 && !fits(meter, encoder_memory(mmproj.size)) => {
+            let free = meter.free_ram().unwrap_or(0);
+            Err(no_room_memory(model, free, encoder_memory(mmproj.size)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a question says as it reads picture `at` of `of`. One picture alone is said as
+/// before, which the apps of earlier versions translate.
+fn reading_images(at: usize, of: usize) -> String {
+    match of {
+        1 => "reading the images".to_owned(),
+        _ => format!("reading the images ({at} of {of})"),
+    }
+}
+
 /// What a question says while it waits for a turn.
 const WAITING_FOR_TURN: &str = "waiting for a turn";
 /// What it says while it waits for nothing in particular: the nodes compute (a
 /// chain that breaks and is built again is not told apart).
 const WORKING: &str = "the nodes are working on it";
 
-/// Tells the client why its answer takes long, before the first text: the
-/// reason as it changes, and again [`NOTICE_EVERY`] after the last note so the
-/// client keeps waiting. Stops at the first text ([`Narrator::spoke`]) and when
-/// dropped: no note follows text or the last chunk.
+/// Tells the client why its answer takes long: the reason as it changes, and
+/// again [`NOTICE_EVERY`] after the last note or text so the client keeps
+/// waiting, also half way through an answer (a slow call, or the conversation
+/// read again). Stops when the generation ends ([`Narrator::stop`]) and when
+/// dropped: no note follows the last chunk.
 struct Narrator {
     state: Arc<Mutex<Notes>>,
     repeating: tokio::task::JoinHandle<()>,
 }
 
 /// What a [`Narrator`] says, and to whom. Sending happens under its lock, the
-/// same one that stops it, which orders every note before the text.
+/// same one that stops it, which orders every note before what follows.
 struct Notes {
     reply: mpsc::Sender<ChatChunk>,
     reason: String,
-    /// The text started: nothing more goes out.
-    spoken: bool,
-    /// When the last note went out.
+    /// The generation ended: nothing more goes out.
+    stopped: bool,
+    /// When the last note or text went out.
     last: tokio::time::Instant,
 }
 
@@ -988,7 +1155,7 @@ impl Narrator {
         let state = Arc::new(Mutex::new(Notes {
             reply,
             reason: WORKING.to_owned(),
-            spoken: false,
+            stopped: false,
             last: tokio::time::Instant::now(),
         }));
         let repeating = tokio::spawn({
@@ -998,10 +1165,10 @@ impl Narrator {
                     let due = lock(&state).last + NOTICE_EVERY;
                     tokio::time::sleep_until(due).await;
                     let mut notes = lock(&state);
-                    if notes.spoken || notes.reply.is_closed() {
+                    if notes.stopped || notes.reply.is_closed() {
                         return;
                     }
-                    // A note went out meanwhile: wait a period from it.
+                    // Something went out meanwhile: wait a period from it.
                     if notes.last + NOTICE_EVERY <= tokio::time::Instant::now() {
                         notes.send();
                     }
@@ -1015,7 +1182,7 @@ impl Narrator {
     /// period of the repeats.
     fn say(&self, text: &str) {
         let mut notes = lock(&self.state);
-        if notes.spoken || notes.reason == text {
+        if notes.stopped || notes.reason == text {
             return;
         }
         notes.reason = text.to_owned();
@@ -1027,16 +1194,33 @@ impl Narrator {
         lock(&self.state).reason = WORKING.to_owned();
     }
 
-    /// The text started (or the answer ended): no more notes.
+    /// The answer reads the conversation again: said at once, whether or not
+    /// its text had started, and repeated until text comes again.
+    fn restarted(&self, note: String) {
+        let mut notes = lock(&self.state);
+        if !notes.stopped {
+            notes.reason = note;
+            notes.send();
+        }
+    }
+
+    /// Text goes out: it is the word the client waits for.
     fn spoke(&self) {
-        lock(&self.state).spoken = true;
+        let mut notes = lock(&self.state);
+        notes.reason = WORKING.to_owned();
+        notes.last = tokio::time::Instant::now();
+    }
+
+    /// The answer ended: no more notes.
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
         self.repeating.abort();
     }
 }
 
 impl Drop for Narrator {
     fn drop(&mut self) {
-        self.spoke();
+        self.stop();
     }
 }
 
@@ -1051,6 +1235,8 @@ pub(crate) fn model_named(name: &str) -> Option<ModelId> {
 struct Turns {
     pcs: Mutex<HashMap<PeerId, Pc>>,
     turns: Arc<Semaphore>,
+    /// Turns the PCs other than this one have among them: one is always left.
+    strangers: Arc<Semaphore>,
 }
 
 impl Default for Turns {
@@ -1058,6 +1244,7 @@ impl Default for Turns {
         Self {
             pcs: Default::default(),
             turns: Arc::new(Semaphore::new(TURNS)),
+            strangers: Arc::new(Semaphore::new(TURNS - 1)),
         }
     }
 }
@@ -1073,15 +1260,23 @@ struct Pc {
 struct Place<'a> {
     of: &'a Turns,
     pc: PeerId,
+    /// The PC is this one.
+    own: bool,
     turns: Arc<Semaphore>,
 }
 
 impl Turns {
-    /// Lets in a question of `pc`, or says why not: too many questions.
-    fn admit(&self, pc: PeerId) -> Result<Place<'_>, Refusal> {
+    /// Lets in a question of `pc`, or says why not: too many questions. The
+    /// last places are for this PC's (`own`).
+    fn admit(&self, pc: PeerId, own: bool) -> Result<Place<'_>, Refusal> {
         let mut pcs = lock(&self.pcs);
         let questions: usize = pcs.values().map(|p| p.questions).sum();
-        if questions >= QUESTIONS {
+        let most = if own {
+            QUESTIONS
+        } else {
+            QUESTIONS - QUESTIONS_PER_PC
+        };
+        if questions >= most {
             let says = format!("this node has {questions} questions already");
             return Err(Refusal::new(ChatErrorKind::NoRoom, says));
         }
@@ -1098,6 +1293,7 @@ impl Turns {
         Ok(Place {
             of: self,
             pc,
+            own,
             turns: entry.turns.clone(),
         })
     }
@@ -1107,15 +1303,23 @@ impl Place<'_> {
     /// Whether it must wait for its turn: none of its PC's, or none of the
     /// coordinator's, is free now.
     fn must_wait(&self) -> bool {
-        self.turns.available_permits() == 0 || self.of.turns.available_permits() == 0
+        self.turns.available_permits() == 0
+            || !self.own && self.of.strangers.available_permits() == 0
+            || self.of.turns.available_permits() == 0
     }
 
-    /// Waits for its turn: one of its PC's, then one of the coordinator's.
-    async fn turn(&self) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+    /// Waits for its turn: one of its PC's, one of the strangers' unless the PC
+    /// is this one, then one of the coordinator's.
+    async fn turn(&self) -> [Option<OwnedSemaphorePermit>; 3] {
         // Never closed.
-        let mine = self.turns.clone().acquire_owned().await.expect("open");
-        let any = self.of.turns.clone().acquire_owned().await.expect("open");
-        (mine, any)
+        let take = async |of: &Arc<Semaphore>| of.clone().acquire_owned().await.expect("open");
+        let mine = take(&self.turns).await;
+        let stranger = if self.own {
+            None
+        } else {
+            Some(take(&self.of.strangers).await)
+        };
+        [Some(mine), stranger, Some(take(&self.of.turns).await)]
     }
 }
 
@@ -1196,67 +1400,97 @@ fn overlap(text: &str, stop: &str) -> usize {
 pub(crate) mod tests {
     use std::ops::Range;
     use std::path::Path;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::time::Duration;
 
+    use anyhow::anyhow;
     use iamule_model::testing::TINY_LAYERS;
-    use iamule_net::{ChatMessage, ChatReply, Holdings, Multiaddr, NodeHandle, Protocol};
+    use iamule_model::{NoExperts, is_media};
+    use iamule_net::{
+        ChatMessage, ChatReply, Holdings, IMAGE_MARK, Multiaddr, NodeHandle, Protocol,
+    };
     use tokenizers::Tokenizer;
     use tokio::time::timeout;
 
     use super::*;
     use crate::bench::{listening_addr, loopback, wait_connected};
-    use crate::client::{ChatClient, tiny_tokenizer};
+    use crate::client::{ChatClient, seeing_tokenizer, tiny_tokenizer};
+    use crate::image_encoder::tests::Weighing;
+    use crate::image_encoder::{FakeEncoder, ImageReader, encoder_memory};
     use crate::ladder::{Ladder, Rung, Waits};
     use crate::node::tests::{Dial, TINY, tiny_file, tramo};
     use crate::node::{Held, Job, Measure, run_node_with_jobs};
 
     // ---- What it says, and when ----
 
+    /// The answer of a coordinator that failed reaches another PC.
     #[test]
-    fn a_turn_counts_only_when_it_was_answered() {
+    fn a_coordinator_that_fails_says_no_path() {
+        let e = anyhow!("opening C:/MARKER/pieces: access denied");
+        for refused in [Refusal::failed(&e), Refusal::internal(&e)] {
+            assert_eq!(refused.kind, ChatErrorKind::Internal);
+            assert!(!refused.message.contains("MARKER"), "{}", refused.message);
+        }
+    }
+
+    #[test]
+    fn a_picture_encoder_needs_room_before_it_loads() {
+        let model = ModelId::Qwen35_0_8b;
+        let needs = encoder_memory(model.mmproj().unwrap().size);
+        // More than the file: what computing a picture takes too.
+        assert!(needs > model.mmproj().unwrap().size + (256 << 20));
+        let meter = Free(needs + memory::VALVE_FREE);
+        assert!(room_to_read(model, 0, &meter).is_ok());
+        let meter = Free(needs);
+        let refused = room_to_read(model, 0, &meter).err().unwrap();
+        assert_eq!(refused.kind, ChatErrorKind::NoRoomCoordinator);
+        // Loaded already, or a model with no encoder: nothing to make room for.
+        assert!(room_to_read(model, needs, &meter).is_ok());
+        assert!(room_to_read(ModelId::Qwen3_4b, 0, &meter).is_ok());
+    }
+
+    /// A meter with these bytes free.
+    struct Free(u64);
+
+    impl Meter for Free {
+        fn free_ram(&self) -> anyhow::Result<u64> {
+            Ok(self.0)
+        }
+        fn own_ram(&self) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+        fn free_disk(&self, _: &Path) -> anyhow::Result<u64> {
+            Ok(self.0)
+        }
+        fn total_ram(&self) -> anyhow::Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_turn_counts_only_when_answered_and_asked_by_a_peer() {
         let counters = Counters::default();
-        let peers = Mutex::new(PeerTable::new());
-        let peer = PeerId::random();
         let done = Ok(ChatChunk::Done {
             prompt_tokens: 1,
             completion_tokens: 1,
             cached_tokens: 0,
             finish: FinishReason::Stop,
         });
-        note_turn(&counters, &peers, &peer, &done);
+        note_turn(&counters, false, &done);
         assert_eq!(counters.turns_for_peers(), 1);
         note_turn(
             &counters,
-            &peers,
-            &peer,
+            false,
             &Err(Unanswered::Refused(Refusal::new(
                 ChatErrorKind::NoRoom,
                 "ocupado",
             ))),
         );
-        note_turn(&counters, &peers, &peer, &Err(Unanswered::Gone));
+        note_turn(&counters, false, &Err(Unanswered::Gone));
         assert_eq!(counters.turns_for_peers(), 1);
-    }
-
-    #[test]
-    fn a_turn_asked_from_this_machine_is_not_counted() {
-        let counters = Counters::default();
-        let peers = Mutex::new(PeerTable::new());
-        let peer = PeerId::random();
-        lock(&peers).apply(&iamule_net::NetEvent::PeerInfo {
-            peer,
-            holdings: None,
-            addrs: vec!["/ip4/127.0.0.1/tcp/4664".parse().unwrap()],
-        });
-        let done = Ok(ChatChunk::Done {
-            prompt_tokens: 1,
-            completion_tokens: 1,
-            cached_tokens: 0,
-            finish: FinishReason::Stop,
-        });
-        note_turn(&counters, &peers, &peer, &done);
-        assert_eq!(counters.turns_for_peers(), 0);
+        // Nor is one asked from this machine.
+        note_turn(&counters, true, &done);
+        assert_eq!(counters.turns_for_peers(), 1);
     }
 
     #[test]
@@ -1312,14 +1546,49 @@ pub(crate) mod tests {
         assert_eq!(overlap("a", "\u{e9}"), 0);
     }
 
+    /// A client that leaves after a stop text ends the generation too.
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_text_cancels_the_generation() {
+        let (reply, client) = mpsc::channel::<ChatChunk>(1);
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        // As generate() does after a stop text: it goes on until it is cancelled.
+        let generating = tokio::spawn(async move { cancelled.await.is_ok() });
+        drop(client);
+        let ended = unless_gone(&reply, cancel, generating);
+        let (done, gone) = timeout(Duration::from_secs(5), ended).await.unwrap();
+        assert!(done.unwrap() && gone);
+    }
+
+    /// Tokenizing is the costly part of a huge question: it is refused by its size first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_far_longer_than_the_context_is_refused_by_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let context = iamule_model::ModelConfig::read(&path)
+            .unwrap()
+            .max_positions();
+        // One word, so by tokens it would fit.
+        let long = [says("user", &"a".repeat(context * 16 + 1))];
+        let (text, last) = ask(&node, question(TINY, &long, &[])).await;
+        let too_long = matches!(
+            last,
+            ChatChunk::Error {
+                kind: ChatErrorKind::ContextTooLong,
+                ..
+            }
+        );
+        assert!(too_long && text.is_empty(), "{last:?}");
+    }
+
     #[tokio::test]
     async fn questions_wait_their_turn_and_one_pc_gets_half_the_turns() {
         let turns = Turns::default();
         let (a, b) = (PeerId::random(), PeerId::random());
-        let admit = |pc| turns.admit(pc).ok().expect("let in");
+        let admit = |pc| turns.admit(pc, false).ok().expect("let in");
         let places: Vec<_> = (0..QUESTIONS_PER_PC).map(|_| admit(a)).collect();
         // One more of the same PC is refused; another PC's is let in.
-        let refused = turns.admit(a).err().expect("too many of one PC");
+        let refused = turns.admit(a, false).err().expect("too many of one PC");
         assert_eq!(refused.kind, ChatErrorKind::NoRoom);
         let other = admit(b);
         // The first questions of A take its share of the turns: the next waits, B's does not.
@@ -1333,7 +1602,7 @@ pub(crate) mod tests {
         // A question done gives its place back.
         drop(held);
         drop(places);
-        assert!(turns.admit(a).is_ok());
+        assert!(turns.admit(a, false).is_ok());
         drop(other);
         assert!(lock(&turns.pcs).is_empty());
     }
@@ -1341,15 +1610,46 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_more_questions_than_the_node_takes() {
         let turns = Turns::default();
-        let pcs: Vec<PeerId> = (0..QUESTIONS).map(|_| PeerId::random()).collect();
-        let _places: Vec<_> = (pcs.iter())
-            .map(|pc| turns.admit(*pc).ok().expect("let in"))
+        let admit = |own| turns.admit(PeerId::random(), own);
+        let _strangers: Vec<_> = (0..QUESTIONS - QUESTIONS_PER_PC)
+            .map(|_| admit(false).ok().expect("let in"))
             .collect();
-        let refused = turns
-            .admit(PeerId::random())
-            .err()
-            .expect("the node is full");
+        let refused = admit(false).err().expect("no place for a stranger");
         assert_eq!(refused.kind, ChatErrorKind::NoRoom);
+        let _mine: Vec<_> = (0..QUESTIONS_PER_PC)
+            .map(|_| admit(true).ok().expect("let in"))
+            .collect();
+        let refused = admit(true).err().expect("the node is full");
+        assert_eq!(refused.kind, ChatErrorKind::NoRoom);
+    }
+
+    #[tokio::test]
+    async fn strangers_leave_places_and_a_turn_for_this_pc() {
+        let turns = Turns::default();
+        let mut places = Vec::new();
+        for _ in 0..QUESTIONS {
+            let stranger = PeerId::random();
+            for _ in 0..QUESTIONS_PER_PC {
+                places.extend(turns.admit(stranger, false).ok());
+            }
+        }
+        let mine = turns.admit(PeerId::random(), true);
+        assert!(mine.is_ok(), "a place for this PC");
+        drop((mine, places));
+
+        let strangers: Vec<_> = (0..TURNS)
+            .map(|_| turns.admit(PeerId::random(), false).ok().expect("let in"))
+            .collect();
+        let mut held = Vec::new();
+        for place in &strangers {
+            match timeout(Duration::from_millis(100), place.turn()).await {
+                Ok(turn) => held.push(turn),
+                Err(_) => break,
+            }
+        }
+        let mine = turns.admit(PeerId::random(), true).ok().expect("let in");
+        assert!(!mine.must_wait(), "a turn for this PC");
+        let _turn = timeout(Duration::from_secs(1), mine.turn()).await.unwrap();
     }
 
     // ---- What it says while the client waits ----
@@ -1363,8 +1663,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reason goes out as it changes, again every `NOTICE_EVERY` while no text
-    /// came out, and never once the text started.
+    /// A reason goes out as it changes, again every `NOTICE_EVERY` while nothing
+    /// else goes out, also once the text started (the conversation read again
+    /// half way), and never once the answer ended.
     #[tokio::test(start_paused = true)]
     async fn the_narrator_repeats_its_reason_until_the_text_starts() {
         let (reply, mut heard) = mpsc::channel(16);
@@ -1382,6 +1683,14 @@ pub(crate) mod tests {
         tokio::time::sleep(NOTICE_EVERY).await;
         assert_eq!(note(&mut heard).as_deref(), Some(WORKING));
         narrator.spoke();
+        assert_eq!(note(&mut heard), None);
+        narrator.restarted("reading it again".to_owned());
+        assert_eq!(note(&mut heard).as_deref(), Some("reading it again"));
+        for _ in 0..5 {
+            tokio::time::sleep(NOTICE_EVERY + Duration::from_secs(1)).await;
+            assert_eq!(note(&mut heard).as_deref(), Some("reading it again"));
+        }
+        narrator.stop();
         narrator.say("too late");
         tokio::time::sleep(NOTICE_EVERY * 2).await;
         assert_eq!(note(&mut heard), None);
@@ -1516,6 +1825,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_loaded_picture_encoder_counts_in_ram_and_goes_with_its_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let parts = ModelParts::tiny(ModelId::Qwen3_4b, &path, TINY, &tiny_tokenizer(), peers);
+        let fake = FakeEncoder {
+            width: 256,
+            calls: Default::default(),
+        };
+        let reader = ImageReader::new(Box::new(Weighing(fake, 700)), 256);
+        let parts = Arc::new(parts.unwrap().seeing(reader));
+        let loads = Arc::new(Loads::given(&[(parts, 1000)]));
+        assert_eq!(loads.usage(), ram(1700, 1700));
+        assert_eq!(loads.release(Memory::Ram, 1), 1700);
+        assert_eq!(loads.usage(), ram(0, 0));
+    }
+
+    #[test]
     fn what_no_question_uses_goes_when_the_memory_is_needed() {
         let dir = tempfile::tempdir().unwrap();
         let path = tiny_file(&dir);
@@ -1579,6 +1906,7 @@ pub(crate) mod tests {
             parts: Arc::new(parts.unwrap()),
             bytes: 0,
             memory: Memory::Ram,
+            ram: 0,
         };
         let spec = iamule_model::StageSpec {
             layers: 0..TINY_LAYERS as usize,
@@ -1617,6 +1945,8 @@ pub(crate) mod tests {
         pub(crate) addr: Multiaddr,
         task: tokio::task::JoinHandle<()>,
         _node: NodeHandle,
+        /// What its coordinator loaded.
+        parts: Arc<ModelParts>,
         /// The node's work loop: a test swaps what the node holds through it.
         #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
         jobs: mpsc::UnboundedSender<Job>,
@@ -1677,20 +2007,39 @@ pub(crate) mod tests {
         draft: Option<&Path>,
         source: Source,
     ) -> Coordinating {
+        let parts = |peers| {
+            let id = ModelId::Qwen3_4b;
+            ModelParts::tiny_on(id, path, TINY, tokenizer, peers, on.1, draft).unwrap()
+        };
+        coordinating_node(path, layers, on.0, source, parts, Vec::new(), false).await
+    }
+
+    /// A node that serves `layers` of the model at `path` on `device`, its
+    /// coordinator answering with what `parts` makes, connected to `bootstrap`,
+    /// saying it reads images if `vision`.
+    async fn coordinating_node(
+        path: &Path,
+        layers: Range<u32>,
+        device: &Device,
+        source: Source,
+        parts: impl FnOnce(Arc<Mutex<PeerTable>>) -> ModelParts,
+        bootstrap: Vec<Multiaddr>,
+        vision: bool,
+    ) -> Coordinating {
         let experts = iamule_model::ModelConfig::read(path).unwrap().expert_count as u32;
         let holdings = Holdings {
             model: TINY.into(),
             tramos: vec![tramo(layers.clone(), true, 0..experts)],
+            vision,
             ..Default::default()
         };
-        let mut config = loopback(vec![]);
+        let mut config = loopback(bootstrap);
         config.holdings = Some(holdings.clone());
         let (node, mut events) = iamule_net::spawn(config).unwrap();
         let addr = listening_addr(&mut events).await.unwrap();
         let peers = Arc::new(Mutex::new(PeerTable::of_node(node.peer_id())));
         lock(&peers).set_own(Some(holdings));
-        let (id, at) = (ModelId::Qwen3_4b, peers.clone());
-        let parts = ModelParts::tiny_on(id, path, TINY, tokenizer, at, on.1, draft);
+        let parts = parts(peers.clone());
         let spec = iamule_model::StageSpec {
             layers: layers.start as usize..layers.end as usize,
             embed: false,
@@ -1698,9 +2047,11 @@ pub(crate) mod tests {
             experts: 0..experts,
         };
         let mut file = iamule_model::GgufFile::open(path).unwrap();
-        let held = Held::trunk(iamule_model::Stage::load(&mut file, spec, on.0).unwrap()).of(TINY);
+        let held =
+            Held::trunk(iamule_model::Stage::load(&mut file, spec, device).unwrap()).of(TINY);
+        let parts = Arc::new(parts);
         let source = Source {
-            loaded: Loads::given(&[(Arc::new(parts.unwrap()), 0)]),
+            loaded: Loads::given(&[(parts.clone(), 0)]),
             ..source
         };
         let (jobs, queue) = mpsc::unbounded_channel();
@@ -1719,6 +2070,7 @@ pub(crate) mod tests {
             addr: addr.with(Protocol::P2p(node.peer_id())),
             task,
             _node: node,
+            parts,
             jobs,
             peers,
         }
@@ -1729,6 +2081,7 @@ pub(crate) mod tests {
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -1966,6 +2319,39 @@ pub(crate) mod tests {
             cached_tokens > 0,
             "the stopped answer's prefix was kept: {last:?}"
         );
+    }
+
+    /// The cache of a conversation serves only whoever holds it: another PC, or
+    /// another conversation, sending the start of it learns nothing of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_its_own_conversation_goes_on_from_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let (asking, other) = (pc(&node).await, pc(&node).await);
+        let cached = |last: ChatChunk| match last {
+            ChatChunk::Done {
+                prompt_tokens,
+                cached_tokens,
+                ..
+            } => (prompt_tokens, cached_tokens),
+            other => panic!("an answer, not {other:?}"),
+        };
+        let asked = ask_from(&asking, &node, question_of(TINY, &one(), &[], 7));
+        let (text, last) = timeout(Duration::from_secs(60), asked).await.unwrap();
+        let (first_prompt, _) = cached(last);
+        let mut next = one();
+        next.extend([says("assistant", &text), says("user", "t3 t3 t9")]);
+        for (who, id) in [(&other, Some(7)), (&other, None), (&asking, Some(8))] {
+            let mut request = question(TINY, &next, &[]);
+            request.conversation = id;
+            let (_, last) = ask_from(who, &node, request).await;
+            assert_eq!(cached(last).1, 0, "conversation {id:?}");
+        }
+        // The same PC's next turn goes on as before: the whole first prompt is kept.
+        let (_, last) = ask_from(&asking, &node, question_of(TINY, &next, &[], 7)).await;
+        let (_, reused) = cached(last);
+        assert!(reused >= first_prompt, "{reused} of {first_prompt}");
     }
 
     /// A client drafting at a measured pace (the tiny model drafting for itself,
@@ -2559,5 +2945,352 @@ pub(crate) mod tests {
         let (second, _) = ask_whole(&pc, &node, &messages, 2, 16).await;
         assert_eq!(second, first);
         assert_eq!(turns_whole(&node), 0);
+    }
+
+    /// Before the node starts over, a question sent to it is refused in words that
+    /// make the client ask another, or wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinator_about_to_change_models_takes_no_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        lock(&node.peers).drain().close();
+        let (text, last) = ask(&node, question(TINY, &one(), &[])).await;
+        assert_eq!(text, "");
+        let ChatChunk::Error { kind, message } = last else {
+            panic!("{last:?}");
+        };
+        assert_eq!(kind, ChatErrorKind::NoRoom);
+        assert_eq!(message, iamule_control::CHANGING_MODELS);
+    }
+
+    /// A question let in before the node stops taking them is answered, also when it
+    /// goes on a conversation kept from an earlier one, whose calls carry that one's id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_let_in_is_answered_over_a_kept_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let asking = pc(&node).await;
+        let mut messages = one();
+        let (first, last) = ask_from(&asking, &node, question(TINY, &messages, &[])).await;
+        assert!(matches!(last, ChatChunk::Done { .. }), "{last:?}");
+        messages.push(says("assistant", &first));
+        messages.push(says("user", "t5 t2"));
+        let drain = lock(&node.peers).drain();
+        // Holds the second question between being let in and its first call.
+        let parts = node.parts.clone();
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _pool = lock(&parts.pool);
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        holding.recv().unwrap();
+        let second = ask_from(&asking, &node, question(TINY, &messages, &[]));
+        let close = async {
+            while !drain.busy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drain.close();
+            release.send(()).unwrap();
+        };
+        let both = async { tokio::join!(second, close) };
+        let ((_, last), ()) = timeout(Duration::from_secs(60), both).await.unwrap();
+        holder.join().unwrap();
+        assert!(matches!(last, ChatChunk::Done { .. }), "{last:?}");
+    }
+
+    // ---- Pictures, with a fake encoder ----
+
+    /// The parts of the tiny model with M-RoPE, reading pictures with a fake
+    /// encoder that counts its calls in `calls`, drafting with `draft` if given.
+    fn seeing_parts(
+        path: &Path,
+        peers: Arc<Mutex<PeerTable>>,
+        calls: Arc<AtomicUsize>,
+        draft: Option<&Path>,
+    ) -> ModelParts {
+        let (id, tokenizer) = (ModelId::Qwen35_0_8b, seeing_tokenizer());
+        let parts = ModelParts::tiny_on(id, path, TINY, &tokenizer, peers, &Device::Cpu, draft);
+        let width = iamule_model::ModelConfig::read(path).unwrap().hidden_size;
+        let encoder = FakeEncoder { width, calls };
+        parts
+            .unwrap()
+            .seeing(ImageReader::new(Box::new(encoder), width))
+    }
+
+    /// A node that serves `layers` of the tiny model with M-RoPE and coordinates
+    /// it, reading pictures, connected to `bootstrap`; and its encoder's calls.
+    async fn seeing(
+        path: &Path,
+        layers: Range<u32>,
+        bootstrap: Vec<Multiaddr>,
+    ) -> (Coordinating, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let parts = |peers| seeing_parts(path, peers, calls.clone(), None);
+        let source = Source::new(Downloads::No);
+        let node =
+            coordinating_node(path, layers, &Device::Cpu, source, parts, bootstrap, true).await;
+        (node, calls)
+    }
+
+    #[test]
+    fn a_question_with_several_pictures_says_which_one_it_reads() {
+        assert_eq!(super::reading_images(1, 1), "reading the images");
+        assert_eq!(super::reading_images(3, 8), "reading the images (3 of 8)");
+    }
+
+    fn mrope_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("mrope.gguf");
+        std::fs::write(&path, iamule_model::testing::tiny_qwen35_mrope_gguf()).unwrap();
+        path
+    }
+
+    /// Forty words and then a picture of `shade`: enough text in front for the
+    /// next turn to go on from it.
+    fn about(shade: u8) -> Message {
+        let words: Vec<String> = (0..40).map(|i| format!("t{}", 1 + i % 29)).collect();
+        Message {
+            images: vec![crate::image_encoder::tests::png(64, 96, shade).into()],
+            ..says("user", &format!("{} {IMAGE_MARK} t3 t5", words.join(" ")))
+        }
+    }
+
+    fn cached(last: &ChatChunk) -> u32 {
+        let ChatChunk::Done { cached_tokens, .. } = last else {
+            panic!("an answer, not {last:?}")
+        };
+        *cached_tokens
+    }
+
+    /// Where the picture of `message` begins in its prompt.
+    fn picture_begins(path: &Path, message: &Message) -> usize {
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let parts = seeing_parts(path, peers, Default::default(), None);
+        let prompt = parts.prompt(std::slice::from_ref(message)).unwrap();
+        prompt.tokens.iter().position(|&t| is_media(t)).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_split_between_two_nodes_answers_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (back, _) = seeing(&path, 2..4, Vec::new()).await;
+        let (front, _) = seeing(&path, 0..2, vec![back.addr.clone()]).await;
+        let (whole, _) = seeing(&path, 0..4, Vec::new()).await;
+        let asked = question(TINY, &[about(1)], &[]);
+        let (want, _) = ask(&whole, asked.clone()).await;
+        assert!(!want.is_empty());
+        let (split, _) = ask(&front, asked).await;
+        assert_eq!(split, want);
+        assert_eq!(
+            back.conversations().await,
+            1,
+            "the second node ran its half"
+        );
+    }
+
+    #[test]
+    fn the_answer_depends_on_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let parts = seeing_parts(&path, peers, Default::default(), None);
+        let config = iamule_model::ModelConfig::read(&path).unwrap();
+        let mut file = iamule_model::GgufFile::open(&path).unwrap();
+        let spec = iamule_model::StageSpec::full(&config);
+        let stage = iamule_model::Stage::load(&mut file, spec, &Device::Cpu).unwrap();
+        // What the head reads of the last row, before it.
+        let last_row = |shade: u8| -> Vec<f32> {
+            let prompt = parts.prompt(&[about(shade)]).unwrap();
+            let tokens = &prompt.tokens;
+            let rows = stage.embed_media(tokens, 0, tokens, &prompt.media).unwrap();
+            let positions = prompt.media.positions().of(0..tokens.len());
+            let mut cache = stage.new_cache();
+            let layers = 0..config.num_layers;
+            let out = stage
+                .forward_layers_at(&rows, 0, &positions, &mut cache, &NoExperts, layers)
+                .unwrap();
+            let last = out.narrow(1, tokens.len() - 1, 1).unwrap();
+            last.flatten_all().unwrap().to_vec1().unwrap()
+        };
+        assert_eq!(last_row(1), last_row(1));
+        assert_ne!(last_row(1), last_row(200));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_pictures_of_one_size_do_not_share_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (node, _) = seeing(&path, 0..4, Vec::new()).await;
+        let (fresh, _) = seeing(&path, 0..4, Vec::new()).await;
+        let me = pc(&node).await;
+        let asked = |shade| question_of(TINY, &[about(shade)], &[], 7);
+        ask_from(&me, &node, asked(1)).await;
+        let (second, last) = ask_from(&me, &node, asked(200)).await;
+        let picture = picture_begins(&path, &about(200));
+        assert!(cached(&last) as usize <= picture, "{last:?}");
+        let (want, _) = ask(&fresh, asked(200)).await;
+        assert_eq!(second, want);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_turn_about_the_picture_goes_on_from_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (node, calls) = seeing(&path, 0..4, Vec::new()).await;
+        let me = pc(&node).await;
+        let first = [about(1)];
+        // Few tokens: a longer answer of the tiny model takes in special ones,
+        // which the history drops, and a hybrid cannot roll back to there.
+        let mut opening = question_of(TINY, &first, &[], 8);
+        opening.max_tokens = Some(3);
+        let (said, _) = ask_from(&me, &node, opening).await;
+        let next = [about(1), says("assistant", &said), says("user", "t4 t4 t9")];
+        let (_, last) = ask_from(&me, &node, question_of(TINY, &next, &[], 8)).await;
+        let picture = picture_begins(&path, &about(1));
+        assert!(cached(&last) as usize >= picture + 6, "{last:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_falls_mid_answer_leaves_the_same_picture_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (one, _) = seeing(&path, 2..4, Vec::new()).await;
+        let (front, _) = seeing(&path, 0..2, vec![one.addr.clone()]).await;
+        let (whole, _) = seeing(&path, 0..4, Vec::new()).await;
+        let mut asked = question(TINY, &[about(1)], &[]);
+        asked.max_tokens = Some(300);
+        let (want, _) = ask(&whole, asked.clone()).await;
+
+        let me = pc(&front).await;
+        let mut reply = me.chat(front.peer, asked).await.unwrap();
+        let mut text = loop {
+            match reply.next().await.unwrap().unwrap() {
+                ChatChunk::Text(piece) => break piece,
+                ChatChunk::Waiting(_) => {}
+                other => panic!("text, not {other:?}"),
+            }
+        };
+        // The other node of those layers joins once the chain is taken, so that
+        // no check of the first one's answers goes to it.
+        let (two, _) = seeing(&path, 2..4, vec![front.addr.clone()]).await;
+        assert_eq!(two.conversations().await, 0);
+        drop(one);
+        let (rest, _) = read(reply).await;
+        text.push_str(&rest);
+        assert_eq!(text, want);
+        assert_eq!(two.conversations().await, 1, "the chain moved to the other");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_with_two_replicas_checking_each_other_answers_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (one, _) = seeing(&path, 2..4, Vec::new()).await;
+        let (two, _) = seeing(&path, 2..4, Vec::new()).await;
+        let bootstrap = vec![one.addr.clone(), two.addr.clone()];
+        let (front, _) = seeing(&path, 0..2, bootstrap).await;
+        let (whole, _) = seeing(&path, 0..4, Vec::new()).await;
+        let asked = question(TINY, &[about(1)], &[]);
+        let (want, _) = ask(&whole, asked.clone()).await;
+        let (got, _) = ask(&front, asked).await;
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_in_the_third_turn_drops_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        // A draft that can take back what it proposed: a hybrid cannot.
+        let drafting = dir.path().join("draft.gguf");
+        std::fs::write(&drafting, iamule_model::testing::tiny_dense_gguf_of(2)).unwrap();
+        let (node, _) = seeing(&path, 0..4, Vec::new()).await;
+        let (pc, peers) = crate::client::join_as_client(loopback(vec![node.addr.clone()])).unwrap();
+        let parts = Arc::new(seeing_parts(
+            &path,
+            peers,
+            Default::default(),
+            Some(&drafting),
+        ));
+        let stages = Stages::from(pc.clone());
+        let turn = async |messages: &[Message]| {
+            let origin = Origin {
+                asker: pc.peer_id(),
+                session: Some(5),
+            };
+            let prepared = (parts.clone())
+                .ready(messages, None, Some(24), false, None, origin)
+                .unwrap();
+            let (mut on_text, mut taken) = (|_: &str| true, None);
+            let mut on_wait = |_: &str| {};
+            let answered = prepared.answer(
+                &stages,
+                Duration::from_secs(30),
+                &mut on_text,
+                &mut taken,
+                |_, _| {},
+                &mut on_wait,
+            );
+            timeout(Duration::from_secs(60), answered)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let words: Vec<String> = (0..40).map(|i| format!("t{}", 1 + i % 29)).collect();
+        let mut messages = vec![says("user", &words.join(" "))];
+        let mut drafted = 0;
+        for _ in 0..2 {
+            let done = turn(&messages).await;
+            drafted += done.stats.drafted;
+            messages.push(says("assistant", &done.text));
+            messages.push(says("user", "t4 t4 t9"));
+        }
+        assert!(drafted > 0, "the text turns draft");
+        messages.pop();
+        messages.push(about(1));
+        let done = turn(&messages).await;
+        assert!(done.stats.tokens > 0);
+        assert_eq!((done.stats.drafted, done.stats.looked_up), (0, 0));
+        assert!(!parts.pool_holds_pictures());
+    }
+
+    /// What cannot be read is said as what it is, so the asker knows whether
+    /// to ask another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_that_cannot_be_read_is_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = mrope_file(&dir);
+        let (node, _) = seeing(&path, 0..4, Vec::new()).await;
+        let mut broken = about(1);
+        broken.images = vec![b"not a picture".to_vec().into()];
+        let (_, last) = ask(&node, question(TINY, &[broken], &[])).await;
+        assert!(
+            matches!(
+                last,
+                ChatChunk::Error {
+                    kind: ChatErrorKind::BadImage,
+                    ..
+                }
+            ),
+            "{last:?}"
+        );
+        // A coordinator with no encoder, of a model with no pictures.
+        let text = tiny_file(&dir);
+        let blind = coordinating(&text, 0..TINY_LAYERS).await;
+        let (_, last) = ask(&blind, question(TINY, &[about(1)], &[])).await;
+        assert!(
+            matches!(
+                last,
+                ChatChunk::Error {
+                    kind: ChatErrorKind::CannotSee,
+                    ..
+                }
+            ),
+            "{last:?}"
+        );
     }
 }

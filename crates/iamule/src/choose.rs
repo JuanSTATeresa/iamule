@@ -316,6 +316,61 @@ impl<'a> Sel<'a> {
         }
     }
 
+    /// Rule 1 across covered layers, with the room rule 2 left: on each side, the
+    /// covered layers up to the nearest gap and the gap's first layer, taken at once
+    /// (rule 1 goes on from there), on the side where more lacking layers fit. So
+    /// another node's small piece does not wall off the rest.
+    fn bridge(&mut self) -> bool {
+        let Some(i) = self.trunk_idx() else {
+            return false;
+        };
+        let t = self.tramos[i].clone();
+        let ex = clamp(&t.experts, self.layout.experts);
+        let (a, b) = (t.layers.start, t.layers.end);
+        let right = self
+            .reach(b..self.layout.layers, &ex)
+            .map(|(new, cost, h)| (new, cost, a..h + 1, a));
+        let left = self
+            .reach((0..a).rev(), &ex)
+            .map(|(new, cost, h)| (new, cost, h..b, b.saturating_sub(1)));
+        // Past the spare budget the other end must be the only copy, or the next
+        // choice would give it back as a spare.
+        let best = [left, right]
+            .into_iter()
+            .flatten()
+            .filter(|&(_, cost, _, end)| {
+                self.used + cost <= self.spare || self.cov.count(&PieceId::Trunk(end)) == 0
+            })
+            .max_by_key(|&(new, cost, ..)| (new, std::cmp::Reverse(cost)));
+        let Some((_, _, grown, _)) = best else {
+            return false;
+        };
+        self.tramos[i].layers = grown;
+        self.refresh();
+        true
+    }
+
+    /// Walking `side` away from the trunk, over covered layers into the first gap: how
+    /// many lacking layers fit, and the cost and number of the first one.
+    fn reach(&self, side: impl Iterator<Item = u32>, ex: &Range<u32>) -> Option<(u32, u64, u32)> {
+        let (mut spent, mut new, mut first) = (0, 0, None);
+        for layer in side {
+            let lacking = self.cnt(&PieceId::Trunk(layer)) == 0;
+            if !lacking && new > 0 {
+                break;
+            }
+            spent += self.layer_cost(layer, ex);
+            if spent > self.room() {
+                break;
+            }
+            if lacking {
+                new += 1;
+                first.get_or_insert((spent, layer));
+            }
+        }
+        first.map(|(cost, layer)| (new, cost, layer))
+    }
+
     /// Rule 2: experts missing from layers whose trunk someone holds.
     fn missing_experts(&mut self) -> bool {
         let elig = self.eligibility(|s, _, p| s.cnt(p) == 0);
@@ -533,6 +588,40 @@ impl<'a> Seen<'a> {
             rivals,
         }
     }
+
+    /// What counts as covered for `me` when it chooses: what is served, what is
+    /// being taken and what the rivals that go first are taking.
+    pub fn covered(&self, layout: &Layout, me: PeerId) -> Coverage {
+        let mut cov = self.coverage.clone();
+        cov.merge(self.taking);
+        let me = me.to_bytes();
+        for (peer, h) in self.rivals {
+            if peer.to_bytes() < me {
+                cov.add(layout, h);
+            }
+        }
+        cov
+    }
+}
+
+/// Whether a load of `want` is worth giving up for `again`: `again` lets go of some
+/// of it and adds, of what `covered` lacks, at least a quarter of `want`'s bytes more.
+/// Less than that does not pay for loading again.
+pub fn worth_giving_up(
+    layout: &Layout,
+    covered: &Coverage,
+    want: &Holdings,
+    again: &Holdings,
+) -> bool {
+    let (wanted, chosen) = (pieces(layout, want), pieces(layout, again));
+    let adds = |set: &BTreeSet<PieceId>| -> u64 {
+        set.iter()
+            .filter(|p| covered.count(p) == 0)
+            .map(|p| layout.piece_bytes(p))
+            .sum()
+    };
+    let margin = (cost(layout, &wanted) / 4).max(1);
+    !chosen.is_superset(&wanted) && adds(&chosen) >= adds(&wanted) + margin
 }
 
 /// What this node should hold of `model`: it keeps what it has (shedding first what is
@@ -551,22 +640,9 @@ pub fn choose(
     budget: Budget,
     me: PeerId,
 ) -> Holdings {
-    let Seen {
-        coverage,
-        taking,
-        rivals,
-    } = *seen;
-    let start = fit(layout, coverage, model, mine, budget);
-    let mut cov = coverage.clone();
-    cov.merge(taking);
-    let me_bytes = me.to_bytes();
-    for (peer, h) in rivals {
-        if peer.to_bytes() < me_bytes {
-            cov.add(layout, h);
-        }
-    }
-    let mut sel = Sel::new(layout, cov, budget, start.tramos);
-    while sel.uncovered_layers() || sel.missing_experts() || sel.duplicate() {}
+    let start = fit(layout, seen.coverage, model, mine, budget);
+    let mut sel = Sel::new(layout, seen.covered(layout, me), budget, start.tramos);
+    while sel.uncovered_layers() || sel.missing_experts() || sel.bridge() || sel.duplicate() {}
     Holdings {
         model: model.to_string(),
         tramos: sel.tramos,
@@ -1600,6 +1676,60 @@ pub(crate) mod tests {
         );
         // 30..48 (18 layers) beats 0..5; the 0..5 gap is left, nothing is duplicated.
         assert_eq!(r.tramos, vec![trunk(30..48, 0..4)]);
+    }
+
+    #[test]
+    fn covered_layers_between_two_gaps_are_bridged_at_once() {
+        let lay = layout(32, 0);
+        let (me, _) = two_peers();
+        let pick = |served: std::ops::Range<u32>, mine: &Holdings, room: u64| {
+            let c = cov(&lay, &[holdings(vec![trunk(served, 0..0)])]);
+            let covered = cov(&lay, &[]);
+            let seen = Seen::new(&c, &covered, &[]);
+            choose(&lay, &seen, "m", mine, Budget::flat(room * TRUNK), me)
+        };
+        let nothing = holdings(vec![]);
+        let all = pick(3..5, &nothing, 32);
+        assert_eq!(all.tramos, vec![trunk(0..32, 0..0)]);
+        assert_eq!(pick(3..5, &all, 32).tramos, all.tramos);
+        // The bridge does not fit.
+        assert_eq!(pick(3..5, &nothing, 29).tramos, vec![trunk(5..32, 0..0)]);
+        // The gap on the right.
+        assert_eq!(pick(27..29, &nothing, 32).tramos, all.tramos);
+    }
+
+    #[test]
+    fn the_bridge_goes_where_more_lacking_layers_fit() {
+        let lay = layout(32, 0);
+        let (me, _) = two_peers();
+        // 6..9 lacks on the left (a shorter bridge), 23..32 on the right.
+        let c = cov(
+            &lay,
+            &[
+                holdings(vec![trunk(0..6, 0..0)]),
+                holdings(vec![trunk(9..23, 0..0)]),
+            ],
+        );
+        let r = choose(
+            &lay,
+            &Seen::new(&c, &cov(&lay, &[]), &[]),
+            "m",
+            &holdings(vec![trunk(10..20, 0..0)]),
+            Budget::flat(22 * TRUNK),
+            me,
+        );
+        assert_eq!(r.tramos, vec![trunk(10..32, 0..0)]);
+    }
+
+    #[test]
+    fn a_load_is_given_up_only_for_clearly_more() {
+        let lay = layout(32, 0);
+        let c = cov(&lay, &[holdings(vec![trunk(3..5, 0..0)])]);
+        let h = |layers| holdings(vec![trunk(layers, 0..0)]);
+        let worth = |want, again| worth_giving_up(&lay, &c, &h(want), &h(again));
+        assert!(!worth(0..20, 5..25), "two layers more do not pay");
+        assert!(!worth(0..20, 0..21), "growing by one keeps what it loads");
+        assert!(worth(0..5, 5..10));
     }
 
     #[test]

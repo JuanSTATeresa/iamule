@@ -3,6 +3,8 @@
 
 pub mod agent_config;
 pub mod agents;
+pub mod attach;
+pub mod autostart;
 pub mod bridge;
 pub mod chat;
 pub mod chats;
@@ -11,11 +13,16 @@ pub mod connection;
 pub mod control;
 pub mod cuda;
 pub mod downloads;
+pub mod export;
 pub mod hardware;
 pub mod i18n;
 pub mod instance;
 pub mod library;
 pub mod markdown;
+pub mod media;
+pub mod pdf;
+pub mod pdftext;
+pub mod preview;
 pub mod search;
 pub mod session;
 pub mod settings;

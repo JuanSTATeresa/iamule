@@ -38,7 +38,7 @@ $trayFile = Join-Path $tmp 'iamule-app-tray.txt'
 $themeFile = Join-Path $tmp 'iamule-app-theme.txt'
 
 function Call([string]$method, [string]$path, [string]$json = '', [hashtable]$headers = @{}) {
-    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800; Headers = $headers }
+    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800; Headers = (Add-PanelHeaders $path $headers) }
     if ($json) { $request.Body = $json; $request.ContentType = 'application/json' }
     try { $r = Invoke-WebRequest @request; $code = [int]$r.StatusCode; $text = $r.Content }
     catch {

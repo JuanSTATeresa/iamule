@@ -15,6 +15,28 @@ pub enum Upnp {
     Opened,
     NoRouter,
     NotOnInternet,
+    Refused,
+}
+
+/// What a PC has lost: its network, or only the internet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offline {
+    Network,
+    Internet,
+}
+
+/// The warning that this PC is cut off; empty while it is not, and in Local
+/// mode, which needs no internet.
+pub fn offline_notice(internet: bool, node: Option<NodeFacts>) -> String {
+    match node.and_then(|n| n.offline).filter(|_| internet) {
+        Some(Offline::Network) => {
+            tr("This PC has lost its network. IAMule will reconnect by itself when it is back")
+        }
+        Some(Offline::Internet) => {
+            tr("This PC has lost the internet. IAMule will reconnect by itself when it is back")
+        }
+        None => String::new(),
+    }
 }
 
 /// What the node's status file says about its links.
@@ -32,6 +54,8 @@ pub struct NodeFacts {
     pub upnp: Option<Upnp>,
     /// Nodes seen that could not be connected to.
     pub unreached: u64,
+    /// What this PC has lost, as the node sees it.
+    pub offline: Option<Offline>,
     /// The port this node listens on.
     pub port: Option<u16>,
 }
@@ -52,9 +76,15 @@ impl NodeFacts {
                 Some("opened") => Some(Upnp::Opened),
                 Some("no_router") => Some(Upnp::NoRouter),
                 Some("not_on_internet") => Some(Upnp::NotOnInternet),
+                Some("refused") => Some(Upnp::Refused),
                 _ => None,
             },
             unreached: status["unreached"].as_u64().unwrap_or(0),
+            offline: match status["offline"].as_str() {
+                Some("network") => Some(Offline::Network),
+                Some("internet") => Some(Offline::Internet),
+                _ => None,
+            },
             port: status["port"].as_u64().and_then(|p| u16::try_from(p).ok()),
         }
     }
@@ -150,7 +180,8 @@ impl Reach {
 
 /// `tried`: the person asked to try opening the port again.
 pub fn reach_notice(internet: bool, node: Option<NodeFacts>, tried: bool) -> Reach {
-    if !internet {
+    // With no connection at all, `offline_notice` says it.
+    if !internet || node.is_some_and(|n| n.offline.is_some()) {
         return Reach::Quiet;
     }
     let verdict = node.and_then(|n| Some((n, n.reachable?)));
@@ -165,10 +196,13 @@ pub fn reach_notice(internet: bool, node: Option<NodeFacts>, tried: bool) -> Rea
 fn closed_text(node: NodeFacts, tried: bool) -> String {
     let why = match node.upnp {
         Some(Upnp::NoRouter) => tr(
-            "The router did not answer: it may have UPnP off, or the firewall may be blocking IAMule.",
+            "The router did not answer. Turn on UPnP in your router's settings and IAMule will open the port by itself in a few minutes. If it is already on, the firewall may be blocking IAMule.",
         ),
         Some(Upnp::NotOnInternet) => tr(
             "The router is not on the internet itself (another router or your provider is in between), so it cannot open the port.",
+        ),
+        Some(Upnp::Refused) => tr(
+            "The router answered but refused to open the port: another device or program may be using it.",
         ),
         Some(Upnp::Opened) => tr(
             "The router opened the port, but connections still do not get in: the firewall may be blocking IAMule.",
@@ -176,19 +210,27 @@ fn closed_text(node: NodeFacts, tried: bool) -> String {
         None if cfg!(windows) => tr("Windows Firewall may be blocking IAMule."),
         None => tr("A firewall may be blocking IAMule."),
     };
-    let first = if tried {
-        tr("The port could not be opened.")
+    // With nodes connected this PC already takes part: say that before what is missing.
+    let taking_part = node.peers > 0;
+    let mut lines = Vec::new();
+    if taking_part {
+        lines.push(tr_n(
+            "You are connected to {} node and can take part.",
+            "You are connected to {} nodes and can take part.",
+            node.peers as u64,
+        ));
+    }
+    if tried {
+        lines.push(tr("The port could not be opened."));
+    }
+    lines.push(if taking_part {
+        tr("Others cannot connect to this PC from the internet yet.")
     } else {
-        String::new()
-    };
-    let mut lines = vec![
-        first,
         tr(
             "This PC does not accept connections from the internet: it only connects with nodes that do.",
-        ),
-        why,
-    ];
-    lines.retain(|line| !line.is_empty());
+        )
+    });
+    lines.push(why);
     if node.unreached > 0 {
         lines.push(tr_n(
             "There is {} IAMule node in sight that cannot be connected to.",
@@ -400,6 +442,47 @@ mod tests {
     }
 
     #[test]
+    fn a_router_that_refuses_is_not_said_to_be_silent() {
+        crate::i18n::select("es");
+        let status = json!({"reach": false, "upnp": "refused"});
+        let text = reach_notice(true, Some(NodeFacts::from_json(&status)), false).text();
+        assert!(text.contains("se ha negado a abrir el puerto"), "{text}");
+        assert!(!text.contains("Activa UPnP"), "{text}");
+    }
+
+    #[test]
+    fn with_nodes_connected_the_notice_says_so_first() {
+        crate::i18n::select("es");
+        let of = |status| Some(NodeFacts::from_json(&status));
+        let status = json!({"reach": false, "upnp": "no_router", "peers": [{}, {}]});
+        let two = reach_notice(true, of(status.clone()), false).text();
+        assert!(
+            two.starts_with("Estás conectado a 2 nodos y puedes participar."),
+            "{two}"
+        );
+        assert!(
+            two.contains("Otros todavía no pueden conectarse a este PC desde internet."),
+            "{two}"
+        );
+        assert!(two.contains("El router no ha contestado"), "{two}");
+        assert!(!two.contains("solo conecta con nodos"), "{two}");
+        let tried = reach_notice(true, of(status), true).text();
+        assert!(
+            tried.starts_with(
+                "Estás conectado a 2 nodos y puedes participar. No se ha podido abrir el puerto."
+            ),
+            "{tried}"
+        );
+        let one = reach_notice(true, of(json!({"reach": false, "peers": [{}]})), false).text();
+        assert!(
+            one.starts_with("Estás conectado a 1 nodo y puedes participar."),
+            "{one}"
+        );
+        let alone = reach_notice(true, of(json!({"reach": false, "peers": []})), false).text();
+        assert!(!alone.contains("Estás conectado"), "{alone}");
+    }
+
+    #[test]
     fn every_step_has_its_text() {
         let texts = [
             (Connection::Stopped, "Nodo parado"),
@@ -425,5 +508,28 @@ mod tests {
         assert_eq!(progress.len(), 3);
         assert!(!Connection::Connected(2).in_progress());
         assert!(!Connection::ConnectedIdle(2).in_progress());
+    }
+
+    #[test]
+    fn a_pc_cut_off_says_so_only_in_internet_mode() {
+        crate::i18n::select("es");
+        let of = |offline: &str| {
+            Some(NodeFacts::from_json(
+                &json!({ "offline": offline, "reach": false }),
+            ))
+        };
+        assert_eq!(
+            offline_notice(true, of("internet")),
+            "Este PC se ha quedado sin internet. IAMule volverá a conectarse solo cuando vuelva"
+        );
+        assert_eq!(
+            offline_notice(true, of("network")),
+            "Este PC se ha quedado sin red. IAMule volverá a conectarse solo cuando vuelva"
+        );
+        assert_eq!(offline_notice(false, of("internet")), "");
+        assert_eq!(offline_notice(true, of("")), "");
+        assert_eq!(offline_notice(true, None), "");
+        // Not also told that others cannot connect.
+        assert_eq!(reach_notice(true, of("internet"), false), Reach::Quiet);
     }
 }

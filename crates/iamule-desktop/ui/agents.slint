@@ -226,6 +226,24 @@ export component AgentDetail inherits Rectangle {
                         font-size: Theme.font-title;
                         font-weight: 700;
                     }
+                    if row.key == root.selected-agent && !row.known: VerticalLayout {
+                        spacing: Theme.space-s;
+                        Text {
+                            text: @tr("Programs that asked for answers without an agent key, grouped by kind of program.");
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        // Not while one of them is being answered: the row would stay.
+                        if row.busy == "": HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: @tr("Take off the list");
+                                clicked => {
+                                    root.confirm-delete = true;
+                                }
+                            }
+                        }
+                    }
                     if row.key == root.selected-agent && row.known: HorizontalLayout {
                         spacing: Theme.space-s;
                         alignment: start;
@@ -417,11 +435,14 @@ export component AgentDetail inherits Rectangle {
             }
         }
     }
+    // An agent is deleted; the programs without a key are only taken off the list.
     for row in root.agents: VerticalLayout {
         if root.confirm-delete && row.key == root.selected-agent: Confirm {
-            question: @tr("Delete {}?", row.name);
-            detail: @tr("Its key will be removed and the agent will leave the list. Its past activity stays in the totals.");
-            yes: @tr("Confirm delete agent");
+            question: row.known ? @tr("Delete {}?", row.name) : @tr("Take {} off the list?", row.name);
+            detail: row.known
+                ? @tr("Its key will be removed and the agent will leave the list. Its past activity stays in the totals.")
+                : @tr("They come back if they ask again without a key. Their past activity stays in the totals.");
+            yes: row.known ? @tr("Confirm delete agent") : @tr("Confirm take off the list");
             confirmed => {
                 root.confirm-delete = false;
                 root.delete(row.key);

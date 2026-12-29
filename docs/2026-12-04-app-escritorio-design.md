@@ -46,9 +46,9 @@ terminal ni un navegador.
    con confirmación.
 7. **Auto por petición** (como el Auto de Cursor): para cada petición, elegir
    entre los modelos **listos** en la red (todas sus capas cubiertas) el que más
-   conviene: contexto largo, herramientas o código (un agente trabajando) → el
-   más capaz; autocompletado o pregunta corta → el más rápido; si el elegido
-   está saturado → el siguiente listo, en vez de esperar en cola. La respuesta
+   conviene: siempre el más capaz, también para una pregunta corta (los que
+   necesitan capas en disco, al final); si el elegido está saturado → el
+   siguiente listo, en vez de esperar en cola. La respuesta
    dice qué modelo atendió (campo `model` de OpenAI y cabecera
    `x-iamule-model`), y la app lo muestra.
    **Alcance decidido por el usuario: (a) ahora** — elige solo entre los

@@ -14,7 +14,9 @@ IAMule is a Rust workspace (`Cargo.toml`: `members = ["crates/*"]`, `exclude = [
 | `crates/iamule-desktop` (lib `iamule_desktop`, binary `iamule-app`) | Native Slint desktop window and tray icon talking to the node's local API. | `iamule-control`, `iamule-update` |
 | `crates/iamule-update` | Updates: asks GitHub for the latest release, downloads it, verifies the minisign (SLH-DSA) signature of `SHA256SUMS` with the compiled-in release key and the archive's SHA-256, extracts it into a per-user private folder and starts the installer in update mode (waiting for it to say it runs). | — |
 | `vendor/candle-core` | `candle-core 0.11.1` patched via `[patch.crates-io]` to ask `cudarc` for `dynamic-loading` so CUDA builds load CUDA DLLs on first use and still start without them. | — |
-| `vendor/libp2p-upnp` | `libp2p-upnp 0.7.0` patched via `[patch.crates-io]`: `igd-next 0.18` (PPPoE routers) and port mappings that point at the address the router is reached from, not at a virtual adapter. | — |
+| `vendor/libp2p-swarm` | `libp2p-swarm 0.48.0` patched via `[patch.crates-io]` with `Config::with_lazy_protocols`: the requests to compute layers and experts send their data along with the protocol they propose, which saves one round trip per token and node. | — |
+| `vendor/libp2p-upnp` | `libp2p-upnp 0.7.0` patched via `[patch.crates-io]`: `igd-next 0.18` (PPPoE routers) and port mappings that point at the address the router is reached from, not at a virtual adapter; each local network's router is asked directly (unicast SSDP) before multicast, search and mapping failures say why, mappings are renewed every 5 minutes, the router is searched for again while there is none (or it stops accepting), and a changed public address replaces the old one. | — |
+| `vendor/opus-decoder` | `opus-decoder 0.1.1` patched via `[patch.crates-io]`: its debugging code, which opened log files while decoding, is removed. | — |
 
 ## Module map
 
@@ -30,8 +32,9 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/catalogue.rs`: model catalogue entries derived from `ModelId`.
   - `crates/iamule/src/library.rs`: `iamule models` and `iamule download`.
   - `crates/iamule/src/models_dir.rs`: resolves which folder models live in and why.
-  - `crates/iamule/src/local_gguf.rs`: discovers local copies of exact GGUF files.
+  - `crates/iamule/src/local_gguf.rs`: discovers local copies of exact GGUF files; one reader at a time across processes, stoppable, remembering the files that turned out to be others.
   - `crates/iamule/src/store.rs`: pieces on disk and HTTP byte-range downloads.
+  - `crates/iamule/src/review.rs`: reviews the local copies of the models with the node already on the network, growing the rungs it accepts and publishing how far it is.
   - `crates/iamule/src/transfers.rs`: registry of every transfer of the process (files, pieces, imports, libraries, what is sent) for the Downloads screen; the node and the API each save theirs to `iamule-downloads-{node,api}.json` beside the status file, and `GET /api/downloads` joins them.
   - `crates/iamule/src/pieces.rs`: piece exchange between nodes (`PieceLane`).
 - **Selection and placement**
@@ -46,19 +49,27 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/auto/gpu.rs`: GPU placement for automatic nodes.
 - **Node and coordination**
   - `crates/iamule/src/node.rs`: node process serving stage requests across conversations.
+  - `crates/iamule/src/drain.rs`: what a node still owes before it starts over with another model: the turns, questions and expert calls under way. A change the owner did not order waits for them, two minutes at most, taking no new ones. Expert calls carry no turn, so they cannot be told new from old and are never refused: a PC that keeps asking this one for experts holds the change until the limit.
   - `crates/iamule/src/backlog.rs`: what each peer may have waiting on a node (`Backlog`) and the per-peer turns of the stage work (`Fair`).
   - `crates/iamule/src/coordinate.rs`: node coordinator answering client questions.
+  - `crates/iamule/src/outward.rs`: what a node says to another when something fails (no paths or internal detail).
   - `crates/iamule/src/remote.rs`: target model as seen from the client (embeddings and LM head run locally).
   - `crates/iamule/src/conversation.rs`: client-side conversation state across turns.
+  - `crates/iamule/src/images.rs`: reads the images a client sends, which are not trusted: `data:` URLs, sizes and decoding within limits.
+  - `crates/iamule/src/image_clean.rs`: takes the metadata (location and all) out of a JPEG, PNG or WebP before it leaves the asker's PC, without recompressing.
+  - `crates/iamule/src/image_encoder.rs`: the encoder that turns an image into rows, and the rows kept for the next turn. The real encoder (`MtmdEncoder`) opens `vision.rs` at the first picture, with the header of the text model and the `mmproj`, both fetched then if the node may download; not yet checked for parity with llama.cpp.
+  - `crates/iamule/src/vision.rs`: llama.cpp's `mtmd` on the CPU: an image into embedding rows and their `(t, x, y)` positions, without the text model's weights (Windows x64 only).
   - `crates/iamule/src/peers.rs`: connected peers and what each serves.
   - `crates/iamule/src/follow.rs`: follows which model the network currently serves.
   - `crates/iamule/src/whole.rs`: whole local model in llama.cpp when a coordinator answers alone.
 - **Client and API**
   - `crates/iamule/src/client.rs`: network chat client (tokenizer, chat template, stops).
   - `crates/iamule/src/ask.rs`: `iamule ask` CLI command.
+  - `crates/iamule/src/measure.rs`: where the time of an answer went, per node (`ask --local --measure`).
   - `crates/iamule/src/asker.rs`: lightweight client asking the network (`Asker::ask`, `Asker::ask_among`).
+  - `crates/iamule/src/preference.rs`: which coordinator to ask first, from what this PC measured.
   - `crates/iamule/src/api.rs`: `iamule api` OpenAI-compatible HTTP server (`run`, `chat_completions`).
-  - `crates/iamule/src/router.rs`: picks which ready model Auto routes a request to (`weigh`, `pick`).
+  - `crates/iamule/src/router.rs`: picks which ready model Auto routes a request to: the most capable not saturated (`pick`); `weigh` only labels the request for the activity.
   - `crates/iamule/src/tools.rs`: tool calling: writes tools, calls and results in each family's chat format (`written`) and reads the calls of an answer (`read`, `Watch` while streaming).
   - `crates/iamule/src/agents.rs`: per-agent API keys and access records.
   - `crates/iamule/src/busy.rs`: tracks in-flight and queued requests per agent.
@@ -72,6 +83,11 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - **Engines and GPU**
   - `crates/iamule/src/engine.rs`: chooses candle or llama.cpp `llama.dll` for a whole local model.
   - `crates/iamule/src/llama.rs`: optional llama.cpp backend for a whole model in one process.
+  - `crates/iamule/src/audio.rs`: decodes audio files to mono 16 kHz samples (not wired yet).
+  - `crates/iamule/src/transcribe.rs`: speech to text with Whisper small on the CPU (not wired yet).
+  - `crates/iamule/src/video.rs`: frames spread over a video with their timestamps, plus its sound (not wired yet).
+  - `crates/iamule/src/pdf_images.rs`: finds the scanned and illustrated pages of a PDF and draws them as images.
+  - `crates/iamule/src/ocr.rs` (with `ocr/order.rs` for the reading order): the text of a drawn page with PP-OCRv6 tiny on `rten`, on the CPU.
   - `crates/iamule/src/backends.rs`: ggml backends loaded dynamically by `iamule`.
   - `crates/iamule/src/variant.rs`: chooses CPU or CUDA 12 build and relays to it.
   - `crates/iamule/src/variant/windows.rs`: Windows GPU/driver detection (DXGI) and CUDA relay.
@@ -101,6 +117,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule-model/src/mtp.rs`: multi-token prediction (MTP) draft layer (GLM-4.7-Flash).
   - `crates/iamule-model/src/pace.rs`: adaptive or fixed draft length per target call.
   - `crates/iamule-model/src/vocab.rs`: calibrated draft vocabularies.
+  - `crates/iamule-model/src/media.rs`: embedding rows of a picture put at the positions of its tokens (`MediaRows`).
 - **Architecture blocks**
   - `crates/iamule-model/src/attention.rs`: grouped-query attention.
   - `crates/iamule-model/src/cached_attention.rs`: CPU decoding attention directly from the f16 KV cache.
@@ -125,7 +142,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule-model/src/kv.rs`: per-conversation truncatable KV cache.
 - **Backends, reference and benchmarks**
   - `crates/iamule-model/src/cuda.rs`: NVIDIA GPU detection for candle (`cuda` feature).
-  - `crates/iamule-model/src/ggml.rs`: dynamic ggml device wrapper (Vulkan or CUDA).
+  - `crates/iamule-model/src/ggml.rs`: dynamic ggml device wrapper (Vulkan or CUDA). Its `engine_lock` is the one lock under which every ggml engine of the process (this one, llama.cpp's and the picture encoder) registers its backends.
   - `crates/iamule-model/src/ggml/sys.rs`: `libloading` C API bindings for ggml (all FFI `unsafe`).
   - `crates/iamule-model/src/ggml/graph.rs`: reusable compiled ggml trunk graph.
   - `crates/iamule-model/src/ggml/trunk.rs`: dense Qwen3 trunk run on ggml Vulkan or CUDA.
@@ -136,19 +153,21 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 ### `crates/iamule-net`
 
 - `crates/iamule-net/src/lib.rs`: P2P layer, discovery, latency measurement and `NETWORK_VERSION`.
-- `crates/iamule-net/src/protocol.rs`: `/iamule/stage/0.4.0` (`StageRequest`) layer execution protocol.
+- `crates/iamule-net/src/protocol.rs`: `/iamule/stage/0.5.0` (`StageRequest`) layer execution protocol.
 - `crates/iamule-net/src/experts.rs`: `/iamule/experts/0.1.0` remote MoE expert execution.
 - `crates/iamule-net/src/holdings.rs`: announces what each node holds.
 - `crates/iamule-net/src/pieces.rs`: `/iamule/pieces/0.1.0` piece slice transfer.
-- `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.1.0` streamed chat protocol.
+- `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.2.0` streamed chat protocol, images included.
 - `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran and for the model pieces it gave; the node on a PC signs for what it carries for that PC's clients.
 - `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file, one ledger of layer-tokens and one of piece bytes.
 - `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.1.0` client traffic relay through a local node.
 - `crates/iamule-net/src/nat.rs`: reachability and advertised address tracking.
 - `crates/iamule-net/src/amino.rs`: IPFS Amino DHT bootstrap discovery.
 - `crates/iamule-net/src/links.rs`: direct vs relayed connection tracking.
+- `crates/iamule-net/src/lan.rs`: the router of each local network, which UPnP asks directly.
+- `crates/iamule-net/src/lan_only.rs`: keeps a local-only node off addresses outside its network.
 - `crates/iamule-net/src/identity.rs`: Ed25519 node identity key.
-- Tests: `crates/iamule-net/tests/common/mod.rs`, `crates/iamule-net/tests/two_nodes.rs`, `crates/iamule-net/tests/internet.rs`.
+- Tests: `crates/iamule-net/tests/common/mod.rs`, `crates/iamule-net/tests/two_nodes.rs`, `crates/iamule-net/tests/lan_only.rs`, `crates/iamule-net/tests/internet.rs`.
 
 ### `crates/iamule-plan`
 
@@ -159,7 +178,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 
 - `crates/iamule-control/src/lib.rs`: shared control crate root.
 - `crates/iamule-control/src/files.rs`: state and status files beside the identity.
-- `crates/iamule-control/src/mode.rs`: persisted mode, sharing and model selections.
+- `crates/iamule-control/src/mode.rs`: persisted mode, sharing and model selections; the pin of this PC, the loan of it to a chat (with its expiry) and the one-time return to Auto of PCs pinned by older apps.
 - `crates/iamule-control/src/registry.rs`: tracks spawned node/API child processes.
 - `crates/iamule-control/src/supervisor.rs`: starts, finds and stops node and API children.
 
@@ -173,7 +192,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 
 ### `crates/iamule-desktop`
 
-- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
+- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `attach.rs` (files attached to a question), `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `export.rs` (saving what the model wrote), `pdf.rs` (an answer as PDF, with the system's fonts), `pdftext.rs` (the text of a PDF, read by a child process of the app with limits of time and memory), `preview.rs` (opening HTML and SVG in a sandboxed frame), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
 - UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `settings`, `sidebar`, `simple`, `theme`.
 - Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,theme,ui,ui_language,ui_settings}.rs`.
 
@@ -189,6 +208,10 @@ Client / OpenAI API / Desktop app
   -> activations / tokens returned back to asker -> streamed API response
 ```
 
+## Choosing a model in the desktop chat
+
+Choosing a model in the chat never pins the PC. One rule (`crates/iamule-desktop/src/view.rs`, `step_by_state`) decides both what the selector offers and what sending does: ask for a download or a missing file (only with an explicit yes), lend the PC to a model nobody serves (`lend`, taken when the first question is sent, which waits and goes by itself), or refuse it with the reason. "Auto" in the chat of the lent model, and the "Use Auto" button, let the loan lapse; "Back to Auto" removes it.
+
 ## Packaging and build scripts
 
 - `packaging/windows/`: `install.cmd`, `install.ps1` (also `-Update`, the update mode), `uninstall.ps1` and PowerShell E2E/screenshot scripts (`test-update.ps1`: the update against a signed test release on a local server).
@@ -197,7 +220,7 @@ Client / OpenAI API / Desktop app
 - `packaging/icons/`: `make-icons.ps1` icon generator.
 - `release.bat`: builds the Windows x64 release archive (`iamule`, `iamule-app`, `iamule-cuda12`, `cuda/`, `ggml/`).
 - `release-arm64.bat`: builds the Windows ARM64 CPU-only archive.
-- `sign-release.ps1`: checks every file a published release's `SHA256SUMS` lists (and the Windows zip against the local `dist`), signs the list with the maintainer's minisign key after a typed confirmation and uploads `SHA256SUMS.sig`.
+- `sign-release.ps1`: checks every file a published release's `SHA256SUMS` lists (and each Windows x64 one against the local `dist`), signs the list with the maintainer's minisign key after a typed confirmation and uploads `SHA256SUMS.sig`.
 - `release.sh`: builds the Linux/macOS release archive (CPU-only when `CUDA_PATH` is unset; adds CUDA on Linux x86-64 when set).
 - `build-cuda.bat`: builds `iamule` with `--features cuda` into `target-cuda/` on Windows (needs CUDA Toolkit 12.8).
 - `build-cuda.sh`: Linux x86-64 counterpart of `build-cuda.bat`.

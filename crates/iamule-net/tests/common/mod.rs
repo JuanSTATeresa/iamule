@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use iamule_net::{Activations, Holdings, NetEvent, NodeConfig, PeerId, StageRequest, Tramo};
+use iamule_net::{
+    Activations, Holdings, NetEvent, NodeConfig, PeerId, StagePositions, StageRequest, Tramo,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
@@ -84,6 +86,7 @@ pub fn request(offset: u32) -> StageRequest {
             data: vec![1.0, 2.0, 3.0, 4.0],
             compute_micros: 0,
         },
+        positions: StagePositions::Run(offset),
     }
 }
 

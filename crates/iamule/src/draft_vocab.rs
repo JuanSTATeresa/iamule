@@ -73,6 +73,7 @@ pub async fn run(
                 role: "user".into(),
                 content: prompts[i].clone(),
                 reasoning_content: None,
+                images: Vec::new(),
             }];
             let question = Question {
                 model,

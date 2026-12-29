@@ -1,9 +1,9 @@
 # Signs a published release: checks every file its SHA256SUMS lists against the hash it
-# lists (and the Windows zip against the one built here), shows the list, signs it with
-# the IAMule release key (minisign 2, SLH-DSA) once you type "yes", and uploads
-# SHA256SUMS.sig beside it. The app refuses an update whose SHA256SUMS.sig does not
-# validate, so run this after the last archive's line was added to SHA256SUMS (the
-# Windows zip is the last one).
+# lists (and each Windows x64 one, zip and setup.exe, against the one built here), shows
+# the list, signs it with the IAMule release key (minisign 2, SLH-DSA) once you type "yes",
+# and uploads SHA256SUMS.sig beside it. The app refuses an update whose SHA256SUMS.sig
+# does not validate, so run this after the last archive's line was added to SHA256SUMS
+# (the Windows zip is the last one).
 #
 # The signature also names the tag ("IAMule <tag> SHA256SUMS" is its trusted comment): the
 # app accepts it only for that release, so a release candidate (same archive names) is
@@ -16,7 +16,7 @@
 #
 # Needs minisign 2 (winget install jedisct1.minisign) and an authenticated gh. It
 # downloads every archive of the release (a few GB) to check it. -LocalDir is where
-# release.bat left the Windows zip (dist). -NoUpload signs and verifies only, leaving the
+# release.bat left the Windows files (dist). -NoUpload signs and verifies only, leaving the
 # files in a temp folder.
 param(
     [Parameter(Mandatory)][string]$Tag,
@@ -66,11 +66,10 @@ $gh = (Get-Command gh -ErrorAction SilentlyContinue).Source
 if (-not $gh) { $gh = Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe' }
 if (-not (Test-Path -LiteralPath $gh)) { throw 'gh was not found: winget install GitHub.cli, then gh auth login' }
 
-# The Windows zip built here by release.bat: its line must be its hash.
+# The Windows zip built here by release.bat: without it nothing is downloaded.
 $localName = "iamule-$version-windows-x64.zip"
 $localZip = Join-Path $LocalDir $localName
 if (-not (Test-Path -LiteralPath $localZip -PathType Leaf)) { throw "no $localName in $LocalDir (built by release.bat)" }
-$localHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $localZip).Hash.ToLower()
 
 $work = Join-Path $env:TEMP "iamule-sign-$Tag-$PID"
 $downloads = Join-Path $work 'assets'
@@ -96,8 +95,16 @@ foreach ($line in [IO.File]::ReadAllLines($sums)) {
 $unlisted = @($assets | Where-Object { ($_ -like 'iamule-*' -or $_ -like 'IAMule-*') -and -not $listed.Contains($_) })
 if ($unlisted.Count -gt 0) { throw "SHA256SUMS does not list: $($unlisted -join ', '). Add their lines first." }
 if (-not $listed.Contains($localName)) { throw "SHA256SUMS does not list $localName" }
-if ($listed[$localName] -ne $localHash) {
-    throw "the $localName of $Tag is not the one in $LocalDir (SHA-256 $($listed[$localName]) there, $localHash here)"
+# Whoever can write to the release before it is signed could swap a file and its line:
+# what is built on this PC (all of Windows but arm64) must be the file built here.
+foreach ($name in $listed.Keys) {
+    if ($name -notlike '*windows*' -or $name -like '*arm64*') { continue }
+    $built = Join-Path $LocalDir $name
+    if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "$Tag lists $name, but there is no $name in $LocalDir to compare it with" }
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $built).Hash.ToLower()
+    if ($listed[$name] -ne $hash) {
+        throw "the $name of $Tag is not the one in $LocalDir (SHA-256 $($listed[$name]) there, $hash here)"
+    }
 }
 
 # 3. Every listed file, as GitHub serves it, has the hash listed.
@@ -112,7 +119,7 @@ foreach ($name in $listed.Keys) {
 
 # 4. What is about to be signed, and a typed yes.
 Write-Host ''
-Write-Host "SHA256SUMS of $Tag (every file checked; $localName is the one in $LocalDir):"
+Write-Host "SHA256SUMS of $Tag (every file checked; the Windows x64 ones are those in $LocalDir):"
 foreach ($name in $listed.Keys) { Write-Host "  $($listed[$name])  $name" }
 Write-Host ''
 $answer = Read-Host "Sign this list as the IAMule release $Tag? Type yes"

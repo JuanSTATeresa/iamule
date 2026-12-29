@@ -1,6 +1,7 @@
 //! What the Settings page saves and decides: theme, tray, models folder, memory
 //! shares. Tested without a window.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,40 +10,42 @@ use anyhow::{Result, bail};
 use iamule_control::{
     ControlError, GPU_LIMITS, GPU_SHARE_VAR, MEMORY_SHARE_FILE, MODELS_DIR_VAR,
     MODELS_POINTER_FILE, MemoryShares, RAM_LIMITS, RAM_SHARE_VAR, ShareFile, ShareLimits,
-    Supervisor, write_atomic,
+    Supervisor, write_atomic, write_switch,
 };
 
-use crate::control::Switch;
+use crate::control::{Switch, read_on};
 use crate::i18n::{self, fill, tr};
 
-/// The bigger model the person last said "not now" to, and when: `<id> <unix secs>`.
-pub const UPGRADE_ASKED_FILE: &str = "iamule-ui-upgrade-asked.txt";
-/// After a "not now", the same model is asked about again after this long.
-const ASK_AGAIN: u64 = 7 * 24 * 60 * 60;
+/// Whether the person was already told who reads the files they attach.
+pub const ATTACH_TOLD_FILE: &str = "iamule-ui-attach-told.txt";
 
-pub fn read_declined(file: &Path) -> Option<(String, u64)> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let (id, at) = text.trim().split_once(' ')?;
-    Some((id.to_string(), at.parse().ok()?))
+/// `true` the first time only: the person is to be told who reads attached files.
+pub fn first_attach(file: &Path) -> bool {
+    if read_on(file) {
+        return false;
+    }
+    // Not saved: told again next time, which does no harm.
+    let _ = write_switch(file, true);
+    true
 }
 
-pub fn write_declined(file: &Path, id: &str, now: u64) -> Result<()> {
-    write_atomic(file, &format!("{id} {now}"))
-}
-
-/// The bigger model to ask about at `now`: the `upgrade` the node reports, unless it
-/// may not download, it was just `accepted` (the node takes a moment to hear it) or
-/// it was `declined` less than [`ASK_AGAIN`] ago.
+/// The model to ask about: the `upgrade` the node reports, unless it may not download,
+/// it was just `accepted` (the node takes a moment to hear it) or the person said
+/// "not now" to it since the app started (`declined`).
 pub fn upgrade_question<'a>(
     upgrade: Option<&'a str>,
     accepted: &str,
-    declined: Option<&(String, u64)>,
+    declined: &HashSet<String>,
     downloads: bool,
-    now: u64,
 ) -> Option<&'a str> {
-    let id = upgrade.filter(|&id| downloads && id != accepted)?;
-    let put_off = declined.is_some_and(|(no, at)| no == id && now.saturating_sub(*at) < ASK_AGAIN);
-    (!put_off).then_some(id)
+    upgrade.filter(|&id| downloads && id != accepted && !declined.contains(id))
+}
+
+/// What the first screen's download box says for the mode chosen. It starts ticked for
+/// the Internet; on the local network nothing is downloaded unless the person set it
+/// themself (`touched`), so `None` there leaves it unsaid.
+pub fn welcome_download(internet: bool, ticked: bool, touched: bool) -> Option<bool> {
+    (internet || touched).then_some(ticked)
 }
 
 /// The themes the window knows, in the order of the selector.
@@ -361,34 +364,31 @@ pub fn restart_notice(result: &std::result::Result<Switch, ControlError>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::control::read_theme;
     use std::fs;
 
     #[test]
-    fn a_bigger_model_is_asked_about_until_answered() {
-        let ask = |declined: Option<(&str, u64)>, accepted, downloads, now| {
-            let declined = declined.map(|(id, at)| (id.to_string(), at));
-            upgrade_question(Some("big"), accepted, declined.as_ref(), downloads, now)
-        };
-        assert_eq!(ask(None, "", true, 0), Some("big"));
-        assert_eq!(ask(None, "", false, 0), None, "no downloads");
-        assert_eq!(ask(None, "big", true, 0), None, "already said yes");
-        assert_eq!(ask(Some(("big", 100)), "", true, 100 + ASK_AGAIN - 1), None);
-        assert_eq!(
-            ask(Some(("big", 100)), "", true, 100 + ASK_AGAIN),
-            Some("big")
-        );
-        assert_eq!(ask(Some(("other", 100)), "", true, 101), Some("big"));
-        assert_eq!(upgrade_question(None, "", None, true, 0), None);
+    fn the_box_ticked_from_the_start_counts_on_the_internet_alone() {
+        assert_eq!(welcome_download(true, true, false), Some(true));
+        assert_eq!(welcome_download(true, false, true), Some(false));
+        assert_eq!(welcome_download(false, true, false), None);
+        assert_eq!(welcome_download(false, true, true), Some(true));
+        assert_eq!(welcome_download(false, false, true), Some(false));
     }
 
     #[test]
-    fn a_not_now_is_remembered() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(UPGRADE_ASKED_FILE);
-        assert_eq!(read_declined(&file), None);
-        write_declined(&file, "qwen3-14b", 42).unwrap();
-        assert_eq!(read_declined(&file), Some(("qwen3-14b".to_string(), 42)));
+    fn a_model_is_asked_about_until_answered() {
+        let ask = |declined: &[&str], accepted, downloads| {
+            let declined = declined.iter().map(|id| id.to_string()).collect();
+            upgrade_question(Some("big"), accepted, &declined, downloads)
+        };
+        assert_eq!(ask(&[], "", true), Some("big"));
+        assert_eq!(ask(&[], "", false), None, "no downloads");
+        assert_eq!(ask(&[], "big", true), None, "already said yes");
+        assert_eq!(ask(&["big"], "", true), None, "not now");
+        assert_eq!(ask(&["other"], "", true), Some("big"));
+        assert_eq!(upgrade_question(None, "", &HashSet::new(), true), None);
     }
 
     #[test]
@@ -695,5 +695,13 @@ mod tests {
         assert_eq!(restart_notice(&Ok(Switch::Ignored)), "");
         let save_err = restart_notice(&Err(ControlError::Save("x".into())));
         assert!(save_err.contains("No se pudo guardar el ajuste"));
+    }
+
+    #[test]
+    fn the_first_attachment_is_told_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ATTACH_TOLD_FILE);
+        assert!(first_attach(&file));
+        assert!(!first_attach(&file));
     }
 }

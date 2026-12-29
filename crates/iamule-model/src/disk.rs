@@ -17,6 +17,7 @@ use candle_core::{Device, Tensor};
 use crate::gemma::LayerInputs;
 use crate::kv::KvCache;
 use crate::moe::{Expert, ExpertBank, ExpertCompute};
+use crate::positions::Positions;
 use crate::source::TensorSource;
 use crate::stage::{Layer, ModelConfig, Ropes};
 
@@ -55,6 +56,11 @@ impl DiskLayers {
         })
     }
 
+    /// The model these layers are of.
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
     pub fn layers(&self) -> Range<usize> {
         self.layers.clone()
     }
@@ -90,6 +96,23 @@ impl DiskLayers {
         cache: &mut KvCache,
         layers: Range<usize>,
     ) -> Result<Tensor> {
+        let positions = Positions::Run(offset as u32);
+        self.forward_at(source, hidden, offset, &positions, cache, layers)
+    }
+
+    /// Like `forward`, its rows at `positions` for the rotary embedding:
+    /// `offset` only says how many rows the cache holds.
+    pub fn forward_at(
+        &self,
+        source: &mut (dyn TensorSource + Send),
+        hidden: &Tensor,
+        offset: usize,
+        positions: &Positions,
+        cache: &mut KvCache,
+        layers: Range<usize>,
+    ) -> Result<Tensor> {
+        self.config
+            .check_positions(positions, offset, hidden.dim(1)?)?;
         let held = &self.layers;
         ensure!(
             cache.layers.len() == held.len(),
@@ -114,7 +137,8 @@ impl DiskLayers {
             let block = Layer::load(source, &self.config, ropes, layer)?;
             let routed = RoutedFromSource(Mutex::new(&mut *source));
             let kv = &mut cache.layers[layer - held.start];
-            h = block.forward(&h, offset, kv, LayerInputs::default(), &none_here, &routed)?;
+            let inputs = LayerInputs::default();
+            h = block.forward(&h, offset, positions, kv, inputs, &none_here, &routed)?;
         }
         Ok(h)
     }
@@ -169,6 +193,7 @@ mod tests {
 
     use super::*;
     use crate::moe::NoExperts;
+    use crate::positions::PositionMap;
     use crate::source::GgufFile;
     use crate::stage::{ROWWISE_MAX, Stage, StageSpec};
     use crate::testing::{
@@ -502,5 +527,47 @@ mod tests {
         let file = TempFile::new("disk-gemma4-moe", &crate::testing::tiny_gemma4_moe_gguf());
         let config = ModelConfig::read(&file.0).unwrap();
         assert!(DiskLayers::new(config, 0..6, &Device::Cpu).is_ok());
+    }
+
+    #[test]
+    fn disk_layers_take_the_same_media_positions() {
+        let gguf = crate::testing::tiny_qwen35_mrope_gguf();
+        let file = TempFile::new("disk-media", &gguf);
+        let path = &file.0;
+        let all = 0..ModelConfig::read(path).unwrap().num_layers;
+        let mut map = PositionMap::default();
+        let grid = (0..12).map(|i| [0, i / 4, i % 4]).collect();
+        map.push(4, grid, 4).unwrap();
+
+        let hidden = hidden(path, 24);
+        let stage = in_memory(path, all.clone(), 0..0);
+        let disk = on_disk(path, all.clone());
+        let mut source = GgufFile::open(path).unwrap();
+        let (mut memory_cache, mut disk_cache) = (stage.new_cache(), disk.new_cache());
+        for rows in [0..8, 8..20, 20..21, 21..24] {
+            let h = hidden.narrow(1, rows.start, rows.len()).unwrap();
+            let positions = map.of(rows.clone());
+            let want = stage
+                .forward_layers_at(
+                    &h,
+                    rows.start,
+                    &positions,
+                    &mut memory_cache,
+                    &NoExperts,
+                    all.clone(),
+                )
+                .unwrap();
+            let got = disk
+                .forward_at(
+                    &mut source,
+                    &h,
+                    rows.start,
+                    &positions,
+                    &mut disk_cache,
+                    all.clone(),
+                )
+                .unwrap();
+            assert!(bits(&got) == bits(&want), "rows {rows:?} differ");
+        }
     }
 }

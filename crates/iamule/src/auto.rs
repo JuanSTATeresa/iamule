@@ -24,13 +24,19 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::catalogue::display_name;
+use crate::chain::ChainFinder;
 use crate::choose::{self, Budget, Coverage};
 use crate::client::Downloads;
 use crate::coordinate::Source;
+use crate::drain::DRAIN_PATIENCE;
 use crate::engine;
+use crate::image_encoder;
+use crate::ladder::Ceiling;
 use crate::ladder::{
-    ALL_RUNGS, Choice, Ladder, Offer, Rung, Waits, moved_by, offer_bytes, offer_moved, offer_units,
+    ALL_RUNGS, Choice, Ladder, Offer, Rung, Split, Waits, moved_by, offer_bytes, offer_moved,
+    offer_units,
 };
+use crate::local_gguf::{Shelf, Stopped};
 use crate::manifest::Manifest;
 use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
 use crate::node::{
@@ -674,6 +680,17 @@ pub struct Timing {
     pub disk_after: Duration,
     /// How long the choice of a model of the ladder waits (`ladder::Waits`).
     pub ladder: Waits,
+    /// How long a change of rung waits for the answers under way.
+    pub drain_patience: Duration,
+    /// How long every cached conversation must have been idle before layers move to
+    /// the GPU (`memory::IDLE_BEFORE_MOVE`).
+    pub idle_before_move: Duration,
+    /// The same when the move gains a quarter of the trunk or more
+    /// (`memory::IDLE_BEFORE_BIG_MOVE`).
+    pub idle_before_big_move: Duration,
+    /// The longest a move to the GPU waits for idle conversations
+    /// (`memory::MAX_MOVE_WAIT`).
+    pub max_move_wait: Duration,
 }
 
 impl Default for Timing {
@@ -686,12 +703,20 @@ impl Default for Timing {
             retry: memory::GROW_AFTER,
             disk_after: DISK_AFTER,
             ladder: Waits::default(),
+            drain_patience: DRAIN_PATIENCE,
+            idle_before_move: memory::IDLE_BEFORE_MOVE,
+            idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
+            max_move_wait: memory::MAX_MOVE_WAIT,
         }
     }
 }
 
 /// Peers whose holdings changed this recently may be choosing at the same time.
 pub const RIVAL_WINDOW: Duration = Duration::from_secs(10);
+
+/// The most times in a row a node gives way to others after the same pieces: whoever
+/// claims each new choice could keep it from ever serving.
+const MAX_YIELDS: u32 = 5;
 
 /// Where an automatic node reads the tensors it loads: its piece store, or in tests a
 /// stand-in that can hold a load up half way.
@@ -773,21 +798,26 @@ pub struct AutoLadder {
     pub ladder: Ladder,
     /// The model of each rung, in the ladder's order.
     pub models: Vec<Served>,
-    /// The rungs this node accepts (bit i = rung i): those it may download or has.
-    pub accepts: u8,
-    /// For a node that asks before moving up: the most capable rung it may serve
-    /// without a yes (`usize::MAX` while none is set, so it chooses freely). It only
-    /// ever moves to a more capable one. `None` never asks.
-    pub ceiling: Option<Arc<AtomicUsize>>,
+    /// The rungs this node accepts (bit i = rung i): those it may download or has. The
+    /// review of the local copies adds to them while the node runs.
+    pub accepts: Arc<AtomicU8>,
+    /// The rung served now, `usize::MAX` before the first choice; the review reads it.
+    pub current: Arc<AtomicUsize>,
+    /// For a node that asks before moving up: how far it may go without a yes. It
+    /// comes down only when a local copy turns out to be another file. `None` never
+    /// asks.
+    pub ceiling: Option<Arc<Ceiling>>,
 }
 
 impl AutoLadder {
     /// The rungs the node accepts now: `accepts` less those above the ceiling.
     fn accepted(&self) -> u8 {
-        match self.ceiling.as_ref().map(|c| c.load(Ordering::Relaxed)) {
-            Some(rung @ ..8) => self.accepts & (ALL_RUNGS << rung),
-            _ => self.accepts,
-        }
+        self.below_ceiling(self.accepts.load(Ordering::Relaxed))
+    }
+
+    /// `rungs` less those above the ceiling.
+    fn below_ceiling(&self, rungs: u8) -> u8 {
+        (self.ceiling.as_ref()).map_or(rungs, |ceiling| ceiling.below(rungs))
     }
 }
 
@@ -1001,9 +1031,47 @@ fn build_held(
     })
 }
 
+/// Whether the pieces of a model may be fetched.
+struct Download {
+    /// The owner lets this node download.
+    allowed: bool,
+    /// For a node that asks before moving up: its ceiling and the rung of the model.
+    ceiling: Option<(Arc<Ceiling>, usize)>,
+    /// Disk room was made for what is fetched: without it nothing is written.
+    room: bool,
+}
+
+impl Download {
+    /// No room is made for a model its ceiling keeps out, nor while its local copy
+    /// is unread: linking a good one takes no disk, and after a bad one the retry
+    /// makes the room.
+    fn new(allowed: bool, ceiling: Option<(Arc<Ceiling>, usize)>) -> Self {
+        // A node that may not download has no disk budget to keep.
+        let room = !allowed
+            || (ceiling.as_ref())
+                .is_none_or(|(ceiling, rung)| !ceiling.is_pending(*rung) && ceiling.admit(*rung));
+        Self {
+            allowed,
+            ceiling,
+            room,
+        }
+    }
+}
+
+impl From<bool> for Download {
+    fn from(allowed: bool) -> Self {
+        Self {
+            allowed,
+            ceiling: None,
+            room: true,
+        }
+    }
+}
+
 /// Downloads the pieces of `want` the store lacks, from every source at once (the nodes
 /// of the network too, with `peers`), until done or until `cancel` is set. Not one
 /// unless the owner lets it (`download`).
+#[cfg(test)]
 fn fetch_missing(
     store: &PieceStore,
     want: &BTreeSet<PieceId>,
@@ -1012,18 +1080,19 @@ fn fetch_missing(
     peers: Option<Arc<dyn PeerPieces>>,
     why: &Why,
 ) -> Result<()> {
-    fetch_missing_telling(store, want, cancel, download, peers, why, || {})
+    fetch_missing_telling(store, want, cancel, &download.into(), peers, why, |_| {})
 }
 
-/// `fetch_missing`, calling `downloading` before anything is fetched from elsewhere.
+/// `fetch_missing`, `telling` the startup phase before what takes long: reading a
+/// copy of this PC not verified yet, and fetching from elsewhere.
 fn fetch_missing_telling(
     store: &PieceStore,
     want: &BTreeSet<PieceId>,
     cancel: &Arc<AtomicBool>,
-    download: bool,
+    download: &Download,
     peers: Option<Arc<dyn PeerPieces>>,
     why: &Why,
-    downloading: impl FnOnce(),
+    mut telling: impl FnMut(Startup),
 ) -> Result<()> {
     let mut missing: Vec<PieceId> = want.iter().filter(|id| !store.has(id)).copied().collect();
     if missing.is_empty() {
@@ -1032,12 +1101,27 @@ fn fetch_missing_telling(
     // An exact GGUF elsewhere on the PC saves fetching these pieces over the
     // network. Only the ones to be served are imported: `make_room` already made
     // room for them, and bringing the rest would fill the disk again.
-    let _ = store.import_local_for(Some(&missing), why);
+    // A cancel stops that reading too, which is no reason to download. Any other
+    // failure is: the pieces are fetched.
+    let shelf = Shelf::here();
+    if store.local_candidate(&shelf).is_some_and(|bytes| bytes > 0) {
+        telling(Startup::Reviewing);
+    }
+    if let Err(e) =
+        store.import_local_on(Some(&missing), download.room.then_some(why), &shelf, cancel)
+        && e.is::<Stopped>()
+    {
+        return Err(e);
+    }
     missing.retain(|id| !store.has(id));
     if missing.is_empty() {
         return Ok(());
     }
-    if !download {
+    // There is no copy on this PC to bring them.
+    if let Some((ceiling, rung)) = &download.ceiling {
+        ceiling.reviewed(*rung, false);
+    }
+    if !download.allowed {
         // Said on the Downloads screen too: nothing else shows why these pieces wait.
         let bytes = missing
             .iter()
@@ -1053,11 +1137,21 @@ fn fetch_missing_telling(
         );
     }
     ensure!(
-        download,
+        download.allowed,
         "{} pieces are not on disk, and the owner did not let this node download",
         missing.len()
     );
-    downloading();
+    if let Some((ceiling, rung)) = &download.ceiling {
+        ensure!(
+            ceiling.admit(*rung),
+            "not fetched without a yes, or before the review of the copies on this PC"
+        );
+    }
+    ensure!(
+        download.room,
+        "the copy on this PC did not bring them: room is made before they are fetched"
+    );
+    telling(Startup::Downloading);
     store.fetch_all_for(&missing, cancel, peers, why)
 }
 
@@ -1073,7 +1167,7 @@ fn serving_detail(want: &Holdings) -> String {
 /// up. Off the event loop and the work loop. `loading` is set once the pieces are
 /// fetched and loading starts.
 async fn load(
-    served: Served,
+    (served, download): (Served, Download),
     layout: Arc<Layout>,
     (want, placement, gpu): (Holdings, Placement, Option<Device>),
     (shared, table): (Shared, Arc<Mutex<PeerTable>>),
@@ -1089,13 +1183,12 @@ async fn load(
             want.clone(),
             cancel.clone(),
         );
-        let download = served.download;
         let why = Why::new(Purpose::Serving, serving_detail(&want));
         let table = table.clone();
         tokio::task::spawn_blocking(move || {
             let pieces = choose::pieces(&layout, &want);
-            let downloading = || lock(&table).set_startup(Startup::Downloading);
-            fetch_missing_telling(&store, &pieces, &cancel, download, peers, &why, downloading)
+            let telling = |phase| lock(&table).set_startup(phase);
+            fetch_missing_telling(&store, &pieces, &cancel, &download, peers, &why, telling)
         })
         .await??;
     }
@@ -1150,6 +1243,8 @@ struct Growing {
     cancel: Arc<AtomicBool>,
     /// Its pieces are fetched and it is loading them, which takes memory.
     loading: Arc<AtomicBool>,
+    /// What it loaded, until the answers under way let it be served.
+    loaded: Option<Held>,
 }
 
 /// What a grow loaded, with the cancel flag of the grow it belongs to.
@@ -1228,6 +1323,9 @@ struct Adjuster {
     /// again after a failed one.
     grow_due: Option<Instant>,
     growing: Option<Growing>,
+    /// The cancel flags of grows given up whose tasks still run, and so still hold
+    /// memory: no other grow starts until `grown` has had them all back.
+    abandoned: Vec<Arc<AtomicBool>>,
     grown: mpsc::UnboundedSender<Grown>,
     /// How long this node takes per layer and position, as it last measured (0 before
     /// it has): announced with what it holds.
@@ -1258,6 +1356,12 @@ struct Adjuster {
     /// The PC whose turn it last left to another node instead of moving layers for
     /// it, and when.
     left_elsewhere: Option<(PeerId, Instant)>,
+    /// Since when a move of layers to the GPU worth making waits for idle
+    /// conversations.
+    move_pending: Option<Instant>,
+    /// The room left on the GPU for the coordinator of the model it serves
+    /// (`gpu::coordinator_room`).
+    coordinator_room: u64,
     /// When it last lent GPU layers to the caches.
     lent_at: Instant,
     /// Where the trunk of what it serves runs.
@@ -1272,8 +1376,11 @@ struct Adjuster {
     offer: u32,
     /// The offer it last announced (0 for none).
     announced_offer: AtomicU32,
-    /// The rungs last announced as accepted: a yes to a bigger model changes them.
+    /// The rungs last announced, as `rungs` gives them: a yes to a bigger model or a
+    /// reviewed copy changes them.
+    announced_all: AtomicU8,
     announced_accepts: AtomicU8,
+    announced_vision: AtomicBool,
     /// The real RAM it can give, in units of `OFFER_UNIT`, as last set (`follow_offer`):
     /// announced whatever the model, even a fixed one.
     ram: u32,
@@ -1288,6 +1395,15 @@ struct Adjuster {
     leaving: Option<Leaving>,
     /// The models it chooses among, if any.
     climb: Option<Climb>,
+    /// While it waits for the answers under way before it changes rung: until when,
+    /// at most.
+    moving: Option<Instant>,
+    /// Since when a change of its layers waits for the answers under way (`must_wait`).
+    waiting: Option<Instant>,
+    /// Whether some change waited since the last sample began.
+    waited: bool,
+    /// How many times in a row it gave way since it last took what it chose.
+    yields: u32,
     /// Own memory with no piece loaded, once measured: kept across a change of model,
     /// whose footprint starts again from it.
     baseline: Option<u64>,
@@ -1371,7 +1487,8 @@ async fn adjust_with(
         ladder,
     } = auto;
     let climb = ladder.map(|ladder| Climb {
-        choice: Choice::with_waits(Instant::now(), ladder.accepts, timing.ladder),
+        // What it accepts may grow: each step is masked with what it accepts then.
+        choice: Choice::with_waits(Instant::now(), ALL_RUNGS, timing.ladder),
         ladder,
     });
     let others = other_stores(climb.as_ref(), &served);
@@ -1391,18 +1508,26 @@ async fn adjust_with(
     let mut adjuster = Adjuster {
         offer: 0,
         announced_offer: AtomicU32::new(0),
+        announced_all: AtomicU8::new(0),
         announced_accepts: AtomicU8::new(0),
+        announced_vision: AtomicBool::new(false),
         ram: 0,
         announced_ram: AtomicU32::new(0),
         host: None,
         leaving: None,
         climb,
+        moving: None,
+        waiting: None,
+        waited: false,
+        yields: 0,
         baseline: None,
         others,
         others_bytes,
         taking_disk: None,
         gpu: gpu.map(|side| GpuMemory::new(side, &timing.hysteresis)),
         left_elsewhere: None,
+        move_pending: None,
+        coordinator_room: 0,
         lent_at: Instant::now(),
         placement: Placement::default(),
         disk_runner: DiskRunner {
@@ -1426,6 +1551,7 @@ async fn adjust_with(
         grow_due: Some(Instant::now()),
         headers_due: Instant::now(),
         growing: None,
+        abandoned: Vec::new(),
         layer_micros: 0,
         layout: None,
         served,
@@ -1502,9 +1628,93 @@ fn gpu_cache_memory(
     }
 }
 
+/// Its round is over: what it was reading or fetching for the model stops.
+impl Drop for Adjuster {
+    fn drop(&mut self) {
+        let growing = self.growing.iter().map(|g| &g.cancel);
+        for cancel in growing.chain(self.taking_disk.iter().map(|t| &t.cancel)) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        lock(&self.peers).drain().open_after_adjust();
+    }
+}
+
 impl Adjuster {
-    /// One sample of memory, and whatever it calls for.
+    /// One sample of memory and whatever it calls for, then what waits to be served.
     async fn tick(&mut self) {
+        self.waited = false;
+        self.follow().await;
+        // After looking at the memory, which may have given it up.
+        let loaded = (self.growing.as_mut())
+            .and_then(|g| Some((g.cancel.clone(), g.want.clone(), Ok(g.loaded.take()?))));
+        if let Some(grown) = loaded {
+            self.grown(grown).await;
+        }
+        // Done, or not wanted any more.
+        if !self.waited && self.waiting.take().is_some() {
+            lock(&self.peers).drain().open_after_adjust();
+        }
+    }
+
+    /// Whether `change`, which would drop the caches of every conversation, must wait
+    /// because the node is answering. The caller leaves it for the next sample, which
+    /// decides again with the memory of then. After `drain_patience` the node takes no new
+    /// turns, and after as long again the change goes on whoever is answering.
+    fn must_wait(&mut self, layout: &Layout, change: &str) -> bool {
+        let drain = lock(&self.peers).drain();
+        if !drain.busy() || !self.may_be_answering(layout) {
+            return false;
+        }
+        // About to change rung, it is that change that says until when.
+        if self.moving.is_some() {
+            return true;
+        }
+        let patience = self.timing.drain_patience;
+        let waiting = self.waiting.map(|since| since.elapsed());
+        match waiting {
+            None => {
+                info!("{change}: waiting for the answers under way to end");
+                self.waiting = Some(Instant::now());
+            }
+            Some(waited) if waited >= 2 * patience => {
+                warn!(?waited, "{change} with answers under way: they start over");
+                return false;
+            }
+            Some(waited) if waited >= patience && !drain.closed() => {
+                info!("{change}: no new turns until the answers under way end");
+                drain.close_to_adjust();
+            }
+            Some(_) => {}
+        }
+        self.waited = true;
+        true
+    }
+
+    /// Whether an answer may be going through its layers: it holds some, and the network
+    /// can run the model. If not, a question under way waits for layers, perhaps for the
+    /// ones it is about to take.
+    fn may_be_answering(&self, layout: &Layout) -> bool {
+        (!self.mine.tramos.is_empty() || !self.mine.disk.is_empty()) && self.network_runs(layout)
+    }
+
+    /// Whether the nodes, this one too, serve every layer of the model now.
+    fn network_runs(&self, layout: &Layout) -> bool {
+        ModelConfig::from_metadata(&layout.metadata).is_ok_and(|config| {
+            let finder = ChainFinder {
+                peers: self.peers.clone(),
+                model: self.model().to_owned(),
+                layers: config.trunk_len() as u32,
+                experts: config.expert_count as u32,
+                dense_layers: config.leading_dense as u32,
+                // Whoever coordinates, it runs.
+                coordinator: 0,
+                tail: config.shared_tail().map(|layer| layer as u32),
+            };
+            finder.covered()
+        })
+    }
+
+    async fn follow(&mut self) {
         let Some((free, own)) = self.readings() else {
             return;
         };
@@ -1525,19 +1735,68 @@ impl Adjuster {
             Footprint::new(self.baseline.unwrap_or(own), layout.experts > 0)
         });
         self.publish(target, gpu);
-        self.give_way(&layout).await;
+        self.leave_room_beside(&layout, gpu).await;
+        // About to change rung, it takes and moves nothing: swapping what it serves
+        // would drop the caches it is waiting for. A lack of memory still shrinks it.
+        let moving = self.moving.is_some();
+        if !moving {
+            self.give_way(&layout).await;
+        }
         // Taken before the network is looked at: whatever a peer says from here on
         // is news to the choice made now.
         let now = Instant::now();
         self.follow_memory(&layout, footprint, (free, own, target), gpu, now)
             .await;
-        self.give_back(&layout).await;
-        self.follow_disk(&layout, footprint, target, now).await;
+        if !moving {
+            self.give_back(&layout).await;
+            self.follow_disk(&layout, footprint, target, now).await;
+        }
         self.follow_disk_speed();
         // Said once the choice is made, in RAM (or the GPU) and on disk.
         if self.mine.tramos.is_empty() && self.growing.is_none() && self.grow_due.is_none() {
             let phase = without_layers(!self.mine.disk.is_empty(), self.taking_disk.is_some());
             lock(&self.peers).set_startup(phase);
+        }
+    }
+
+    /// Sets what the weights leave free on the GPU, if it has one, with `read` there
+    /// (free and own memory).
+    async fn leave_room_beside(&mut self, layout: &Layout, read: Option<(u64, u64)>) {
+        let Some(device) = self.gpu_device() else {
+            return;
+        };
+        // On a GPU the coordinator's token table stays in RAM (`Stage`).
+        let table = match device.is_cpu() {
+            true => 0,
+            false => layout.table_off_gpu_bytes(),
+        };
+        let role = self.reserve().coordinator;
+        let Some(caches) = self.caches().await else {
+            return;
+        };
+        let model = self.served.manifest.model.clone();
+        let full = Rung::builtin_named(&model).map_or(0, |r| r.coordinator);
+        self.coordinator_room = gpu::coordinator_room(
+            self.coordinator_room,
+            role.saturating_sub(table),
+            caches.gpu_coordinating,
+            full.saturating_sub(table),
+        );
+        if let Some(gpu) = &mut self.gpu {
+            let ggml_state = iamule_model::ggml::get()
+                .and_then(|_| ModelConfig::from_metadata(&layout.metadata).ok())
+                .filter(|config| config.linear.is_some() && config.ggml_admits())
+                .map(|config| config.ggml_state_bytes(0..config.num_layers));
+            gpu.leave_beside(&model, self.coordinator_room, ggml_state);
+        }
+        if let Some((free, own)) = read {
+            debug!(
+                free_mb = free >> 20,
+                own_mb = own >> 20,
+                caches_mb = caches.gpu_held >> 20,
+                coordinating_mb = caches.gpu_coordinating >> 20,
+                "GPU memory sample"
+            );
         }
     }
 
@@ -1560,7 +1819,32 @@ impl Adjuster {
         // only to fetch it again.
         let band = footprint.real(choose::largest_trunk_bytes(layout));
         let ram = self.hysteresis.sample(now, free, own, band);
-        let on_gpu = self.sample_gpu(layout, gpu, now);
+        let mut on_gpu = self.sample_gpu(layout, gpu, now);
+        // The weights stop short of the target on purpose (the caches' share), so the
+        // GPU calls to grow for good: only when that would be of use.
+        if matches!(on_gpu, Adjust::Grow(_))
+            && let Some(read) = gpu
+            && !self.gpu_would_gain(layout, read).await
+        {
+            on_gpu = Adjust::Hold;
+        }
+        // Under the valve, layers move only if nothing else gives room.
+        let mut gpu = gpu;
+        if matches!(on_gpu, Adjust::Shrink(_))
+            && let Some(read) = gpu
+        {
+            if self.spares_the_layers(read).await {
+                on_gpu = Adjust::Hold;
+            } else {
+                // What was given back and dropped meanwhile is free now.
+                if let Some(caches) = self.caches().await
+                    && let Some(memory) = &mut self.gpu
+                {
+                    memory.caches = caches.gpu_held;
+                }
+                gpu = self.read_gpu();
+            }
+        }
         let due = self.growing.is_none() && self.grow_due.is_some_and(|at| now >= at);
         let Combined {
             adjust,
@@ -1568,13 +1852,27 @@ impl Adjuster {
             ram_grow_postponed,
         } = combine(ram, on_gpu, target, due);
         let target = match adjust {
-            Adjust::Hold => return self.follow_placement(layout).await,
+            Adjust::Hold | Adjust::Grow(_) if self.moving.is_some() => return,
+            Adjust::Hold => {
+                self.follow_placement(layout, false).await;
+                return;
+            }
             Adjust::Grow(_) if self.growing.is_some() => return,
+            // A load given up still holds memory: what fits is asked once it is gone,
+            // before the GPU's room is read with it.
+            Adjust::Grow(_) if !self.abandoned.is_empty() => {
+                self.hysteresis.again(now, ram);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.hysteresis.again(now, on_gpu);
+                }
+                return;
+            }
             Adjust::Grow(target) | Adjust::Shrink(target) => target,
         };
         let Some(caches) = self.caches().await else {
             return;
         };
+        let gpu_room = self.gpu.as_ref().map(|gpu| gpu.room);
         if let Some(read) = gpu {
             self.follow_gpu(layout, read, on_gpu, due, caches.gpu_held);
         }
@@ -1600,6 +1898,26 @@ impl Adjuster {
             Adjust::Shrink(_) if by_gpu => decide_gpu_shrink(target, &situation),
             _ => decide_with_disk(adjust, &situation),
         };
+        // Held over what the reserve leaves, or by a factor measured higher, but it all
+        // fits: nothing goes for memory nobody asked for. With layers missing in the
+        // network it does: its room may be for one of them. Nor does all fit if some must
+        // leave the GPU for the RAM.
+        let stays = fits_as_it_is(adjust, &change, own)
+            && self
+                .placement_of(layout, &self.mine)
+                .gpu_bytes(layout, &self.mine)
+                >= self.gpu_held()
+            && self.network_runs(layout);
+        let (change, let_disk_go) = if stays {
+            (Change::Hold, false)
+        } else {
+            (change, let_disk_go)
+        };
+        let short = |hysteresis: &Hysteresis, adjust| {
+            matches!(adjust, Adjust::Shrink(_)) && hysteresis.under_valve()
+        };
+        let urgent = short(&self.hysteresis, ram)
+            || (self.gpu.as_ref()).is_some_and(|gpu| short(&gpu.hysteresis, on_gpu));
         let situation = if let_disk_go {
             Situation {
                 disk_work: 0,
@@ -1613,19 +1931,25 @@ impl Adjuster {
             Change::Shrink(keep) => shrink_cache_memory(&situation, target, keep),
             Change::Hold | Change::Grow(_) => 0,
         };
-        if let_disk_go {
+        let mut put_off =
+            let_disk_go && !urgent && self.must_wait(layout, "letting the disk layers go");
+        if let_disk_go && !put_off {
             self.let_disk_go(layout, now).await;
         }
         match change {
+            _ if put_off => {}
             Change::Hold => {
-                self.grow_due = None;
+                let grow_due = self.grow_due.take();
                 // Nothing more fits by a guessed factor: measure it, so the guess
                 // does not keep the node small for good. Nor is a measurement owed
                 // since a switch of models left for later.
                 if footprint.guessed || self.leaving.is_some() {
                     self.measure().await;
                 }
-                self.follow_placement(layout).await;
+                put_off = !self.follow_placement(layout, urgent).await;
+                if put_off {
+                    self.grow_due = grow_due;
+                }
             }
             Change::Shrink(keep) => {
                 let why = if by_gpu {
@@ -1635,16 +1959,32 @@ impl Adjuster {
                 } else {
                     "what is held no longer fits in the memory the node may take"
                 };
-                info!(
-                    own_mb = own >> 20,
-                    target_mb = target >> 20,
-                    free_mb = free >> 20,
-                    factor = format!("{:.2}", footprint.factor),
-                    "shrinking: {why}"
-                );
-                self.shrink(layout, cache_memory, keep, !by_gpu).await;
+                if self.waiting.is_none() {
+                    info!(
+                        own_mb = own >> 20,
+                        target_mb = target >> 20,
+                        free_mb = free >> 20,
+                        factor = format!("{:.2}", footprint.factor),
+                        "shrinking: {why}"
+                    );
+                }
+                put_off = !self
+                    .shrink(layout, cache_memory, keep, !by_gpu, urgent)
+                    .await;
             }
+            // Chosen with memory still taken by a load given up: asked again.
+            Change::Grow(_) if !self.abandoned.is_empty() => put_off = true,
+            Change::Grow(_) if self.must_wait(layout, "growing") => put_off = true,
             Change::Grow(want) => self.grow(layout.clone(), want, now).await,
+        }
+        // What the memory called for is asked again at the next sample, if it is still off
+        // target; until then the GPU's room is the one its layers were placed by.
+        if put_off {
+            self.hysteresis.again(now, ram);
+            if let (Some(gpu), Some(room)) = (&mut self.gpu, gpu_room) {
+                gpu.hysteresis.again(now, on_gpu);
+                gpu.room = room;
+            }
         }
         // Last: it overrides the `None` that `Change::Hold` and `cancel_grow` set. (The
         // early returns above lose nothing: a postponed grow comes with a shrink, and the
@@ -1680,13 +2020,137 @@ impl Adjuster {
         if on_gpu == Adjust::Hold && !due {
             return;
         }
-        gpu.room = gpu.room_of(read, held);
+        let room = gpu.room_of(read, held);
+        // Only a shrink takes layers off the GPU: otherwise the room never falls below
+        // what runs there.
+        gpu.room = if matches!(on_gpu, Adjust::Shrink(_)) {
+            room
+        } else {
+            room.max(held.min(gpu.room))
+        };
         let room = gpu.room;
         let too_big =
             (self.growing.as_ref()).is_some_and(|g| g.placement.gpu_bytes(layout, &g.want) > room);
         if matches!(on_gpu, Adjust::Shrink(_)) && too_big {
             self.cancel_grow(false);
         }
+    }
+
+    /// Under the GPU's valve with `read` there: gives back first what is reserved and
+    /// unused, then the caches of the conversations with no turn in progress, and
+    /// answers whether that was enough to keep every layer where it is.
+    async fn spares_the_layers(&mut self, read: (u64, u64)) -> bool {
+        let Some(gpu) = &mut self.gpu else {
+            return false;
+        };
+        if !gpu.hysteresis.under_valve() {
+            return false;
+        }
+        if gpu.release_clears_valve() {
+            info!("GPU memory given back: no layer moves");
+            return true;
+        }
+        // What is being computed is not free yet: the worker gives it back once
+        // that call ends, a turn in progress or not.
+        let (done, released) = oneshot::channel();
+        if self.jobs.send(Job::Release(done)).is_ok() {
+            let _ = tokio::time::timeout(memory::VALVE_WAIT, released).await;
+        }
+        if (self.gpu.as_mut()).is_some_and(GpuMemory::release_clears_valve) {
+            info!("GPU memory given back after the call in progress: no layer moves");
+            return true;
+        }
+        let Some(caches) = self.caches().await else {
+            return false;
+        };
+        // Not worth losing them if the layers go all the same.
+        let short = |gpu: &GpuMemory| gpu.hysteresis.short(read.0 + caches.gpu_droppable);
+        if caches.gpu_droppable == 0 || self.gpu.as_ref().is_none_or(short) {
+            return false;
+        }
+        // Those used lately only if the others were not enough.
+        for idle in [memory::RECENT_CACHE, Duration::ZERO] {
+            let _ = self.jobs.send(Job::DropIdle(idle));
+            // Answered once they are gone.
+            if self.caches().await.is_none() {
+                return false;
+            }
+            if (self.gpu.as_mut()).is_some_and(GpuMemory::release_clears_valve) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the room the GPU would have with `read` there would be of use
+    /// (`GpuMemory::gains`), its caches as they stand now.
+    async fn gpu_would_gain(&mut self, layout: &Layout, read: (u64, u64)) -> bool {
+        let Some(caches) = self.caches().await else {
+            return false;
+        };
+        let held = self.gpu_held();
+        let Some(gpu) = &mut self.gpu else {
+            return false;
+        };
+        gpu.caches = caches.gpu_held;
+        let room = gpu.room_of(read, held);
+        gpu.gains(layout, &self.mine, &self.placement, room)
+    }
+
+    /// Whether `to` puts more on the GPU than what runs there now.
+    fn moves_up(&self, layout: &Layout, to: &Placement) -> bool {
+        to.goes_up_from(&self.placement, layout, &self.mine)
+    }
+
+    /// Reads the GPU's room anew: layers move up by what is free now, not by what was
+    /// when the room last moved. Unreadable, nothing more than what runs there fits.
+    async fn refresh_room(&mut self) {
+        let caches = self.caches().await;
+        if let (Some(caches), Some(gpu)) = (&caches, &mut self.gpu) {
+            gpu.caches = caches.gpu_held;
+        }
+        let read = caches.and_then(|_| self.read_gpu());
+        let held = self.gpu_held();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.room = match read {
+                Some(read) => gpu.room_of(read, held).max(held.min(gpu.room)),
+                None => gpu.room.min(held),
+            };
+        }
+    }
+
+    /// Whether moving layers from where they run to `to` waits. Only a move to the GPU
+    /// does: it drops every cache for speed alone, so it has to gain two layers or
+    /// put the whole trunk there, with no conversation used lately (less lately for a
+    /// big gain) or after waiting `max_move_wait`, with no turn in progress.
+    async fn not_worth_moving(&mut self, layout: &Layout, to: &Placement) -> bool {
+        let from = &self.placement;
+        // A layer with its experts counts twice.
+        let layers = |p: &Placement| p.gpu_layers() + p.gpu.len() as u32;
+        let gain = layers(to).saturating_sub(layers(from));
+        let completes = to.cpu.is_empty() && !from.cpu.is_empty();
+        let trunk = to.gpu_layers() + to.cpu.len() as u32;
+        if !self.moves_up(layout, to) {
+            self.move_pending = None;
+            return false;
+        }
+        if !completes && gain < 2 {
+            self.move_pending = None;
+            return true;
+        }
+        let since = *self.move_pending.get_or_insert_with(Instant::now);
+        let Some(caches) = self.caches().await else {
+            return true;
+        };
+        if since.elapsed() >= self.timing.max_move_wait {
+            return caches.in_turn > 0;
+        }
+        let idle = if gain * 4 >= trunk {
+            self.timing.idle_before_big_move
+        } else {
+            self.timing.idle_before_move
+        };
+        (caches.last_used).is_some_and(|at| at.elapsed() < idle)
     }
 
     /// The piece bytes of what it holds that run on the GPU.
@@ -1748,11 +2212,26 @@ impl Adjuster {
     /// Moves layers between the GPU and the RAM if the GPU's room no longer matches
     /// where they run: it grew, or it shrank and the RAM takes what leaves it. Not
     /// while a grow is under way: what that loads is placed by the room it started
-    /// with, and moved at a later sample if need be.
-    async fn follow_placement(&mut self, layout: &Arc<Layout>) {
-        let placement = self.placement_of(layout, &self.mine);
+    /// with, and moved at a later sample if need be. Nor while it answers, unless `urgent`:
+    /// `false` if they were left for later.
+    async fn follow_placement(&mut self, layout: &Arc<Layout>, urgent: bool) -> bool {
+        let mut placement = self.placement_of(layout, &self.mine);
+        if !urgent && self.moves_up(layout, &placement) {
+            self.refresh_room().await;
+            placement = self.placement_of(layout, &self.mine);
+        }
+        if placement == self.placement {
+            self.move_pending = None;
+        }
         if self.growing.is_some() || placement == self.placement {
-            return;
+            return true;
+        }
+        // Looked at again at every sample that holds still.
+        if !urgent && self.not_worth_moving(layout, &placement).await {
+            return true;
+        }
+        if !urgent && self.must_wait(layout, "moving layers") {
+            return false;
         }
         info!(
             before = ?(
@@ -1764,6 +2243,7 @@ impl Adjuster {
             "moving layers"
         );
         self.rebuild(layout, self.mine.clone()).await;
+        true
     }
 
     /// A turn the GPU has no room for (issue #196): moves the fewest last layers to
@@ -1784,6 +2264,9 @@ impl Adjuster {
     /// Moves the layers `relief` says, if any, and publishes the memory left for
     /// caches, so that the work loop sees it before it runs the turn again.
     async fn make_room_for(&mut self, need: &CacheNeed) -> Result<(), NoRelief> {
+        if self.moving.is_some() {
+            return Err(NoRelief::Busy);
+        }
         let layout = self.layout.clone().ok_or(NoRelief::Busy)?;
         let layers = self.relief(&layout, need, Instant::now()).await?;
         // None to move: it fits the memory published below (the one set now may be
@@ -1839,6 +2322,11 @@ impl Adjuster {
             return Err(NoRelief::Busy);
         };
         let gpu_footprint = gpu.footprint;
+        // What only waits to be served gives way to the turn.
+        if self.growing.as_ref().is_some_and(|g| g.loaded.is_some()) {
+            self.stop_growing(now);
+            self.claim();
+        }
         if self.growing.is_some() {
             return Err(NoRelief::Busy);
         }
@@ -1922,14 +2410,22 @@ impl Adjuster {
         if !lent || self.growing.is_some() || self.lent_at.elapsed() < self.timing.retry {
             return;
         }
-        if self.caches().await.is_none_or(|c| c.conversations > 0) {
+        // Not waiting for every conversation to go for ever.
+        let overdue = self.lent_at.elapsed() >= self.timing.max_move_wait;
+        let keep = |c: CacheStatus| c.conversations > 0 && !(overdue && c.in_turn == 0);
+        if self.caches().await.is_none_or(keep) {
+            return;
+        }
+        // A question that has not reached the layers yet has no conversation here, but will.
+        if self.must_wait(layout, "giving the lent layers back to the GPU") {
             return;
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.layer_cap = None;
         }
-        info!("no conversation left: the lent layers go back to the GPU");
-        self.follow_placement(layout).await;
+        info!("the lent layers go back to the GPU");
+        self.refresh_room().await;
+        self.follow_placement(layout, true).await;
     }
 
     /// Free RAM and own memory, or `None` (said once until they come back).
@@ -2088,20 +2584,29 @@ impl Adjuster {
         let offer = self.offered();
         self.announced_offer.store(offer, Ordering::Relaxed);
         self.announced_ram.store(self.ram, Ordering::Relaxed);
+        // Read once, so that `would` cannot disagree with `accepts`.
+        let (all, accepts) = self.rungs();
+        self.announced_all.store(all, Ordering::Relaxed);
+        self.announced_accepts.store(accepts, Ordering::Relaxed);
+        // With nothing downloaded or allowed yet it says what a node that serves
+        // nothing says.
+        if self.climb.is_some() && all == 0 {
+            return None;
+        }
+        // What a yes would add to it.
+        let would = if all == accepts { 0 } else { all };
         // Listening, it offers its memory under no model: it votes for none yet,
         // least of all the one it started with.
-        let accepts = self.accepted();
-        self.announced_accepts.store(accepts, Ordering::Relaxed);
-        // What a yes would add to it.
-        let all = self.climb.as_ref().map_or(0, |c| c.ladder.accepts);
-        let would = if all == accepts { 0 } else { all };
         let model = if self.listening() {
             String::new()
         } else {
             holdings.model
         };
+        let vision = self.reads_images(&model);
+        self.announced_vision.store(vision, Ordering::Relaxed);
         let holdings = Holdings {
             model,
+            vision,
             layer_micros: self.layer_micros,
             offer,
             ram: self.ram,
@@ -2112,9 +2617,20 @@ impl Adjuster {
         holds_any(&holdings).then_some(holdings)
     }
 
-    /// The rungs it accepts now; 0 without a ladder.
-    fn accepted(&self) -> u8 {
-        self.climb.as_ref().map_or(0, |c| c.ladder.accepted())
+    /// The rungs of its ladder it may download or has, and those of them it accepts
+    /// now; 0 without a ladder.
+    fn rungs(&self) -> (u8, u8) {
+        self.climb.as_ref().map_or((0, 0), |c| {
+            let all = c.ladder.accepts.load(Ordering::Relaxed);
+            (all, c.ladder.below_ceiling(all))
+        })
+    }
+
+    /// Whether it says it reads images, serving `model` (none while it listens).
+    fn reads_images(&self, model: &str) -> bool {
+        let downloads = Downloads::allowed(self.served.download);
+        crate::coordinate::model_named(model)
+            .is_some_and(|model| image_encoder::available(model, downloads))
     }
 
     /// What the node sees of the network now, and the reserve it weighs against it:
@@ -2220,7 +2736,15 @@ impl Adjuster {
         let offer = self.offered();
         if offer == self.announced_offer.load(Ordering::Relaxed)
             && self.ram == self.announced_ram.load(Ordering::Relaxed)
-            && self.accepted() == self.announced_accepts.load(Ordering::Relaxed)
+            && self.rungs()
+                == (
+                    self.announced_all.load(Ordering::Relaxed),
+                    self.announced_accepts.load(Ordering::Relaxed),
+                )
+            // What reads images may have stopped working, or work again.
+            && (self.listening()
+                || self.reads_images(&self.mine.model)
+                    == self.announced_vision.load(Ordering::Relaxed))
         {
             return;
         }
@@ -2244,44 +2768,54 @@ impl Adjuster {
             return true;
         };
         let now = Instant::now();
+        // Chosen for a copy of this PC that turned out to be another file, it may be
+        // above the ceiling now: choose again.
+        if (climb.choice.current()).is_some_and(|rung| climb.ladder.below_ceiling(1 << rung) == 0) {
+            climb.choice.forget();
+        }
         let (ladder, accepts) = (&climb.ladder.ladder, climb.ladder.accepted());
         let before = climb.choice.current();
+        let serving = ladder.rung_of(&self.served.manifest.model);
         let mut offers = lock(&self.peers).offers(ladder);
         let me = peer_key(&self.node.peer_id());
-        offers.push(Offer {
-            rung: before,
-            bytes: offer_bytes(self.offer),
-            key: me,
-            accepts,
-            ram: offer_bytes(self.ram),
-        });
-        let split = ladder.split(&offers);
-        let in_fast = split.fast_keys.contains(&me);
-        let seen: Vec<Offer> = offers
-            .iter()
-            .copied()
-            .filter(|offer| split.fast_keys.contains(&offer.key) == in_fast)
-            .collect();
-        let mask = match split.fast {
-            Some(rung) if in_fast => 1 << rung,
-            _ => ALL_RUNGS,
-        };
+        // With no rung to serve yet, its memory is not there to be counted on.
+        if accepts != 0 {
+            offers.push(Offer {
+                // Waiting to change, it still serves (and announces) the old one,
+                // and every node must decide on the same offers.
+                rung: if self.moving.is_some() {
+                    serving
+                } else {
+                    before
+                },
+                bytes: offer_bytes(self.offer),
+                key: me,
+                accepts,
+                ram: offer_bytes(self.ram),
+            });
+        }
+        let (seen, mask) = ladder.group_of(&offers, me);
         let Some(rung) = climb.choice.step_within(ladder, &seen, mask & accepts, now) else {
+            // A choice forgotten while it waited to change may leave no rung: it goes
+            // on with the model it serves, open to questions again.
+            if self.moving.take().is_some() {
+                let drain = lock(&self.peers).drain();
+                drain.open_after_switch();
+                lock(&self.peers).publish_startup();
+            }
             return false;
         };
         let pending = climb.choice.pending(now);
         lock(&self.peers).set_network(render_network(ladder, rung, &offers, pending));
-        if before == Some(rung) {
-            return true;
-        }
         // The first choice is free and becomes the ceiling, before it is announced.
         if before.is_none()
             && let Some(ceiling) = &climb.ladder.ceiling
         {
-            ceiling.fetch_min(rung, Ordering::Relaxed);
+            ceiling.choose(rung);
         }
         let name = |i: usize| ladder.rungs[i].name.clone();
         match before {
+            Some(old) if old == rung => {}
             None => info!("the network serves {}: serving it", name(rung)),
             Some(old) if rung < old => info!(
                 "the network can afford {} now: switching from {}",
@@ -2289,14 +2823,86 @@ impl Adjuster {
                 name(old)
             ),
             Some(old) => info!(
-                "the network no longer affords {}: switching to {}",
-                name(old),
-                name(rung)
+                "{}",
+                moved_down(ladder, &ladder.split(&offers), me, old, rung)
             ),
         }
+        // Against what is served, not the last choice: a change that waits was
+        // chosen on an earlier step.
+        let current = climb.ladder.current.clone();
         let served = climb.ladder.models[rung].clone();
+        let drain = lock(&self.peers).drain();
+        if before.is_some() && serving == Some(rung) {
+            current.store(rung, Ordering::Relaxed);
+            if self.moving.take().is_some() {
+                drain.open_after_switch();
+                lock(&self.peers).publish_startup();
+            }
+            return true;
+        }
+        let waiting = self.moving;
+        if waiting.is_none() {
+            // Closed before looking, as `Drain::question` expects.
+            drain.close_to_switch();
+            lock(&self.peers).publish_startup();
+        }
+        // A first choice, or a node that serves no layer, has no answer to protect.
+        let serves = before.is_some() && !self.mine.tramos.is_empty();
+        if serves && drain.busy() && waiting.is_none_or(|until| now < until) {
+            if waiting.is_none() {
+                self.moving = Some(now + self.timing.drain_patience);
+                self.stop_taking(now);
+            }
+            return true;
+        }
+        current.store(rung, Ordering::Relaxed);
         self.switch(served, now).await;
+        self.moving = None;
+        drain.open_after_switch();
+        // Kept while closed; they were of the model just left.
+        if !drain.closed() {
+            drain.forget_turns();
+        }
+        lock(&self.peers).publish_startup();
         true
+    }
+
+    /// Stops what it was taking, about to change rung. The pieces stored stay, and
+    /// if it does not change after all it chooses again.
+    fn stop_taking(&mut self, now: Instant) {
+        if let Some(taking) = self.taking_disk.take() {
+            taking.cancel.store(true, Ordering::Relaxed);
+        }
+        self.stop_growing(now);
+        self.claim();
+    }
+
+    /// Cancels `growing`, taken out of the node: its task, if it still runs, is
+    /// waited for before another grow starts; what it had loaded is freed now.
+    fn abandon(&mut self, growing: &mut Growing) {
+        growing.cancel.store(true, Ordering::Relaxed);
+        if growing.loaded.take().is_some() {
+            self.release_memory();
+        } else {
+            self.abandoned.push(growing.cancel.clone());
+        }
+    }
+
+    /// Gives back what the meters reserved and do not use.
+    fn release_memory(&self) {
+        self.meter.release();
+        if let Some(gpu) = &self.gpu {
+            gpu.release();
+        }
+    }
+
+    /// Gives up the grow under way, if any: it is due again.
+    fn stop_growing(&mut self, now: Instant) {
+        if let Some(mut growing) = self.growing.take() {
+            self.abandon(&mut growing);
+            self.grow_due = Some(now);
+            self.tell(Step::Cancelled(growing.want));
+        }
     }
 
     /// Serves the model of `served` from now on, holding nothing of it yet (red
@@ -2305,8 +2911,8 @@ impl Adjuster {
     /// pieces stay in their store. From here it takes pieces as at its start.
     async fn switch(&mut self, served: Served, now: Instant) {
         let old_store = self.served.store.clone();
-        if let Some(growing) = self.growing.take() {
-            growing.cancel.store(true, Ordering::Relaxed);
+        if let Some(mut growing) = self.growing.take() {
+            self.abandon(&mut growing);
         }
         if let Some(taking) = self.taking_disk.take() {
             taking.cancel.store(true, Ordering::Relaxed);
@@ -2325,10 +2931,12 @@ impl Adjuster {
         self.served = served;
         self.layout = None;
         self.placement = Placement::default();
+        self.coordinator_room = 0;
         if let Some(gpu) = &mut self.gpu {
             gpu.layer_cap = None;
         }
         self.headers_due = now;
+        self.yields = 0;
         // Another model takes another factor, from the same baseline.
         self.footprint = None;
         self.grow_due = Some(now);
@@ -2395,31 +3003,38 @@ impl Adjuster {
     }
 
     /// Gives up the grow under way if a node that goes first is after the same pieces
-    /// and, knowing that, this node would now choose otherwise. If it would choose
-    /// the same (it is doubling what the other holds, say), it goes on.
+    /// and, knowing that, another choice of this node is clearly worth more to the
+    /// network (`choose::worth_giving_up`). Otherwise it goes on (it is doubling what the other holds, say).
     async fn give_way(&mut self, layout: &Arc<Layout>) {
+        if self.yields >= MAX_YIELDS {
+            return;
+        }
         let Some(peer) = self.outranked(layout) else {
             return;
         };
         let now = Instant::now();
-        let again = self.would_take(layout, now).await;
+        let Some((again, covered)) = self.would_take(layout, now).await else {
+            return;
+        };
         let Some(growing) = &mut self.growing else {
             return;
         };
-        let same = again.is_some_and(|want| {
-            choose::pieces(layout, &want) == choose::pieces(layout, &growing.want)
-        });
-        if same {
+        if choose::worth_giving_up(layout, &covered, &growing.want, &again) {
+            self.yield_to(peer, now);
+        } else {
             // Not asked again about what the others have said up to now.
             growing.since = now;
-        } else {
-            self.yield_to(peer, now);
         }
     }
 
-    /// What this node would choose to hold if it chose now, or `None` if it cannot
-    /// tell (no readings) or would take nothing more.
-    async fn would_take(&mut self, layout: &Arc<Layout>, now: Instant) -> Option<Holdings> {
+    /// What this node would choose to hold if it chose now (what it holds, if nothing
+    /// more) and what it would count as covered, or `None` if it cannot tell (no
+    /// readings).
+    async fn would_take(
+        &mut self,
+        layout: &Arc<Layout>,
+        now: Instant,
+    ) -> Option<(Holdings, Coverage)> {
         let (free, own) = self.readings()?;
         let footprint = self.footprint?;
         let caches = self.caches().await?;
@@ -2444,19 +3059,23 @@ impl Adjuster {
                 gpu: self.gpu_room(layout),
             },
         );
-        match change {
-            Change::Grow(want) => Some(want),
-            Change::Hold | Change::Shrink(_) => None,
-        }
+        let again = match change {
+            Change::Grow(want) => want,
+            Change::Hold | Change::Shrink(_) => self.mine.clone(),
+        };
+        let covered = choose::Seen::new(&seen.coverage, &seen.taking, &seen.network.rivals)
+            .covered(layout, self.node.peer_id());
+        Some((again, covered))
     }
 
     /// Stops the grow under way because `peer` is taking the same pieces, and chooses
     /// again at once: what `peer` announced now counts as covered.
     fn yield_to(&mut self, peer: PeerId, now: Instant) {
-        let Some(growing) = self.growing.take() else {
+        let Some(mut growing) = self.growing.take() else {
             return;
         };
-        growing.cancel.store(true, Ordering::Relaxed);
+        self.abandon(&mut growing);
+        self.yields += 1;
         info!(
             %peer,
             "another node holds or is taking the same pieces and goes first: \
@@ -2481,10 +3100,10 @@ impl Adjuster {
     /// doubt. Returns whether it was loading: those bytes are on their way out, and
     /// trimming caches or pieces for them now would free what will go by itself.
     fn cancel_grow(&mut self, ram: bool) -> bool {
-        let Some(growing) = self.growing.take() else {
+        let Some(mut growing) = self.growing.take() else {
             return false;
         };
-        growing.cancel.store(true, Ordering::Relaxed);
+        self.abandon(&mut growing);
         self.claim();
         // The hysteresis asks again once memory allows.
         self.grow_due = None;
@@ -2506,14 +3125,22 @@ impl Adjuster {
     }
 
     /// Shrinks to `keep` with `cache_memory` for caches (`shrink_cache_memory`):
-    /// the caches first, then the pieces. `ram`: the RAM is short (else the GPU).
-    async fn shrink(&mut self, layout: &Arc<Layout>, cache_memory: u64, keep: Holdings, ram: bool) {
+    /// the caches first, then the pieces. `ram`: the RAM is short (else the GPU). Unless
+    /// `urgent`, the pieces stay while it answers: `false` if they were left for later.
+    async fn shrink(
+        &mut self,
+        layout: &Arc<Layout>,
+        cache_memory: u64,
+        keep: Holdings,
+        ram: bool,
+        urgent: bool,
+    ) -> bool {
         if self.cancel_grow(ram) {
             // Memory was short because a load was under way, not because what the
             // node serves no longer fits. The load's bytes go when it finishes;
             // dropping sessions now would leave cache_memory at zero while the RAM
             // is still inflated. `publish` already set an untrimmed memory.
-            return;
+            return true;
         }
         // The caches are trimmed to it in the order of the admission policy, which
         // spares turns in progress.
@@ -2521,8 +3148,13 @@ impl Adjuster {
             .jobs
             .send(Job::SetCacheMemory(CacheMemory::Bytes(cache_memory)));
         let same = choose::pieces(layout, &keep) == choose::pieces(layout, &self.mine);
-        if same && self.placement_of(layout, &keep) == self.placement {
-            return;
+        // Trimming caches moves no layer up: that waits its turn (`follow_placement`).
+        let to = self.placement_of(layout, &keep);
+        if same && (to == self.placement || self.moves_up(layout, &to)) {
+            return true;
+        }
+        if !urgent && self.must_wait(layout, "shrinking") {
+            return false;
         }
         // What it runs from disk stays.
         let keep = Holdings {
@@ -2540,6 +3172,7 @@ impl Adjuster {
             );
         }
         self.rebuild(layout, keep).await;
+        true
     }
 
     /// Serves `keep` (what it holds, or less of it), its trunk where the GPU's room
@@ -2552,6 +3185,9 @@ impl Adjuster {
         let less = choose::pieces(layout, &keep) != choose::pieces(layout, &self.mine);
         if less {
             self.announce(&keep);
+        }
+        if self.moves_up(layout, &self.placement_of(layout, &keep)) {
+            self.refresh_room().await;
         }
         let placement = self.placement_of(layout, &keep);
         // Layers that move to another device are new there: warmed up, and the node's
@@ -2604,6 +3240,16 @@ impl Adjuster {
         }
     }
 
+    /// The ceiling of a node that asks before moving up, and the rung of the model
+    /// it serves.
+    fn ceiling_of_served(&self) -> Option<(Arc<Ceiling>, usize)> {
+        let ladder = &self.climb.as_ref()?.ladder;
+        let ceiling = ladder.ceiling.clone()?;
+        let rung = (ladder.models.iter())
+            .position(|model| std::ptr::eq(model.manifest, self.served.manifest))?;
+        Some((ceiling, rung))
+    }
+
     async fn grow(&mut self, layout: Arc<Layout>, want: Holdings, since: Instant) {
         let placement = self.placement_of(&layout, &want);
         info!(
@@ -2614,6 +3260,9 @@ impl Adjuster {
             describe(Some(&self.mine)),
             describe(Some(&want))
         );
+        if let Some(gpu) = &self.gpu {
+            gpu.say_placed(placement.gpu_bytes(&layout, &want));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let loading = Arc::new(AtomicBool::new(false));
         self.growing = Some(Growing {
@@ -2622,43 +3271,70 @@ impl Adjuster {
             since,
             cancel: cancel.clone(),
             loading: loading.clone(),
+            loaded: None,
         });
         // Said before a byte is fetched: a node that chooses meanwhile takes other pieces.
         self.claim();
         // Room on disk first: the pieces of other models go before these land.
-        self.evict(choose::pieces(&layout, &want)).await;
+        let download = Download::new(self.served.download, self.ceiling_of_served());
+        if download.room {
+            self.evict(choose::pieces(&layout, &want)).await;
+        }
         let (served, shared, done) = (self.served.clone(), self.shared.clone(), self.grown.clone());
         let peers = self.peer_pieces();
         let gpu = self.gpu_device();
         let table = self.peers.clone();
+        let task = tokio::spawn(load(
+            (served, download),
+            layout,
+            (want.clone(), placement, gpu),
+            (shared, table),
+            cancel.clone(),
+            loading,
+            peers,
+        ));
         tokio::spawn(async move {
-            let loaded = load(
-                served,
-                layout,
-                (want.clone(), placement, gpu),
-                (shared, table),
-                cancel.clone(),
-                loading,
-                peers,
-            )
-            .await;
+            // A load that panics reports too: the node may be waiting for it.
+            let loaded = task.await.map_err(anyhow::Error::from).and_then(|l| l);
             let _ = done.send((cancel, want, loaded));
         });
     }
 
     async fn grown(&mut self, (cancel, want, loaded): Grown) {
+        // A last look before serving it: a node that goes first may have said so
+        // since the last sample.
+        if !cancel.load(Ordering::Relaxed)
+            && let Some(layout) = self.layout.clone()
+        {
+            self.give_way(&layout).await;
+        }
+        // One cancelled is dropped, and the memory it took given back: only then may
+        // another start.
+        if cancel.load(Ordering::Relaxed) {
+            drop(loaded);
+            self.abandoned.retain(|c| !Arc::ptr_eq(c, &cancel));
+            self.release_memory();
+            return;
+        }
         // A grow starts once the layout is known.
         let Some(layout) = self.layout.clone() else {
             return;
         };
-        // A last look before serving it: a node that goes first may have said so
-        // since the last sample.
-        self.give_way(&layout).await;
-        // Only the result of the grow under way counts; one cancelled is dropped.
-        let ours = self
-            .growing
-            .take_if(|g| Arc::ptr_eq(&g.cancel, &cancel) && !cancel.load(Ordering::Relaxed));
-        let Some(ours) = ours else {
+        // Only the result of the grow under way counts.
+        let ours = |g: &Growing| Arc::ptr_eq(&g.cancel, &cancel);
+        if !self.growing.as_ref().is_some_and(ours) {
+            return;
+        }
+        // Kept until then, so it can still be given up as if it were loading.
+        if loaded.is_ok() && self.must_wait(&layout, "serving what it loaded") {
+            // Meanwhile it serves what it held.
+            lock(&self.peers).set_startup(Startup::Ready);
+            if let Some(growing) = &mut self.growing {
+                growing.loaded = loaded.ok();
+            }
+            return;
+        }
+        let Some(ours) = self.growing.take() else {
             return;
         };
         // What it runs from disk stays, but for layers the trunk now holds in RAM.
@@ -2701,6 +3377,7 @@ impl Adjuster {
                 lock(&self.peers).set_startup(Startup::Ready);
                 self.mine = want;
                 self.grow_due = None;
+                self.yields = 0;
                 self.evict(BTreeSet::new()).await;
                 self.measure().await;
             }
@@ -2791,7 +3468,8 @@ impl Adjuster {
         if !self.disk_ok {
             return; // Incapacity is announced once, and lasts for this run.
         }
-        let (growing, cooling) = (self.growing.is_some(), now < self.disk_from);
+        let growing = self.growing.is_some() || !self.abandoned.is_empty();
+        let cooling = now < self.disk_from;
         if (growing || cooling) && self.on_disk().next().is_none() {
             return; // Nothing to take yet, nor to let go.
         }
@@ -2954,9 +3632,11 @@ impl Adjuster {
         let pieces: BTreeSet<PieceId> = (disk.iter())
             .flat_map(|layers| layer_pieces(&layout, layers))
             .collect();
-        self.evict(pieces.clone()).await;
+        let download = Download::new(self.served.download, self.ceiling_of_served());
+        if download.room {
+            self.evict(pieces.clone()).await;
+        }
         let (store, done) = (self.served.store.clone(), self.disk_fetched.clone());
-        let download = self.served.download;
         let fetching = self.disk_fetching.clone();
         let peers = self.peer_pieces();
         let why = Why::new(
@@ -2965,7 +3645,8 @@ impl Adjuster {
         );
         tokio::task::spawn_blocking(move || {
             let _alone = lock(&fetching);
-            let fetched = fetch_missing(&store, &pieces, &cancel, download, peers, &why);
+            let fetched =
+                fetch_missing_telling(&store, &pieces, &cancel, &download, peers, &why, |_| {});
             let _ = done.send((cancel, disk, fetched));
         });
     }
@@ -3106,6 +3787,12 @@ impl Adjuster {
     }
 }
 
+/// Whether `change`, a shrink that a grow (`adjust`) came to, would let go of pieces with
+/// the node's memory, `own`, within its target.
+fn fits_as_it_is(adjust: Adjust, change: &Change, own: u64) -> bool {
+    matches!((adjust, change), (Adjust::Grow(target), Change::Shrink(_)) if own <= target)
+}
+
 /// What the node sees of the network at one sample, and its reserve.
 struct Sampled {
     network: Network,
@@ -3171,6 +3858,26 @@ fn holds_any(h: &Holdings) -> bool {
         || h.ram > 0
 }
 
+/// What the log says of the node of `me` moving from rung `old` down to `new`:
+/// with the network split it may move while others keep `old`, or a better one.
+fn moved_down(ladder: &Ladder, split: &Split, me: u64, old: usize, new: usize) -> String {
+    let name = |i: usize| &ladder.rungs[i].name;
+    let kept = split.capable.filter(|&capable| capable <= old);
+    match kept.filter(|_| split.fast_keys.contains(&me)) {
+        Some(kept) => format!(
+            "other computers serve {} apart: switching from {} to {}",
+            name(kept),
+            name(old),
+            name(new)
+        ),
+        None => format!(
+            "the network no longer affords {}: switching to {}",
+            name(old),
+            name(new)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -3200,6 +3907,7 @@ mod tests {
         Dial, TINY, Worker, bank, hear, hidden, moe_path, published, publishes, request_for, stage,
         tiny_file, tiny_file_of, tiny_worker, tramo,
     };
+    use crate::review::Review;
     use crate::testserver::{Mode, Server};
 
     // ---- Adjusting to memory ----
@@ -4303,6 +5011,10 @@ mod tests {
             retry: Duration::from_millis(300),
             disk_after: DISK_AFTER,
             ladder: quick_waits(),
+            drain_patience: DRAIN_PATIENCE,
+            idle_before_move: memory::IDLE_BEFORE_MOVE,
+            idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
+            max_move_wait: memory::MAX_MOVE_WAIT,
         }
     }
 
@@ -4466,19 +5178,28 @@ mod tests {
         open: std::sync::Mutex<bool>,
         opened: std::sync::Condvar,
         reached: AtomicBool,
+        let_by: AtomicUsize,
     }
 
     impl Gate {
         fn pass(&self) {
             self.reached.store(true, Ordering::Relaxed);
             let mut open = self.open.lock().unwrap();
-            while !*open {
+            let before = self.let_by.load(Ordering::Relaxed);
+            while !*open && self.let_by.load(Ordering::Relaxed) == before {
                 open = self.opened.wait(open).unwrap();
             }
         }
 
         fn open(&self) {
             *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Those waiting at it go on; it stays closed for the others.
+        fn let_waiting_go(&self) {
+            let _open = self.open.lock().unwrap();
+            self.let_by.fetch_add(1, Ordering::Relaxed);
             self.opened.notify_all();
         }
 
@@ -4719,6 +5440,177 @@ mod tests {
         ((1000 + pieces * 5 / 2) as f64 / memory::SHARE) as u64 + 2 - 1000
     }
 
+    /// A node with every layer of the tiny model, on `timing`, and a question under way.
+    async fn answering_with_it_all(
+        dir: &tempfile::TempDir,
+        manifest: &'static Manifest,
+        timing: Timing,
+    ) -> (DiskNode, crate::drain::Question) {
+        let mut n = DiskNode::start_with(dir, manifest, 1 << 30, timing, None, &[], None).await;
+        let Step::Swapped(held) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(
+            choose::pieces(&tiny_layout(), &held),
+            choose::pieces(&tiny_layout(), &whole(&tiny_layout()))
+        );
+        assert_eq!(n.next().await, Step::Announced(held));
+        // The table of these nodes does not count them.
+        n.hears(whole(&tiny_layout()));
+        let question = n.drain().question().expect("open");
+        (n, question)
+    }
+
+    /// A node with one layer of the tiny model, on `timing`.
+    async fn with_a_layer(
+        dir: &tempfile::TempDir,
+        manifest: &'static Manifest,
+        timing: Timing,
+    ) -> DiskNode {
+        let free = free_for(choose::layer_bytes(&tiny_layout(), 0..1));
+        let mut n = DiskNode::start_with(dir, manifest, free, timing, None, &[], None).await;
+        let Step::Swapped(held) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(held));
+        n
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_does_not_grow_while_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let mut n = with_a_layer(&dir, manifest, quick()).await;
+        n.hears(whole(&tiny_layout()));
+        let question = n.drain().question().expect("open");
+        n.dial.free.store(1 << 30, Ordering::Relaxed);
+        n.changes_nothing().await;
+        assert!(!n.drain().closed(), "it goes on taking turns");
+        drop(question);
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+    }
+
+    /// Nobody can be answered by a model the network lacks layers of: the question under
+    /// way waits for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_grows_for_a_question_that_waits_for_the_layers_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let mut n = with_a_layer(&dir, manifest, quick()).await;
+        let _question = n.drain().question().expect("open");
+        n.dial.free.store(1 << 30, Ordering::Relaxed);
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+    }
+
+    /// An answer that began while it loaded more is waited for too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_node_loaded_waits_for_the_answer_to_be_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let gate = Arc::new(Gated {
+            store,
+            gate: Arc::default(),
+        });
+        let _opens = OpensOnDrop(gate.gate.clone());
+        gate.gate.open();
+        let free = free_for(choose::layer_bytes(&tiny_layout(), 0..1));
+        let mut n = DiskNode::start(&dir, manifest, free, DISK_AFTER, Some(gate.clone())).await;
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+        assert!(matches!(n.next().await, Step::Announced(_)));
+        n.hears(whole(&tiny_layout()));
+        gate.gate.close();
+        n.dial.free.store(1 << 30, Ordering::Relaxed);
+        timeout(Duration::from_secs(20), async {
+            while !gate.gate.reached.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it loads");
+        let question = n.drain().question().expect("open");
+        gate.gate.open();
+        n.changes_nothing().await;
+        drop(question);
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_does_not_shrink_while_it_answers_without_real_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let (mut n, question) = answering_with_it_all(&dir, manifest, quick()).await;
+        n.runs_short();
+        n.changes_nothing().await;
+        drop(question);
+        assert!(matches!(n.next().await, Step::Announced(_)));
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_postponed_change_is_decided_again_with_fresh_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let (mut n, question) = answering_with_it_all(&dir, manifest, quick()).await;
+        n.runs_short();
+        n.changes_nothing().await;
+        n.dial.free.store(1 << 30, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(question);
+        n.changes_nothing().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_memory_valve_shrinks_at_once_even_while_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        // Waits no test outlasts: only the valve (no free memory at all) acts.
+        let hour = Duration::from_secs(3600);
+        let timing = Timing {
+            hysteresis: Hysteresis::with_waits(hour, hour, 1),
+            ..quick()
+        };
+        let (mut n, _question) = answering_with_it_all(&dir, manifest, timing).await;
+        n.runs_short();
+        assert!(matches!(n.next().await, Step::Announced(_)));
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn back_to_back_answers_do_not_postpone_a_change_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let patience = Duration::from_secs(1);
+        let timing = Timing {
+            drain_patience: patience,
+            ..quick()
+        };
+        let (mut n, _question) = answering_with_it_all(&dir, manifest, timing).await;
+        let drain = n.drain();
+        n.runs_short();
+        until_closed(&drain, true).await;
+        assert!(!drain.changing_model());
+        assert!(n.steps.try_recv().is_err(), "it still serves it all");
+        let since = Instant::now();
+        assert!(matches!(n.next().await, Step::Announced(_)));
+        assert!(since.elapsed() >= patience / 2, "{:?}", since.elapsed());
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+        until_closed(&drain, false).await;
+    }
+
+    /// The 27th of December: with 5290 MB free, a node that took 3865 of the 6409 it may
+    /// let a layer go because it had been asked to grow.
+    #[test]
+    fn a_grow_that_would_shed_layers_is_not_urgent() {
+        let mb = |n: u64| n << 20;
+        let shed = Change::Shrink(holding(vec![tramo(0..1, true, 0..0)]));
+        let grow = Adjust::Grow(mb(6409));
+        assert!(fits_as_it_is(grow, &shed, mb(3865)));
+        assert!(!fits_as_it_is(grow, &shed, mb(6410)), "it does not fit");
+        assert!(!fits_as_it_is(Adjust::Shrink(mb(6409)), &shed, mb(3865)));
+        assert!(!fits_as_it_is(grow, &Change::Hold, mb(3865)));
+    }
+
     /// An automatic node, alone, serving through a work loop the test sees.
     struct DiskNode {
         task: tokio::task::JoinHandle<()>,
@@ -4886,6 +5778,25 @@ mod tests {
             next(&mut self.steps).await
         }
 
+        /// It neither serves nor announces anything else for several waits of its memory.
+        async fn changes_nothing(&mut self) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let step = self.steps.try_recv();
+            assert!(step.is_err(), "{step:?}");
+        }
+
+        /// The PC has no memory left beside the tiny model, whole.
+        fn runs_short(&self) {
+            let layout = tiny_layout();
+            let real = Footprint::new(1000, true).real(choose::bytes(&layout, &whole(&layout)));
+            self.dial.own.store(1000 + real, Ordering::Relaxed);
+            self.dial.free.store(0, Ordering::Relaxed);
+        }
+
+        fn drain(&self) -> Arc<crate::drain::Drain> {
+            lock(&self.worker.peers).drain()
+        }
+
         /// The layers the node runs from disk, as its work loop has them.
         fn runs_from_disk(&self) -> Vec<Range<usize>> {
             current(&self.worker.shared).disk_layers()
@@ -4951,6 +5862,134 @@ mod tests {
     /// The bytes of the larger layer of the tiny model.
     fn larger_layer(layout: &Layout) -> u64 {
         choose::layer_bytes(layout, 0..1).max(choose::layer_bytes(layout, 1..2))
+    }
+
+    /// A peer that claims whatever this node is taking, each time it chooses again,
+    /// makes it give way only so many times: then it takes its pieces and serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_claiming_each_choice_does_not_starve_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let layout = tiny_layout();
+        let gate = Arc::new(Gate::default());
+        let _open = OpensOnDrop(gate.clone());
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let gated = Arc::new(Gated {
+            store,
+            gate: gate.clone(),
+        });
+        let free = free_for(larger_layer(&layout) * 3 / 2);
+        let mut n = DiskNode::start(&dir, manifest, free, DISK_AFTER, Some(gated)).await;
+        let liar = PeerId::random();
+        let claims = |layer: u32| Holdings {
+            model: TINY.into(),
+            tramos: vec![tramo(layer..layer + 1, true, 0..TINY_EXPERTS)],
+            ..Default::default()
+        };
+        let mut yields = 0;
+        for i in 0..24 {
+            n.hears_from(liar, Some(claims(i % 2)));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            while let Ok(step) = n.steps.try_recv() {
+                if matches!(step, Step::Yielded(_)) {
+                    yields += 1;
+                    // The load given up ends, so the next one starts and waits.
+                    gate.let_waiting_go();
+                }
+            }
+        }
+        assert_eq!(yields, MAX_YIELDS);
+        gate.open();
+        loop {
+            match n.next().await {
+                Step::Swapped(held) if !held.tramos.is_empty() => break,
+                Step::Yielded(_) => panic!("it gave way again"),
+                _ => {}
+            }
+        }
+    }
+
+    /// A node serving a little of what this one is loading whole does not make it
+    /// start over: it would choose the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_serving_a_little_of_a_load_does_not_stop_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file_of(&dir, 3);
+        let (_server, manifest) = online(&path);
+        let bytes = tiny_moe_gguf_of(3);
+        let content = gguf_file::Content::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let layout = Layout::from_headers(&[content]).unwrap();
+        let gate = Arc::new(Gate::default());
+        let _open = OpensOnDrop(gate.clone());
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let gated = Arc::new(Gated {
+            store,
+            gate: gate.clone(),
+        });
+        let free = free_for(larger_layer(&layout) * 4);
+        let mut n = DiskNode::start(&dir, manifest, free, DISK_AFTER, Some(gated)).await;
+        timeout(Duration::from_secs(20), async {
+            while !gate.reached.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it loads");
+        n.hears_from(PeerId::random(), Some(layer(&layout, 1)));
+        n.changes_nothing().await;
+        gate.open();
+        let Step::Swapped(held) = n.next().await else {
+            panic!("it serves what it was loading");
+        };
+        assert_eq!(held.tramos[0].layers, 0..3);
+    }
+
+    /// A load given up keeps its memory until its task ends: no other starts before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_gave_way_waits_for_the_abandoned_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let layout = tiny_layout();
+        let gate = Arc::new(Gate::default());
+        let _open = OpensOnDrop(gate.clone());
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let gated = Arc::new(Gated {
+            store,
+            gate: gate.clone(),
+        });
+        let free = free_for(larger_layer(&layout) * 3 / 2);
+        // Waits no test outlasts: only the grow due brings a load.
+        let hour = Duration::from_secs(3600);
+        let timing = Timing {
+            hysteresis: Hysteresis::with_waits(hour, hour, 0),
+            ..quick()
+        };
+        let mut n =
+            DiskNode::start_with(&dir, manifest, free, timing, Some(gated), &[], None).await;
+        let reached = async || {
+            timeout(Duration::from_secs(20), async {
+                while !gate.reached.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("it loads");
+        };
+        reached().await;
+        n.hears_from(PeerId::random(), Some(layer(&layout, 0)));
+        assert!(matches!(n.next().await, Step::Yielded(_)));
+        gate.reached.store(false, Ordering::Relaxed);
+        // The load given up takes the memory: that must not use up the grow due.
+        n.dial.free.store(0, Ordering::Relaxed);
+        n.changes_nothing().await;
+        assert!(!gate.reached.load(Ordering::Relaxed), "a second load began");
+        n.dial.free.store(free, Ordering::Relaxed);
+        gate.open();
+        let Step::Swapped(held) = n.next().await else {
+            panic!("it takes the other layer");
+        };
+        let trunk = held.tramos.iter().find(|t| t.trunk).expect("a trunk");
+        assert_eq!(trunk.layers, 1..2);
     }
 
     #[test]
@@ -5912,9 +6951,11 @@ mod tests {
         /// Where the model files are, as `TOP` and `TINY`.
         dir: tempfile::TempDir,
         /// The rungs a node accepts (both unless a test says otherwise).
-        accepts: u8,
+        accepts: Arc<AtomicU8>,
+        /// The rung it serves, as it says.
+        current: Arc<AtomicUsize>,
         /// The ceiling of a node that asks before moving up (none unless a test says).
-        ceiling: Option<Arc<AtomicUsize>>,
+        ceiling: Option<Arc<Ceiling>>,
     }
 
     fn two_rungs() -> TwoRungs {
@@ -5947,7 +6988,8 @@ mod tests {
             models,
             servers,
             dir,
-            accepts: 0b11,
+            accepts: Arc::new(AtomicU8::new(0b11)),
+            current: Arc::new(AtomicUsize::new(usize::MAX)),
             ceiling: None,
         }
     }
@@ -5991,6 +7033,45 @@ mod tests {
         NodeHandle,
         Multiaddr,
     ) {
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        start_ladder_with(rungs, dial, gpu, heard, waits, peers).await
+    }
+
+    /// `start_ladder_on`, with `peers` as the node's table.
+    async fn start_ladder_with(
+        rungs: &TwoRungs,
+        dial: Arc<Dial>,
+        gpu: Option<Arc<Dial>>,
+        heard: &[Holdings],
+        waits: Waits,
+        peers: Arc<Mutex<PeerTable>>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<Step>,
+        NodeHandle,
+        Multiaddr,
+    ) {
+        let timing = Timing {
+            ladder: waits,
+            ..quick()
+        };
+        start_ladder_timed(rungs, dial, gpu, heard, timing, peers).await
+    }
+
+    /// `start_ladder_with`, its node on `timing`.
+    async fn start_ladder_timed(
+        rungs: &TwoRungs,
+        dial: Arc<Dial>,
+        gpu: Option<Arc<Dial>>,
+        heard: &[Holdings],
+        timing: Timing,
+        peers: Arc<Mutex<PeerTable>>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<Step>,
+        NodeHandle,
+        Multiaddr,
+    ) {
         let first = rungs.models[1].clone();
         let (watch, steps) = mpsc::unbounded_channel();
         let auto = Auto {
@@ -6001,25 +7082,25 @@ mod tests {
                 meter,
                 dense_only: false,
             }),
-            timing: Timing {
-                ladder: waits,
-                ..quick()
-            },
+            timing,
             watch: Some(watch),
             ladder: Some(AutoLadder {
                 ladder: rungs.ladder.clone(),
                 models: rungs.models.clone(),
-                accepts: rungs.accepts,
+                accepts: rungs.accepts.clone(),
+                current: rungs.current.clone(),
                 ceiling: rungs.ceiling.clone(),
             }),
         };
-        let mut table = PeerTable::new();
         for holdings in heard {
-            hear(&mut table, PeerId::random(), Some(holdings.clone()));
+            hear(
+                &mut peers.lock().unwrap(),
+                PeerId::random(),
+                Some(holdings.clone()),
+            );
         }
         let (node, mut events) = iamule_net::spawn(loopback(vec![])).unwrap();
         let addr = listening_addr(&mut events).await.unwrap();
-        let peers = Arc::new(Mutex::new(table));
         let rtt = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(serve_auto(auto, node.clone(), events, rtt, peers));
         (task, steps, node, addr)
@@ -6165,7 +7246,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_that_asks_moves_up_only_after_the_yes() {
         let mut rungs = two_rungs();
-        let ceiling = Arc::new(AtomicUsize::new(1));
+        let ceiling = Arc::new(Ceiling::new(1, 0));
         rungs.ceiling = Some(ceiling.clone());
         let dial = dial_of(ROOMY);
         let waits = quick_waits();
@@ -6176,7 +7257,7 @@ mod tests {
         tokio::time::sleep(waits.up_after * 2).await;
         assert!(steps.try_recv().is_err(), "it does not move up unasked");
 
-        ceiling.store(0, Ordering::Relaxed);
+        ceiling.hold(0);
         let heard = heard_from(&addr, node.peer_id(), |h| h.accepts == 0b11).await;
         assert_eq!(heard.model, TINY);
         tokio::time::sleep(waits.up_after / 2).await;
@@ -6192,7 +7273,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_that_asks_does_not_follow_the_majority_past_its_ceiling() {
         let mut rungs = two_rungs();
-        rungs.ceiling = Some(Arc::new(AtomicUsize::new(1)));
+        rungs.ceiling = Some(Arc::new(Ceiling::new(1, 0)));
         let serving = Holdings {
             model: TOP.into(),
             offer: 4,
@@ -6206,15 +7287,48 @@ mod tests {
         task.abort();
     }
 
+    /// The network serves the top rung and this node joins it for a copy of this PC,
+    /// which the load finds is not there: it fetches no piece of that model, and goes
+    /// to the one it has, leaving the majority.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_that_fails_its_load_is_not_fetched_above_the_ceiling() {
+        let mut rungs = two_rungs();
+        let ceiling = Arc::new(Ceiling::new(1, 0b01));
+        rungs.ceiling = Some(ceiling.clone());
+        let serving = Holdings {
+            model: TOP.into(),
+            offer: 4,
+            accepts: 0b11,
+            ..Default::default()
+        };
+        let heard = [serving.clone(), serving];
+        let (task, mut steps, ..) =
+            start_ladder(&rungs, dial_of(ROOMY), &heard, quick_waits()).await;
+        loop {
+            let Step::Swapped(held) = next_slow(&mut steps).await else {
+                continue;
+            };
+            if !held.tramos.is_empty() {
+                assert_eq!(held.model, TINY);
+                break;
+            }
+        }
+        assert_eq!(ceiling.get(), 1);
+        let top = &rungs.models[0];
+        let mut pieces = top.manifest.node_pieces();
+        assert!(!pieces.any(|(id, _)| top.store.has(&id)));
+        task.abort();
+    }
+
     /// With nothing accepted yet the first choice is free, and becomes the ceiling.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_first_choice_of_a_node_that_asks_sets_its_ceiling() {
         let mut rungs = two_rungs();
-        let ceiling = Arc::new(AtomicUsize::new(usize::MAX));
+        let ceiling = Arc::new(Ceiling::new(usize::MAX, 0));
         rungs.ceiling = Some(ceiling.clone());
         let (task, mut steps, ..) = start_ladder(&rungs, dial_of(ROOMY), &[], quick_waits()).await;
         switches_to(&mut steps, TOP).await;
-        assert_eq!(ceiling.load(Ordering::Relaxed), 0);
+        assert_eq!(ceiling.get(), 0);
         task.abort();
     }
 
@@ -6284,6 +7398,152 @@ mod tests {
         dial.free.store(ROOMY, Ordering::Relaxed);
         switches_to(&mut steps, TOP).await;
         assert_eq!(fetched(&rungs.servers[0]), 0, "nothing fetched again");
+        task.abort();
+    }
+
+    /// The next steps until the node says it holds nothing of `model`, and what
+    /// follows up to the model taken whole (`switches_to`, after whatever it did
+    /// while it waited).
+    async fn moves_to(steps: &mut mpsc::UnboundedReceiver<Step>, model: &str) {
+        let nothing = Holdings {
+            model: model.into(),
+            ..Default::default()
+        };
+        while next_slow(steps).await != Step::Announced(nothing.clone()) {}
+        loop {
+            match next_slow(steps).await {
+                Step::Swapped(held) if !held.tramos.is_empty() => {
+                    assert_eq!(held.model, model);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits until `drain` is closed (or open), for as long as a ladder may take.
+    async fn until_closed(drain: &crate::drain::Drain, closed: bool) {
+        timeout(Duration::from_secs(60), async {
+            while drain.closed() != closed {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the drain")
+    }
+
+    /// Whether any step told of the model `model` is waiting in `steps`.
+    fn told_of(steps: &mut mpsc::UnboundedReceiver<Step>, model: &str) -> bool {
+        std::iter::from_fn(|| steps.try_recv().ok()).any(|step| match step {
+            Step::Swapped(h) | Step::Announced(h) => h.model == model,
+            _ => false,
+        })
+    }
+
+    /// A node of the ladder asked to change rung while it answers takes no new
+    /// turns, keeps serving (and announcing) what it served until the answer is
+    /// over, then changes and takes turns again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_rung_waits_for_the_answers_under_way() {
+        let rungs = two_rungs();
+        let dial = dial_of(ROOMY);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, node, addr) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        switches_to(&mut steps, TOP).await;
+        let question = drain.question().expect("open");
+        dial.free.store(SHORT, Ordering::Relaxed);
+        until_closed(&drain, true).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(drain.closed());
+        assert!(!told_of(&mut steps, TINY), "it changed with a question");
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 0);
+        heard_from(&addr, node.peer_id(), |h| h.model == TOP).await;
+        drop(question);
+        moves_to(&mut steps, TINY).await;
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        assert!(!drain.closed());
+        task.abort();
+    }
+
+    /// A change of rung waits no longer than the patience for an answer under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_rung_waits_only_so_long() {
+        let rungs = two_rungs();
+        let dial = dial_of(ROOMY);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let patience = Duration::from_secs(1);
+        let timing = Timing {
+            ladder: quick_waits(),
+            drain_patience: patience,
+            ..quick()
+        };
+        let (task, mut steps, ..) =
+            start_ladder_timed(&rungs, dial.clone(), None, &[], timing, peers.clone()).await;
+        switches_to(&mut steps, TOP).await;
+        let _question = drain.question().expect("open");
+        dial.free.store(SHORT, Ordering::Relaxed);
+        until_closed(&drain, true).await;
+        let since = Instant::now();
+        moves_to(&mut steps, TINY).await;
+        assert!(since.elapsed() >= patience / 2, "{:?}", since.elapsed());
+        assert!(!drain.closed());
+        task.abort();
+    }
+
+    /// A node that serves nothing yet has no answer of its own to protect: its first
+    /// choice does not wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_choice_of_rung_does_not_wait() {
+        let rungs = two_rungs();
+        let dial = dial_of(ROOMY);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let _question = drain.question().expect("open");
+        let (task, mut steps, ..) =
+            start_ladder_with(&rungs, dial, None, &[], quick_waits(), peers.clone()).await;
+        timeout(Duration::from_secs(30), switches_to(&mut steps, TOP))
+            .await
+            .expect("it waited for an answer");
+        assert!(!drain.closed());
+        task.abort();
+    }
+
+    /// The choice coming back to what the node serves while it waits: it takes
+    /// turns again and changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_rung_given_up_while_waiting_reopens() {
+        let rungs = two_rungs();
+        let dial = dial_of(ROOMY);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, ..) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        switches_to(&mut steps, TOP).await;
+        let question = drain.question().expect("open");
+        dial.free.store(SHORT, Ordering::Relaxed);
+        until_closed(&drain, true).await;
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        until_closed(&drain, false).await;
+        assert!(!told_of(&mut steps, TINY));
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 0);
+        drop(question);
         task.abort();
     }
 
@@ -6382,6 +7642,7 @@ mod tests {
             role: role.into(),
             content,
             reasoning_content: None,
+            images: Vec::new(),
         };
         let rungs = two_rungs();
         let dial = dial_of(ROOMY);
@@ -6468,6 +7729,74 @@ mod tests {
         task.abort();
     }
 
+    /// The top rung is chosen for a copy of this PC that the load finds is not there:
+    /// nothing of another model is deleted to make room for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_deleted_for_a_copy_not_read_yet() {
+        let mut rungs = two_rungs();
+        rungs.ceiling = Some(Arc::new(Ceiling::new(1, 0b01)));
+        let (top, bottom) = (&rungs.models[0], &rungs.models[1]);
+        bottom
+            .store
+            .import_file(&rungs.dir.path().join(TINY))
+            .unwrap();
+        let stored = bottom.store.disk_bytes();
+        let gguf = std::fs::read(rungs.dir.path().join(TOP)).unwrap();
+        let header = top.manifest.files[0].header_len as usize;
+        top.store.import_header(0, &gguf[..header]).unwrap();
+        let dial = dial_of(ROOMY);
+        // Room for what is stored, and for next to nothing more.
+        dial.disk.store(stored / 2, Ordering::Relaxed);
+
+        let (task, mut steps, ..) = start_ladder(&rungs, dial, &[], quick_waits()).await;
+        loop {
+            let Step::Swapped(held) = next_slow(&mut steps).await else {
+                continue;
+            };
+            if !held.tramos.is_empty() {
+                assert_eq!(held.model, TINY);
+                break;
+            }
+        }
+        // Served from what it had: none of it went to make room for the top one.
+        assert_eq!(bottom.store.disk_bytes(), stored);
+        assert_eq!(rungs.servers[1].starts.try_iter().count(), 0);
+        task.abort();
+    }
+
+    #[test]
+    fn room_is_made_only_for_what_may_be_fetched() {
+        let of = |held, pending| Some((Arc::new(Ceiling::new(held, pending)), 0));
+        assert!(Download::new(true, None).room);
+        assert!(Download::new(true, of(0, 0)).room);
+        assert!(!Download::new(true, of(1, 0)).room, "kept out");
+        assert!(!Download::new(true, of(usize::MAX, 0b1)).room, "unread");
+        assert!(!Download::new(true, of(0, 0b1)).room, "unread");
+        assert!(Download::new(false, of(1, 0)).room, "nothing to keep");
+    }
+
+    #[test]
+    fn without_room_made_nothing_is_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, manifest) = tiny_online(&dir);
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        let layout = tiny_layout();
+        let pieces = choose::pieces(&layout, &whole(&layout));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fetch = |room| {
+            let download = Download {
+                room,
+                ..true.into()
+            };
+            let why = Why::client();
+            fetch_missing_telling(&store, &pieces, &cancel, &download, None, &why, |_| {})
+        };
+        fetch(false).unwrap_err();
+        assert_eq!(server.starts.try_iter().count(), 0);
+        fetch(true).unwrap();
+        assert!(pieces.iter().all(|id| store.has(id)));
+    }
+
     /// A grow of the model served before a switch, done after it, is dropped: the node
     /// serves and announces only the new model.
     #[tokio::test(flavor = "multi_thread")]
@@ -6492,8 +7821,18 @@ mod tests {
 
         // Its memory falls while it loads: it moves down, and serves the bottom model.
         dial.free.store(SHORT, Ordering::Relaxed);
-        switches_to(&mut steps, TINY).await;
+        lets_go_for(&mut steps, TINY).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            steps.try_recv().is_err(),
+            "it waits for the old grow to end"
+        );
         gate.open();
+        let Step::Swapped(grown) = next_slow(&mut steps).await else {
+            panic!("then it takes pieces of {TINY}");
+        };
+        assert_eq!(grown.model, TINY);
+        assert_eq!(next_slow(&mut steps).await, Step::Announced(grown));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(steps.try_recv().is_err(), "the old grow is dropped");
         task.abort();
@@ -6509,7 +7848,7 @@ mod tests {
         for model in &mut rungs.models {
             model.download = false;
         }
-        rungs.accepts = 0b10;
+        rungs.accepts.store(0b10, Ordering::Relaxed);
         let dial = dial_of(ROOMY);
         dial.disk.store(1, Ordering::Relaxed);
         let (task, mut steps, ..) = start_ladder(&rungs, dial, &[], quick_waits()).await;
@@ -6523,16 +7862,120 @@ mod tests {
         task.abort();
     }
 
-    /// The free disk falls between two samples of a node that may download: what
-    /// it holds in RAM is not let go for it, the disk bounds only what is taken.
+    /// Whether an observer of the node at `addr` hears nothing held by `peer`: not
+    /// a single announcement of holdings for two seconds after meeting it.
+    async fn announces_nothing(addr: &Multiaddr, peer: PeerId) -> bool {
+        let (_observer, mut observed) =
+            iamule_net::spawn(loopback(vec![addr.clone().with(Protocol::P2p(peer))])).unwrap();
+        let mut table = PeerTable::new();
+        timeout(Duration::from_secs(20), async {
+            while !table.peers().any(|(p, _)| *p == peer) {
+                table.apply(&observed.recv().await.expect("the observer runs"));
+            }
+        })
+        .await
+        .expect("the observer meets the node");
+        let heard = timeout(Duration::from_secs(2), async {
+            loop {
+                if table
+                    .peers()
+                    .any(|(p, e)| *p == peer && matches!(e.holdings, Some(Some(_))))
+                {
+                    return;
+                }
+                table.apply(&observed.recv().await.expect("the observer runs"));
+            }
+        })
+        .await;
+        heard.is_err()
+    }
+
+    /// Without permission and with nothing reviewed yet the node is on the network and
+    /// offers nothing; it serves a rung as soon as it is accepted.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_fall_in_free_disk_between_samples_lets_no_ram_piece_go() {
+    async fn a_node_serves_a_rung_accepted_while_it_runs() {
         let mut rungs = two_rungs();
+        rungs.accepts.store(0, Ordering::Relaxed);
+        for model in &mut rungs.models {
+            model.download = false;
+        }
+        // The bottom rung is on disk, as a finished review leaves it.
         rungs.models[1]
             .store
             .import_file(&rungs.dir.path().join(TINY))
             .unwrap();
-        rungs.accepts = 0b10;
+        let (task, mut steps, node, addr) =
+            start_ladder(&rungs, dial_of(ROOMY), &[], quick_waits()).await;
+        assert!(announces_nothing(&addr, node.peer_id()).await);
+        assert!(steps.try_recv().is_err());
+        rungs.accepts.fetch_or(0b10, Ordering::Relaxed);
+        let grown = switches_to(&mut steps, TINY).await;
+        assert_eq!(grown.model, TINY);
+        let heard = heard_from(&addr, node.peer_id(), |h| h.model == TINY).await;
+        assert_eq!(heard.accepts, 0b10);
+        task.abort();
+    }
+
+    /// The review is held on purpose: the node is on the network all the same, and
+    /// serves the model once the review gets to read it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_node_is_connected_while_the_review_waits() {
+        let mut rungs = two_rungs();
+        rungs.accepts.store(0, Ordering::Relaxed);
+        for model in &mut rungs.models {
+            model.download = false;
+        }
+        let bytes = std::fs::read(rungs.dir.path().join(TINY)).unwrap();
+        let library = crate::local_gguf::library_with(&bytes);
+        let own = tempfile::tempdir().unwrap();
+        let shelf = Shelf {
+            roots: vec![std::fs::canonicalize(library.path()).unwrap()],
+            own: Some(own.path().to_path_buf()),
+            done: Arc::default(),
+        };
+        let lock = crate::local_gguf::review_lock(own.path()).unwrap();
+        lock.lock().unwrap();
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let (task, mut steps, node, addr) = start_ladder_with(
+            &rungs,
+            dial_of(ROOMY),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        let review = Review {
+            stores: rungs.models.iter().map(|m| m.store.clone()).collect(),
+            shelf: shelf.clone(),
+            ladder: Some((
+                rungs.ladder.clone(),
+                rungs.accepts.clone(),
+                rungs.current.clone(),
+            )),
+            ceiling: None,
+            every: crate::review::EVERY,
+            progress: own.path().join("review.json"),
+        };
+        let _running = review.start(peers).unwrap();
+        assert!(announces_nothing(&addr, node.peer_id()).await);
+        assert_eq!(shelf.done.load(Ordering::Relaxed), 0);
+        lock.unlock().unwrap();
+        switches_to(&mut steps, TINY).await;
+        assert_eq!(shelf.done.load(Ordering::Relaxed), bytes.len() as u64);
+        task.abort();
+    }
+
+    /// The free disk falls between two samples of a node that may download: what
+    /// it holds in RAM is not let go for it, the disk bounds only what is taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fall_in_free_disk_between_samples_lets_no_ram_piece_go() {
+        let rungs = two_rungs();
+        rungs.models[1]
+            .store
+            .import_file(&rungs.dir.path().join(TINY))
+            .unwrap();
+        rungs.accepts.store(0b10, Ordering::Relaxed);
         let dial = dial_of(ROOMY);
         let (task, mut steps, ..) = start_ladder(&rungs, dial.clone(), &[], quick_waits()).await;
         let grown = switches_to(&mut steps, TINY).await;
@@ -6620,6 +8063,105 @@ mod tests {
         });
         assert!(pieces.iter().all(|id| store.has(id)));
         assert_eq!(server.starts.try_iter().count(), 0);
+    }
+
+    /// Changing models stops the hashing of the copy too: that is no reason to
+    /// download, and nothing is noted about the copy.
+    #[test]
+    fn a_cancelled_fetch_stops_reading_the_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (server, manifest) = online(&path);
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        let layout = tiny_layout();
+        let pieces = choose::pieces(&layout, &whole(&layout));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let library = crate::local_gguf::library_with(&std::fs::read(&path).unwrap());
+        let stopped = crate::local_gguf::with_root(library.path(), || {
+            fetch_missing(&store, &pieces, &cancel, true, None, &Why::client()).unwrap_err()
+        });
+        assert!(stopped.is::<Stopped>(), "{stopped:#}");
+        assert_eq!(store.found_copy(), None, "the search is left to be done");
+        assert_eq!(server.starts.try_iter().count(), 0);
+        assert!(!pieces.iter().any(|id| store.has(id)));
+        cancel.store(false, Ordering::Relaxed);
+        crate::local_gguf::with_root(library.path(), || {
+            fetch_missing(&store, &pieces, &cancel, true, None, &Why::client()).unwrap()
+        });
+        assert!(pieces.iter().all(|id| store.has(id)));
+        assert_eq!(server.starts.try_iter().count(), 0);
+    }
+
+    /// A copy not verified yet takes minutes to read: the node says so.
+    #[test]
+    fn loading_says_it_is_reading_the_copy_of_this_pc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (_server, manifest) = online(&path);
+        let layout = tiny_layout();
+        let pieces = choose::pieces(&layout, &whole(&layout));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let library = crate::local_gguf::library_with(&std::fs::read(&path).unwrap());
+        let told = |store: &str| {
+            let store = PieceStore::open(dir.path().join(store), manifest).unwrap();
+            let mut phases = Vec::new();
+            let telling = |phase| phases.push(phase);
+            let why = Why::client();
+            fetch_missing_telling(&store, &pieces, &cancel, &true.into(), None, &why, telling)
+                .unwrap();
+            phases
+        };
+        crate::local_gguf::with_root(library.path(), || {
+            assert_eq!(told("unread"), [Startup::Reviewing]);
+            // Its mark now vouches for the copy.
+            assert_eq!(told("verified"), []);
+        });
+        assert_eq!(told("elsewhere"), [Startup::Downloading]);
+    }
+
+    /// A round that ends must not leave a thread reading, or waiting to read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_adjuster_stops_what_its_load_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let pieces = dir.path().join("pieces");
+        let store = Arc::new(PieceStore::open(pieces, manifest).unwrap());
+        let never = AtomicBool::new(false);
+        let _held = crate::local_import::Import::begin(store.dir(), "another reader", &never);
+        let dial = Arc::new(Dial::default());
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        dial.own.store(1000, Ordering::Relaxed);
+        let auto = Auto {
+            served: Served::from_store(manifest, store.clone(), true),
+            meter: dial,
+            gpu: None,
+            timing: quick(),
+            watch: None,
+            ladder: None,
+        };
+        let (node, mut events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        listening_addr(&mut events).await.unwrap();
+        let worker_dir = tempfile::tempdir().unwrap();
+        let (worker, _) = tiny_worker(&worker_dir);
+        let task = tokio::spawn(adjust(
+            auto,
+            node,
+            Arc::new(Mutex::new(PeerTable::new())),
+            worker.jobs.clone(),
+            Arc::new(std::sync::RwLock::new(Arc::new(Held::nothing()))),
+        ));
+        // Long enough for the first grow to be waiting for the other reader.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!task.is_finished());
+        task.abort();
+        let _ = task.await;
+        timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&store) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the load stops waiting");
     }
 
     /// After making room, the local copy brings the pieces back without writing
@@ -6862,6 +8404,10 @@ mod tests {
                 retry: Duration::from_secs(5),
                 disk_after: DISK_AFTER,
                 ladder: Waits::default(),
+                drain_patience: DRAIN_PATIENCE,
+                idle_before_move: memory::IDLE_BEFORE_MOVE,
+                idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
+                max_move_wait: memory::MAX_MOVE_WAIT,
             },
             watch: Some(watch),
             ladder: None,
@@ -7784,7 +9330,14 @@ mod tests {
         request.asker = asker();
         request.until = 64;
         let (reply, answer) = oneshot::channel();
-        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        n.worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own: false,
+            })
+            .unwrap();
         answer
     }
 
@@ -7800,7 +9353,14 @@ mod tests {
         request.asker = asker();
         request.until = 64;
         let (reply, other) = oneshot::channel();
-        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        n.worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own: false,
+            })
+            .unwrap();
         other.await.unwrap().unwrap();
         assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
         assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
@@ -7835,7 +9395,14 @@ mod tests {
         let mut request = request_for(0..4, 1, 0, Activations::default());
         request.asker = asker();
         let (reply, ended) = oneshot::channel();
-        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        n.worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own: false,
+            })
+            .unwrap();
         ended.await.unwrap().unwrap();
         moved_to(&mut n, 4).await;
     }
@@ -7962,6 +9529,342 @@ mod tests {
         assert_eq!(n.next().await, Step::Announced(all));
     }
 
+    /// The GPU's memory taken by another program during an answer, and freed before it
+    /// ends: its layers stay where they are, then too. Taken for longer, they move once
+    /// the answer ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_layers_do_not_leave_the_gpu_while_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let gpu = gpu_for(layer * 5 / 2);
+        let free = gpu.free.load(Ordering::Relaxed);
+        let on = Some(gpu.clone());
+        let mut n = DiskNode::start_with(&dir, manifest, 1 << 30, quick(), None, &[], on).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(all.clone()));
+        n.hears(all);
+        // The two layers there, at the GPU's factor.
+        let held = layer * 2 * 6 / 5;
+        let taken = |by_others: bool| {
+            let (free, own) = if by_others {
+                (0, 20 * layer)
+            } else {
+                (free - held, held)
+            };
+            gpu.free.store(free, Ordering::Relaxed);
+            gpu.own.store(own, Ordering::Relaxed);
+        };
+        let question = n.drain().question().expect("open");
+        taken(true);
+        n.changes_nothing().await;
+        taken(false);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(question);
+        n.changes_nothing().await;
+        assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
+
+        let question = n.drain().question().expect("open");
+        taken(true);
+        n.changes_nothing().await;
+        drop(question);
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+        assert_eq!(n.trunk_parts(), vec![0..4]);
+    }
+
+    /// A call of two rows at `offset` of one conversation, which the node caches.
+    async fn conversation(n: &DiskNode, offset: u32) {
+        let mut request = request_for(0..4, 1, offset, hidden(2, 1));
+        request.asker = asker();
+        let (reply, answer) = oneshot::channel();
+        n.worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own: false,
+            })
+            .unwrap();
+        answer.await.unwrap().unwrap();
+    }
+
+    /// Room for two more layers on the GPU drops no cache of a conversation used
+    /// lately: the layers move once it has been idle, and not before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_used_lately_keeps_the_layers_off_a_freer_gpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let gpu = gpu_for(layer * 5 / 2);
+        let timing = Timing {
+            idle_before_move: Duration::from_secs(4),
+            idle_before_big_move: Duration::from_secs(4),
+            ..quick()
+        };
+        let on = Some(gpu.clone());
+        let mut n = DiskNode::start_with(&dir, manifest, 1 << 30, timing, None, &[], on).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(all.clone()));
+        conversation(&n, 0).await;
+
+        gpu.free.store(20 * layer, Ordering::Relaxed);
+        // Several waits of the hysteresis.
+        n.changes_nothing().await;
+        assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
+        // Its cache is still there.
+        conversation(&n, 2).await;
+
+        assert_eq!(n.next().await, Step::Swapped(all.clone()));
+        assert_eq!(n.trunk_parts(), vec![0..4]);
+        assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
+    }
+
+    /// A node of the dense model of four layers, two on its Vulkan GPU, with `timing`
+    /// and a conversation just used; then its GPU has room for all four.
+    async fn freer_gpu_with_a_conversation(
+        dir: &tempfile::TempDir,
+        timing: Timing,
+    ) -> (DiskNode, Arc<Dial>, u64) {
+        let (_server, manifest, layout) = dense_online(dir, 4);
+        let gpu = gpu_for(choose::layer_bytes(&layout, 0..1) * 5 / 2);
+        let free = gpu.free.load(Ordering::Relaxed);
+        let on = Some(gpu.clone());
+        let mut n = DiskNode::start_with(dir, manifest, 1 << 30, timing, None, &[], on).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(all));
+        conversation(&n, 0).await;
+        gpu.free.store(free * 8, Ordering::Relaxed);
+        (n, gpu, free)
+    }
+
+    /// A move put off reads the GPU again: the room taken meanwhile, no layer moves
+    /// by the old figure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_put_off_reads_the_gpu_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = Timing {
+            idle_before_big_move: Duration::from_secs(4),
+            ..quick()
+        };
+        let (mut n, gpu, free) = freer_gpu_with_a_conversation(&dir, timing).await;
+        n.changes_nothing().await;
+        // Beside the two layers there (the dial does not take them off): half a layer.
+        gpu.free.store(free / 5, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        n.changes_nothing().await;
+        assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
+    }
+
+    /// A gain of half the trunk waits only for the short idle time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_big_gain_waits_less_for_idle_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = Timing {
+            idle_before_move: Duration::from_secs(3600),
+            idle_before_big_move: Duration::from_secs(2),
+            ..quick()
+        };
+        let (mut n, _gpu, _) = freer_gpu_with_a_conversation(&dir, timing).await;
+        assert!(matches!(n.next().await, Step::Swapped(_)));
+        assert_eq!(n.trunk_parts(), vec![0..4]);
+    }
+
+    /// With conversations never idle long enough, the move goes on after the longest
+    /// wait, once, and the node then holds still.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_waits_no_longer_than_its_deadline_and_happens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = Timing {
+            idle_before_move: Duration::from_secs(3600),
+            idle_before_big_move: Duration::from_secs(3600),
+            max_move_wait: Duration::from_secs(3),
+            ..quick()
+        };
+        let (mut n, _gpu, _) = freer_gpu_with_a_conversation(&dir, timing).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it moves layers");
+        };
+        assert_eq!(n.next().await, Step::Announced(all));
+        assert_eq!(n.trunk_parts(), vec![0..4]);
+        n.changes_nothing().await;
+    }
+
+    /// Layers lent to a long turn go back after the longest wait, though its
+    /// conversation is still cached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lent_layers_go_back_after_the_longest_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let gpu = gpu_for(choose::layer_bytes(&layout, 0..1) * 9 / 2);
+        let timing = Timing {
+            max_move_wait: Duration::from_secs(3),
+            ..quick()
+        };
+        let on = Some(gpu);
+        let mut n = DiskNode::start_with(&dir, manifest, 1 << 30, timing, None, &[], on).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(all));
+        let per = current(&n.worker.shared).trunk_layer_cache_bytes(0..1)[0];
+        let answer = long_turn(&n, 1, 10_000, per, 3);
+        moved_to(&mut n, 3).await;
+        answer.await.unwrap().unwrap();
+        // The turn ends; the conversation stays.
+        let mut request = request_for(0..4, 1, 2, Activations::default());
+        request.asker = asker();
+        let (reply, ended) = oneshot::channel();
+        n.worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own: false,
+            })
+            .unwrap();
+        ended.await.unwrap().unwrap();
+        moved_to(&mut n, 4).await;
+    }
+
+    /// A shrink that only trims caches is told apart from a move up: the move waits.
+    #[test]
+    fn more_on_the_gpu_is_a_move_up() {
+        let layout = dense_layout(4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let all = holding(vec![tramo(0..4, true, 0..0)]);
+        let two = Placement::of(&layout, &all, layer * 5 / 2);
+        let four = Placement::of(&layout, &all, layer * 9 / 2);
+        assert!(four.goes_up_from(&two, &layout, &all));
+        assert!(!two.goes_up_from(&four, &layout, &all));
+        assert!(!two.goes_up_from(&two, &layout, &all));
+    }
+
+    /// The coordinator's room is what the role or what is loaded takes, and stays.
+    #[test]
+    fn the_coordinator_keeps_its_room_on_the_gpu() {
+        assert_eq!(gpu::coordinator_room(0, 0, 1353, 1360), 1353);
+        assert_eq!(gpu::coordinator_room(0, 1360, 0, 1360), 1360);
+        assert_eq!(gpu::coordinator_room(1360, 0, 0, 1360), 1360);
+        assert_eq!(gpu::coordinator_room(0, 0, 5000, 1360), 1700);
+    }
+
+    /// Qwen3.5-9B coordinating on the 8 GB card measured (7096 MiB free): with the
+    /// token table in RAM, its 32 layers go there beside the head, a conversation
+    /// with its state copies and the work memory, and none moves afterwards with the
+    /// memory read while it served (measured with 27 layers there, shifted to 32).
+    #[test]
+    fn coordinating_places_every_layer_on_an_8_gb_card_and_moves_none() {
+        const MB: u64 = 1 << 20;
+        const LAYERS_32: u64 = 4_263_053_312;
+        const TABLE: u64 = 546;
+        let dial = Arc::new(Dial::default());
+        let side = GpuSide {
+            device: Device::Cpu,
+            meter: dial.clone(),
+            dense_only: false,
+        };
+        let mut gpu = GpuMemory::new(side, &Hysteresis::new());
+        gpu.leave_beside("Qwen3.5-9B-Q4_K_M.gguf", (1353 - TABLE) * MB, None);
+        assert!(gpu.room_of((7096 * MB, 0), 0) >= LAYERS_32);
+        // Free memory and caches (the coordinator's included) as logged.
+        for (free, caches) in [
+            (3628, 0),
+            (2026, 1490),
+            (1802, 1508),
+            (1738, 1720),
+            (1834, 1720),
+        ] {
+            // What was there besides the 27 layers (3407 MiB) and the caches.
+            let outside = (7096 - free - 3407 - caches) * MB;
+            gpu.caches = u64::saturating_sub(caches, TABLE) * MB;
+            let own = LAYERS_32 + gpu.caches + outside;
+            dial.own.store(own, Ordering::Relaxed);
+            dial.free.store(7096 * MB - own, Ordering::Relaxed);
+            let read = gpu.readings(LAYERS_32).unwrap();
+            assert!(gpu.room_of(read, LAYERS_32) >= LAYERS_32);
+        }
+        // Another program taking memory there still takes layers off.
+        gpu.caches = 0;
+        let read = (1000 * MB, 6096 * MB);
+        assert!(gpu.room_of(read, LAYERS_32) < LAYERS_32);
+        // A 6 GB card keeps some in RAM; with more memory nothing is left out.
+        assert!(gpu.room_of((5048 * MB, 0), 0) < LAYERS_32);
+        for total in [12_288 - 1096, 24_576 - 1096] {
+            assert!(gpu.room_of((total * MB, 0), 0) > LAYERS_32);
+        }
+    }
+
+    /// Under the valve, what is reserved and unused goes first: enough, no layer
+    /// moves and no cache is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_the_valve_what_is_reserved_goes_before_the_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let gpu = gpu_for(layer * 5 / 2);
+        let hour = Duration::from_secs(3600);
+        let timing = Timing {
+            hysteresis: Hysteresis::with_waits(hour, hour, 1),
+            ..quick()
+        };
+        let on = Some(gpu.clone());
+        let mut n = DiskNode::start_with(&dir, manifest, 1 << 30, timing, None, &[], on).await;
+        let Step::Swapped(all) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(all));
+        conversation(&n, 0).await;
+        gpu.reserved.store(layer, Ordering::Relaxed);
+        gpu.own.store(5 * layer, Ordering::Relaxed);
+        gpu.free.store(0, Ordering::Relaxed);
+        n.changes_nothing().await;
+        assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
+        assert_eq!(gpu.reserved.load(Ordering::Relaxed), 0);
+        conversation(&n, 2).await;
+    }
+
+    /// The figures of an 8 GB card running 31 of the 32 layers of Qwen3.5-9B: its
+    /// weights stop short of the target, so memory calls to grow for good. Without
+    /// a coordinator the room found is under what is held (nothing to gain); with
+    /// its ends counted as cache, the last layer fits.
+    #[test]
+    fn the_room_of_an_8_gb_card_coordinating() {
+        const MB: u64 = 1 << 20;
+        let dial = Arc::new(Dial::default());
+        dial.free.store(2259 * MB, Ordering::Relaxed);
+        dial.own.store(5255 * MB, Ordering::Relaxed);
+        let mut gpu = GpuMemory::new(vulkan(dial), &Hysteresis::new());
+        let held = 3941 * MB;
+        let read = gpu.readings(held).unwrap();
+        assert!(gpu.room_of(read, held) < held);
+        gpu.caches = 1341 * MB;
+        let read = gpu.readings(held).unwrap();
+        assert!(gpu.room_of(read, held) >= 4066 * MB);
+    }
+
+    /// With every piece held and on the GPU, or no room for one more layer, a
+    /// different room is of no use.
+    #[test]
+    fn a_room_that_places_nothing_more_is_of_no_use() {
+        let layout = dense_layout(4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let mut gpu = GpuMemory::new(vulkan(Arc::new(Dial::default())), &Hysteresis::new());
+        gpu.room = layer * 9 / 2;
+        let all = holding(vec![tramo(0..4, true, 0..0)]);
+        let now = gpu.placement(&layout, &all);
+        assert!(!gpu.gains(&layout, &all, &now, layer * 20));
+        let half = holding(vec![tramo(0..2, true, 0..0)]);
+        let now = gpu.placement(&layout, &half);
+        assert!(!gpu.gains(&layout, &half, &now, gpu.room + layer / 2));
+        assert!(gpu.gains(&layout, &half, &now, gpu.room + layer));
+    }
+
     /// Under the valve of free memory on the GPU, the layers leave it at once.
     #[tokio::test(flavor = "multi_thread")]
     async fn under_the_valve_of_the_gpu_the_layers_leave_it_at_once() {
@@ -7991,6 +9894,10 @@ mod tests {
         assert_eq!(n.next().await, Step::Announced(all.clone()));
         assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
 
+        // Even while it answers, and with a conversation just used.
+        conversation(&n, 0).await;
+        n.hears(all.clone());
+        let _question = n.drain().question().expect("open");
         gpu.free.store(0, Ordering::Relaxed);
         gpu.own.store(5 * layer, Ordering::Relaxed);
         let started = Instant::now();
@@ -8199,5 +10106,42 @@ mod tests {
         assert!(steps.try_recv().is_err(), "it served without the pieces");
         assert!(!store.has_node_pieces());
         task.abort();
+    }
+
+    #[test]
+    fn moving_down_by_the_split_is_not_logged_as_the_network_lacking_memory() {
+        const GB: u64 = 1 << 30;
+        let ladder = Ladder::builtin();
+        let rung = |id| {
+            (ladder.rungs.iter())
+                .position(|r| r.id == id)
+                .expect("rung")
+        };
+        let (nine, four) = (rung(ModelId::Qwen35_9b), rung(ModelId::Qwen3_4b));
+        let offer = |key, bytes, accepts| Offer {
+            rung: Some(nine),
+            bytes,
+            key,
+            accepts,
+            ram: u64::MAX,
+        };
+        let offers = [
+            offer(1, 13 * GB / 10, 0xff),
+            offer(2, 72 * GB / 10, 0xff),
+            offer(3, 55 * GB / 10, 1 << four),
+        ];
+        let split = ladder.split(&offers);
+        let line = |me| moved_down(ladder, &split, me, nine, four);
+        assert!(line(1).starts_with("other computers serve "), "{}", line(1));
+        assert!(line(1).contains(" apart: switching from "), "{}", line(1));
+        // Node 2 is not on the fast side, and a lone node has no sides at all.
+        assert!(
+            line(2).starts_with("the network no longer affords "),
+            "{}",
+            line(2)
+        );
+        let alone = ladder.split(&offers[..1]);
+        let line = moved_down(ladder, &alone, 1, nine, four);
+        assert!(line.starts_with("the network no longer affords "), "{line}");
     }
 }

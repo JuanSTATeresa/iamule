@@ -143,6 +143,14 @@ pub const QWEN35_35B_A3B: ModelFile = ModelFile {
     sha256: "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375",
 };
 
+/// Vision projector for Qwen3.5-35B-A3B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_35B_A3B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-35B-A3B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 899_283_648,
+    sha256: "a516ab92e8240da4734d68352bdfba84c16e830ee40010b8fac80d69c77272ff",
+};
+
 /// The tokenizer of Qwen3.5 (a larger vocabulary than Qwen3's, so its own file).
 /// Qwen3.6 publishes the same bytes, so it reuses this file.
 pub const QWEN35_TOKENIZER: ModelFile = ModelFile {
@@ -163,6 +171,14 @@ pub const QWEN36_35B_A3B: ModelFile = ModelFile {
     sha256: "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61",
 };
 
+/// Vision projector for Qwen3.6-35B-A3B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN36_35B_A3B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.6-35B-A3B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 899_283_680,
+    sha256: "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f",
+};
+
 /// Qwen3.5-0.8B: a dense model whose blocks are 18 linear attention and 6 full
 /// attention ones (24 in groups of three plus one), with 262,144 tokens of
 /// context and Apache-2.0 (unsloth's GGUF, pinned like every file). At 533 MB
@@ -174,6 +190,14 @@ pub const QWEN35_0_8B: ModelFile = ModelFile {
     sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
 };
 
+/// Vision projector for Qwen3.5-0.8B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_0_8B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-0.8B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 204_987_232,
+    sha256: "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453",
+};
+
 /// Qwen3.5-2B: the same dense geometry as the 0.8B (18 linear and 6 full
 /// attention blocks) with wider tensors, in unsloth's Q4_K_M GGUF.
 pub const QWEN35_2B: ModelFile = ModelFile {
@@ -181,6 +205,14 @@ pub const QWEN35_2B: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
     size: 1_280_835_840,
     sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+};
+
+/// Vision projector for Qwen3.5-2B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_2B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-2B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 668_227_264,
+    sha256: "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
 };
 
 /// Qwen3.5-4B: a dense model whose blocks are 24 linear attention and 8 full
@@ -193,6 +225,14 @@ pub const QWEN35_4B: ModelFile = ModelFile {
     sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
 };
 
+/// Vision projector for Qwen3.5-4B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_4B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-4B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 672_423_616,
+    sha256: "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+};
+
 /// Qwen3.5-9B: the same dense geometry as the 4B (24 linear and 8 full
 /// attention blocks) with wider tensors, in unsloth's Q4_K_M GGUF.
 pub const QWEN35_9B: ModelFile = ModelFile {
@@ -200,6 +240,14 @@ pub const QWEN35_9B: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
     size: 5_680_522_464,
     sha256: "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+};
+
+/// Vision projector for Qwen3.5-9B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_9B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-9B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 918_166_080,
+    sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
 };
 
 /// SenseNova-Loop-9B: a dense Qwen3.5-style model (linear and full attention in
@@ -210,6 +258,14 @@ pub const SENSENOVA_LOOP_9B: ModelFile = ModelFile {
     url: "https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF/resolve/main/SenseNova-Loop-9B-Q4_K_M.gguf",
     size: 5_818_631_168,
     sha256: "e3b64397ee6f0280004e7c7842df6a49135bdd1497c8bf13b1cf8aaa35fd7e80",
+};
+
+/// Vision projector for SenseNova-Loop-9B (Apache-2.0, authors' F16 mmproj).
+pub const SENSENOVA_LOOP_9B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-SenseNova-Loop-9B-F16.gguf",
+    url: "https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF/resolve/main/mmproj-SenseNova-Loop-9B-F16.gguf",
+    size: 918_165_984,
+    sha256: "1bb6afd085020f555b3dca73b6d2139f3a7b28455228b0f07285d0f0ebc61481",
 };
 
 /// Qwen3.8-27B: a dense model whose blocks are 48 linear attention and 16 full
@@ -225,6 +281,14 @@ pub const QWEN38_27B: ModelFile = ModelFile {
     url: "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M.gguf",
     size: 17_442_399_968,
     sha256: "880a52af8317974f7b4b064a6bc29ff49e188b91aa218e08eea3078b6b1cc673",
+};
+
+/// Vision projector for Qwen3.8-27B (Apache-2.0, bartowski's f16 mmproj).
+pub const QWEN38_27B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Qwen3.8-27B-f16.gguf",
+    url: "https://huggingface.co/bartowski/Qwen3.8-27B-GGUF/resolve/main/mmproj-Qwen3.8-27B-f16.gguf",
+    size: 927_607_008,
+    sha256: "cb0a71fe9b84af2552fc6260acf8e9773a29d115c683aba01c72a7ac537b212b",
 };
 
 /// The tokenizer of Qwen3.8 (a larger vocabulary than Qwen3.5's, so its own file).
@@ -349,6 +413,14 @@ pub const INKLING2_MINI: ModelFile = ModelFile {
     sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
 };
 
+/// Vision projector for Inkling-2-Mini (Apache-2.0, unsloth's F16 mmproj). Not connected yet.
+pub const INKLING2_MINI_MMPROJ: ModelFile = ModelFile {
+    name: "Inkling-2-Mini-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 639_348_160,
+    sha256: "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+};
+
 pub const INKLING2_TOKENIZER: ModelFile = ModelFile {
     name: "Inkling-2-Mini-tokenizer.json",
     url: "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/tokenizer.json",
@@ -391,6 +463,14 @@ pub const GEMMA4_26B_A4B: ModelFile = ModelFile {
     sha256: "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
 };
 
+/// Vision projector for Gemma 4 26B A4B (Apache-2.0 under the Gemma 4 terms, unsloth's F16 mmproj). Not connected yet.
+pub const GEMMA4_26B_A4B_MMPROJ: ModelFile = ModelFile {
+    name: "gemma-4-26B-A4B-it-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 1_193_058_784,
+    sha256: "418a6d8723067cd712235facbbc5cba6c8fbbd413fc1292d2aace5a027d5a42f",
+};
+
 /// NVIDIA Nemotron 3.5 Bolt E4B (openmdw-1.1): `gemma4` with per-layer
 /// embeddings and keys shared by its last 18 layers. unsloth's UD-Q4_K_XL.
 pub const NEMOTRON_BOLT_E4B: ModelFile = ModelFile {
@@ -398,6 +478,14 @@ pub const NEMOTRON_BOLT_E4B: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
     size: 5_060_482_240,
     sha256: "84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6",
+};
+
+/// Vision projector for Nemotron 3.5 Bolt E4B (OpenMDW-1.1, unsloth's F16 mmproj). Not connected yet.
+pub const NEMOTRON_BOLT_E4B_MMPROJ: ModelFile = ModelFile {
+    name: "NVIDIA-Nemotron-3.5-Bolt-E4B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 990_373_568,
+    sha256: "6bc77b7ac2b62cf61bc86757605e45e39f6345373f0a6b76cc5b1ed97f2e233e",
 };
 
 /// NVIDIA Nemotron 3.5 Bolt E2B (openmdw-1.1): the smaller one, with the last
@@ -529,6 +617,14 @@ pub const MUSE_GLIMMER_15_30B: ModelFile = ModelFile {
     sha256: "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
 };
 
+/// Vision projector for Muse Glimmer 1.5 30B (Apache-2.0, the authors' INT4 mmproj). Not connected yet.
+pub const MUSE_GLIMMER_15_30B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    size: 1_664_293_760,
+    sha256: "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+};
+
 /// Qwen3.5-122B-A10B: 48 layers (36 linear, 12 full attention), 256 experts (8 used,
 /// 1 shared), split across 3 GGUF parts in unsloth's Q4_K_M.
 pub const QWEN35_122B_A10B_1: ModelFile = ModelFile {
@@ -550,6 +646,14 @@ pub const QWEN35_122B_A10B_3: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/Q4_K_M/Qwen3.5-122B-A10B-Q4_K_M-00003-of-00003.gguf",
     size: 26_557_874_144,
     sha256: "e3c24b8ebec070bb4f69ea0aca25a16531da7440cd515529953e046882901f97",
+};
+
+/// Vision projector for Qwen3.5-122B-A10B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_122B_A10B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 908_724_960,
+    sha256: "691af71bd41d437ce4a1d989f589c4b492237d702b33819ed8f897f9fae6e725",
 };
 
 /// The MTP layer of Qwen3.5-122B-A10B spans three safetensors shards: shard 37
@@ -620,6 +724,14 @@ pub const QWEN35_397B_A17B_6: ModelFile = ModelFile {
     sha256: "d3bf93bb9fe007910ae9c0fd130d7776d7c6149635c9e7f158312308beb9b754",
 };
 
+/// Vision projector for Qwen3.5-397B-A17B (Apache-2.0, unsloth's F16 mmproj).
+pub const QWEN35_397B_A17B_MMPROJ: ModelFile = ModelFile {
+    name: "Qwen3.5-397B-A17B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-397B-A17B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 918_166_240,
+    sha256: "906de10b2bec29942a8e2003397fa2348cbb5c47b24efc4f6e224529a2d96404",
+};
+
 /// The MTP layer of Qwen3.5-397B-A17B spans the last four safetensors shards (91 to 94).
 pub const QWEN35_397B_A17B_MTP_1: ModelFile = ModelFile {
     name: "Qwen3.5-397B-A17B-mtp-00091-of-00094.safetensors",
@@ -671,6 +783,14 @@ pub const QWEN4_35B_A3B_3: ModelFile = ModelFile {
     url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
     size: 4_897_230_240,
     sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+};
+
+/// Vision projector for Qwen4-35B-A3B (Apache-2.0, ggml-org's Q8_0 mmproj). Not connected yet.
+pub const QWEN4_35B_A3B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+    url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+    size: 614_194_208,
+    sha256: "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491",
 };
 
 /// The tokenizer of Qwen4-35B-A3B: the `tokenizer-compat` build, readable by the
@@ -728,12 +848,77 @@ pub const GLM53_FLASH_6: ModelFile = ModelFile {
     sha256: "c6ba510fafc1e12cc0addbc361a329c0c592ab96980098e7e25e107d8faa983e",
 };
 
+/// Vision projector for GLM-5.3-Flash (MIT, unsloth's F16 mmproj). Not connected yet.
+pub const GLM53_FLASH_MMPROJ: ModelFile = ModelFile {
+    name: "GLM-5.3-Flash-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 1_128_047_296,
+    sha256: "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947",
+};
+
 pub const GLM53_FLASH_TOKENIZER: ModelFile = ModelFile {
     name: "GLM-5.3-Flash-tokenizer.json",
     url: "https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/main/tokenizer.json",
     size: 20_217_442,
     sha256: "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
 };
+
+/// OpenAI's Whisper small (Apache-2.0), used for speech to text on the CPU.
+/// Every file is prefixed with `whisper-small-` so it can live beside the other
+/// models' weights, configs and tokenizers without a name clash.
+/// Sizes and hashes are those of Hugging Face revision
+/// `973afd24965f72e36ca33b3055d56a652f456b4d`.
+pub const WHISPER_SMALL: [ModelFile; 4] = [
+    ModelFile {
+        name: "whisper-small-config.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/config.json",
+        size: 1_967,
+        sha256: "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4",
+    },
+    ModelFile {
+        name: "whisper-small-tokenizer.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json",
+        size: 2_480_466,
+        sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+    },
+    ModelFile {
+        name: "whisper-small-preprocessor_config.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/preprocessor_config.json",
+        size: 184_990,
+        sha256: "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666",
+    },
+    ModelFile {
+        name: "whisper-small-model.safetensors",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/model.safetensors",
+        size: 966_995_080,
+        sha256: "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b",
+    },
+];
+
+/// PaddlePaddle's PP-OCRv6 tiny (Apache-2.0), used to read scanned PDF pages on the CPU:
+/// the detector, the recognizer and the latter's `inference.yml`, which holds its
+/// dictionary. From `PaddlePaddle/PP-OCRv6_tiny_det_onnx` (revision `2ba1506c`) and
+/// `PaddlePaddle/PP-OCRv6_tiny_rec_onnx` (revision `2612ab37`) on Hugging Face.
+pub const PPOCR: [ModelFile; 3] = [
+    ModelFile {
+        name: "ppocr-v6-tiny-det.onnx",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx",
+        size: 1_780_590,
+        sha256: "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8",
+    },
+    ModelFile {
+        name: "ppocr-v6-tiny-rec.onnx",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx",
+        size: 4_462_639,
+        sha256: "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6",
+    },
+    ModelFile {
+        name: "ppocr-v6-tiny-rec.yml",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml",
+        size: 55_571,
+        sha256: "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1",
+    },
+];
 
 /// An orientative rating, 1 to 4 stars, of what a model does; `None` is no data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -743,8 +928,16 @@ pub struct Stars {
     pub agents: Option<u8>,
 }
 
+/// What a model takes besides text. Video goes in as frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Media {
+    pub image: bool,
+    pub video: bool,
+    pub audio: bool,
+}
+
 /// The models the network can run; the CLI picks one by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, clap::ValueEnum)]
 pub enum ModelId {
     #[value(name = "qwen3-30b-a3b")]
     Qwen3_30bA3b,
@@ -1239,6 +1432,48 @@ impl ModelId {
         }
     }
 
+    /// The vision projector (`mmproj`) of this model, if it supports vision.
+    pub fn mmproj(self) -> Option<ModelFile<'static>> {
+        match self {
+            ModelId::Qwen35_0_8b => Some(QWEN35_0_8B_MMPROJ),
+            ModelId::Qwen35_2b => Some(QWEN35_2B_MMPROJ),
+            ModelId::Qwen35_4b => Some(QWEN35_4B_MMPROJ),
+            ModelId::Qwen35_9b => Some(QWEN35_9B_MMPROJ),
+            ModelId::Qwen35_35bA3b => Some(QWEN35_35B_A3B_MMPROJ),
+            ModelId::Qwen35_122bA10b => Some(QWEN35_122B_A10B_MMPROJ),
+            ModelId::Qwen35_397bA17b => Some(QWEN35_397B_A17B_MMPROJ),
+            ModelId::Qwen36_35bA3b => Some(QWEN36_35B_A3B_MMPROJ),
+            ModelId::Qwen38_27b => Some(QWEN38_27B_MMPROJ),
+            ModelId::SenseNovaLoop9b => Some(SENSENOVA_LOOP_9B_MMPROJ),
+            _ => None,
+        }
+    }
+
+    /// The vision projector published for this model while its image path is not
+    /// connected: pinned, but not part of `mmproj()`, `media()` or the catalogue files.
+    #[allow(dead_code)] // Wired by the task that connects these families.
+    pub fn unconnected_mmproj(self) -> Option<ModelFile<'static>> {
+        match self {
+            ModelId::Gemma4_26bA4b => Some(GEMMA4_26B_A4B_MMPROJ),
+            ModelId::MuseGlimmer15_30b => Some(MUSE_GLIMMER_15_30B_MMPROJ),
+            ModelId::Glm53Flash => Some(GLM53_FLASH_MMPROJ),
+            ModelId::Qwen4_35bA3b => Some(QWEN4_35B_A3B_MMPROJ),
+            ModelId::Inkling2Mini => Some(INKLING2_MINI_MMPROJ),
+            ModelId::NemotronBoltE4b => Some(NEMOTRON_BOLT_E4B_MMPROJ),
+            _ => None,
+        }
+    }
+
+    /// What this model accepts besides text.
+    pub fn media(self) -> Media {
+        let vision = self.mmproj().is_some();
+        Media {
+            image: vision,
+            video: vision,
+            audio: false,
+        }
+    }
+
     /// The small model a client drafts with, if the model has no draft of
     /// its own.
     pub fn draft(self) -> Option<ModelFile<'static>> {
@@ -1287,6 +1522,11 @@ impl ModelId {
         matches!(self, ModelId::Hy3 | ModelId::Glm53Flash)
     }
 
+    /// Whether the model reads images.
+    pub fn sees_images(self) -> bool {
+        self.media().image
+    }
+
     /// Whether the model's cache can drop its last positions, as speculation
     /// does with a rejected proposal. The linear blocks of Qwen3.5 and Qwen3.6
     /// keep a state that has folded the positions in, but `Recurrent::truncate`
@@ -1326,7 +1566,8 @@ pub fn model_files(id: Option<ModelId>) -> Vec<ModelFile<'static>> {
     }
 }
 
-/// The names of every file of the catalogue: GGUFs, MTP shards, tokenizers and the draft.
+/// The names of every file of the catalogue: GGUFs, MTP shards, tokenizers, the draft, the
+/// mmproj files and Whisper.
 pub fn catalogue_file_names() -> std::collections::BTreeSet<&'static str> {
     let mut names = std::collections::BTreeSet::from([DRAFT.name]);
     for model in <ModelId as clap::ValueEnum>::value_variants() {
@@ -1336,9 +1577,11 @@ pub fn catalogue_file_names() -> std::collections::BTreeSet<&'static str> {
                 .iter()
                 .chain(model.mtp_files())
                 .chain([&model.tokenizer()])
+                .chain(model.mmproj().iter())
                 .map(|file| file.name),
         );
     }
+    names.extend(WHISPER_SMALL.iter().chain(&PPOCR).map(|file| file.name));
     names
 }
 
@@ -1432,13 +1675,17 @@ pub(crate) fn first_ok<S: std::fmt::Display, T>(
 }
 
 /// `huggingface.co/<owner>/<repo>/resolve/main/<file>` as ModelScope serves it. Zhipu's
-/// organisation is `zai-org` on Hugging Face and `ZhipuAI` on ModelScope.
+/// organisation is `zai-org` on Hugging Face and `ZhipuAI` on ModelScope; Whisper small
+/// lives at `openai-mirror/whisper-small` on ModelScope.
 fn modelscope_mirror(url: &str) -> Option<String> {
     let path = url.strip_prefix("https://huggingface.co/")?;
     let (owner_repo, file) = path.split_once("/resolve/main/")?;
-    let owner_repo = owner_repo
-        .strip_prefix("zai-org/")
-        .map_or_else(|| owner_repo.to_string(), |name| format!("ZhipuAI/{name}"));
+    let owner_repo = match owner_repo {
+        "openai/whisper-small" => "openai-mirror/whisper-small".to_string(),
+        _ => owner_repo
+            .strip_prefix("zai-org/")
+            .map_or_else(|| owner_repo.to_string(), |name| format!("ZhipuAI/{name}")),
+    };
     Some(format!(
         "https://www.modelscope.cn/models/{owner_repo}/resolve/master/{file}"
     ))
@@ -1961,11 +2208,15 @@ fn download_from(
 }
 
 pub(crate) fn sha256_hex(path: &Path) -> Result<String> {
-    sha256_hex_counting(path, |_| {})
+    sha256_hex_watched(path, |_| Ok(()))
 }
 
-/// `sha256_hex`, telling `on_read` how many bytes each read brought.
-pub(crate) fn sha256_hex_counting(path: &Path, mut on_read: impl FnMut(u64)) -> Result<String> {
+/// `sha256_hex`, telling `on_read` how many bytes each read brought; an error of
+/// `on_read` stops the reading.
+pub(crate) fn sha256_hex_watched(
+    path: &Path,
+    mut on_read: impl FnMut(u64) -> Result<()>,
+) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -1975,7 +2226,7 @@ pub(crate) fn sha256_hex_counting(path: &Path, mut on_read: impl FnMut(u64)) -> 
             break;
         }
         hasher.update(&buf[..n]);
-        on_read(n as u64);
+        on_read(n as u64)?;
     }
     Ok(hex_of(hasher))
 }
@@ -2044,6 +2295,7 @@ mod tests {
     fn mirrors_map_urls_to_their_sources() {
         let hf = "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf";
         let zai = "https://huggingface.co/zai-org/GLM-4.7-Flash/resolve/main/model-00048-of-00048.safetensors";
+        let whisper = WHISPER_SMALL[0].url;
         let cuda = crate::cuda_libs::LIBS[0].archive.url;
         let local = "http://127.0.0.1:1234/file";
         for (url, want) in [
@@ -2061,10 +2313,34 @@ mod tests {
                     "https://www.modelscope.cn/models/ZhipuAI/GLM-4.7-Flash/resolve/master/model-00048-of-00048.safetensors",
                 ],
             ),
+            (
+                whisper,
+                vec![
+                    whisper,
+                    "https://www.modelscope.cn/models/openai-mirror/whisper-small/resolve/master/config.json",
+                ],
+            ),
             (local, vec![local]),
             (cuda, vec![cuda]),
         ] {
             assert_eq!(mirrors(url), want, "{url}");
+        }
+    }
+
+    /// The Hugging Face API on 2026-12-25 confirmed the URL, size and LFS SHA-256
+    /// of `model.safetensors`; the other three are pinned by their downloaded bytes.
+    #[test]
+    fn whisper_small_files_are_pinned_and_catalogued() {
+        let catalogue = catalogue_file_names();
+        for file in WHISPER_SMALL {
+            assert!(file.name.starts_with("whisper-small-"));
+            assert!(
+                file.url
+                    .starts_with("https://huggingface.co/openai/whisper-small/resolve/main/")
+            );
+            assert!(crate::manifest::is_sha256_hex(file.sha256), "{}", file.name);
+            assert!(catalogue.contains(file.name), "{}", file.name);
+            assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
         }
     }
 
@@ -2095,6 +2371,142 @@ mod tests {
                     file.sha256
                 );
             }
+        }
+    }
+
+    /// Hugging Face API verification on 2026-12-25 confirmed the URL, byte size,
+    /// LFS SHA-256 and Apache-2.0 license of every mmproj pin; this test guards
+    /// the local invariants that need no network access.
+    #[test]
+    fn vision_files_are_pinned() {
+        use clap::ValueEnum;
+        let catalogue = catalogue_file_names();
+        let mut non_vision = std::collections::BTreeSet::from([DRAFT.name]);
+        for id in ModelId::value_variants() {
+            non_vision.extend(
+                id.files()
+                    .iter()
+                    .chain(id.mtp_files())
+                    .chain([&id.tokenizer()])
+                    .map(|file| file.name),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ModelId::value_variants() {
+            let Some(file) = id.mmproj() else {
+                continue;
+            };
+            assert!(
+                crate::manifest::is_sha256_hex(file.sha256),
+                "{}: {}",
+                file.name,
+                file.sha256
+            );
+            assert!(file.size > 100_000_000, "{}: {}", file.name, file.size);
+            assert!(
+                file.url.starts_with("https://huggingface.co/"),
+                "{}: {}",
+                file.name,
+                file.url
+            );
+            assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
+            assert!(
+                !non_vision.contains(file.name),
+                "mmproj name collides with another catalogue file: {}",
+                file.name
+            );
+            assert!(
+                seen.insert(file.name),
+                "duplicate mmproj name: {}",
+                file.name
+            );
+            assert!(
+                catalogue.contains(file.name),
+                "missing from catalogue_file_names: {}",
+                file.name
+            );
+        }
+        assert_eq!(seen.len(), 10);
+    }
+
+    /// Hugging Face API verification on 2026-12-28 confirmed the URL, byte size, LFS
+    /// SHA-256 and license of every pin (docs/2026-12-28-issue-253-ficheros-vision.md);
+    /// this test guards the local invariants and that none of them is connected.
+    #[test]
+    fn unconnected_vision_files_are_pinned() {
+        use clap::ValueEnum;
+        let catalogue = catalogue_file_names();
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ModelId::value_variants() {
+            let Some(file) = id.unconnected_mmproj() else {
+                continue;
+            };
+            assert!(id.mmproj().is_none(), "{id} is already connected");
+            assert!(!id.media().image, "{id} must not announce images yet");
+            assert!(
+                crate::manifest::is_sha256_hex(file.sha256),
+                "{}: {}",
+                file.name,
+                file.sha256
+            );
+            assert!(file.size > 100_000_000, "{}: {}", file.name, file.size);
+            assert!(
+                file.url.starts_with("https://huggingface.co/"),
+                "{}: {}",
+                file.name,
+                file.url
+            );
+            assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
+            assert!(
+                !catalogue.contains(file.name),
+                "unconnected mmproj is already a catalogue file: {}",
+                file.name
+            );
+            assert!(
+                seen.insert(file.name),
+                "duplicate mmproj name: {}",
+                file.name
+            );
+        }
+        assert_eq!(seen.len(), 6);
+        assert_eq!(
+            ModelId::Qwen4_35bA3b.unconnected_mmproj(),
+            Some(QWEN4_35B_A3B_MMPROJ)
+        );
+        assert_eq!(ModelId::NemotronBoltE2b.unconnected_mmproj(), None);
+    }
+
+    #[test]
+    fn media_follows_the_vision_file() {
+        use clap::ValueEnum;
+        for id in ModelId::value_variants() {
+            let has_vision = id.mmproj().is_some();
+            assert_eq!(
+                id.media(),
+                Media {
+                    image: has_vision,
+                    video: has_vision,
+                    audio: false,
+                },
+                "{id}"
+            );
+        }
+        assert!(!ModelId::Qwen4_35bA3b.media().image);
+        assert!(!ModelId::Gemma4_26bA4b.media().image);
+    }
+
+    #[test]
+    fn vision_files_are_never_downloaded_with_the_model() {
+        use clap::ValueEnum;
+        for id in ModelId::value_variants() {
+            let Some(mmproj) = id.mmproj() else {
+                continue;
+            };
+            assert!(!id.files().contains(&mmproj), "{id} files()");
+            assert!(
+                !model_files(Some(*id)).contains(&mmproj),
+                "{id} model_files()"
+            );
         }
     }
 
@@ -2283,7 +2695,7 @@ mod tests {
             sha256: "00",
         };
         let err = download(&file, dir.path(), |_| {}).unwrap_err();
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(format!("{err:#}").contains("checksum mismatch"), "{err:#}");
         assert!(!dir.path().join("m.gguf").exists());
         assert!(!dir.path().join("m.gguf.part").exists());
     }
@@ -2349,7 +2761,10 @@ mod tests {
             sha256: &sha,
         };
         let err = download(&file, dir.path(), |_| {}).unwrap_err();
-        assert!(err.to_string().contains("run again to resume"), "{err}");
+        assert!(
+            format!("{err:#}").contains("run again to resume"),
+            "{err:#}"
+        );
         assert_eq!(
             fs::metadata(dir.path().join("m.gguf.part")).unwrap().len(),
             200_000
@@ -2408,21 +2823,6 @@ mod tests {
             assert!(id.draft().is_none(), "{id}");
             assert!(id.mtp().is_none(), "{id}");
             assert_eq!(id.tokenizer().sha256, QWEN35_TOKENIZER.sha256, "{id}");
-        }
-    }
-
-    /// The small Qwen3.5 models stay off the built-in ladder until the user
-    /// picks a rung for them: the ladder keeps its current models.
-    #[test]
-    fn qwen35_small_are_off_the_builtin_ladder() {
-        let ladder = crate::ladder::Ladder::builtin();
-        for id in [
-            ModelId::Qwen35_0_8b,
-            ModelId::Qwen35_2b,
-            ModelId::Qwen35_4b,
-            ModelId::Qwen35_9b,
-        ] {
-            assert!(ladder.rungs.iter().all(|r| r.id != id), "{id}");
         }
     }
 
@@ -2608,17 +3008,6 @@ mod tests {
         assert_eq!(id.to_string(), "qwen3.6-35b-a3b");
     }
 
-    /// Qwen3.6 stays off the built-in ladder: it does not fit in 15 GB of RAM
-    /// and has no draft, same as Qwen3.5.
-    #[test]
-    fn qwen36_is_off_the_builtin_ladder() {
-        assert!(
-            !crate::ladder::Ladder::builtin()
-                .ids()
-                .contains(&ModelId::Qwen36_35bA3b)
-        );
-    }
-
     /// Qwen3.5-122B-A10B: MoE, 3 parts, 24 KiB KV per position, 156 MB fixed state,
     /// rolls back, no draft, 3 MTP shards.
     #[test]
@@ -2674,6 +3063,47 @@ mod tests {
                 .ids()
                 .contains(&ModelId::Qwen35_397bA17b)
         );
+    }
+
+    /// The columns of what one stage sends the next: the streams of the
+    /// residual times the hidden size of its GGUF, plus the PLE rows of
+    /// `qwen4exp` on their way to its PLE block. A model without an arm here
+    /// does not build: read its header and see that its frames still fit.
+    fn carried_columns(id: ModelId) -> usize {
+        use ModelId::*;
+        match id {
+            Qwen35_0_8b => 1024,
+            NemotronBoltE2b => 1536,
+            Qwen3_30bA3b | Qwen3_30bA3b2507 | Glm47Flash | Qwen35_2b | Qwen35_35bA3b
+            | Qwen36_35bA3b | MiniCpm5_15bA2_5b | Flint1_1 => 2048,
+            Inkling2Mini => 2304,
+            Qwen3_4b | Qwen3_4b2507 | Qwen35_4b | NemotronBoltE4b => 2560,
+            NemotronLightning30bA3b | NemotronCascade3_30bA3b => 2688,
+            Gemma4_26bA4b => 2816,
+            GptOss20b => 2880,
+            Qwen35_122bA10b => 3072,
+            Glm45Air | Qwen35_9b | Qwen35_397bA17b | Hy3 => 4096,
+            Qwen3_14b | Qwen38_27b => 5120,
+            MuseGlimmer15_30b => 6656,
+            Nanbeige43_33b => 7168,
+            MaxwellV1Flash => 4 * 2048,
+            SenseNovaLoop9b => 2 * 4096,
+            Qwen4_35bA3b => 4 * 2048 + 16 * 128,
+            Raon1Mini => 4 * 2560,
+            Glm53Flash => 4 * 4096,
+        }
+    }
+
+    #[test]
+    fn the_widest_stage_message_of_every_model_fits_a_frame() {
+        for &id in <ModelId as clap::ValueEnum>::value_variants() {
+            // A whole chunk of positions, and room for the rest of the request.
+            let bytes = iamule_model::CHUNK * carried_columns(id) * 4 + 4096;
+            assert!(
+                bytes <= iamule_net::MAX_MESSAGE_BYTES,
+                "{id:?}: {bytes} bytes"
+            );
+        }
     }
 
     /// Qwen4-35B-A3B: a mixture of experts with a fixed state, three files and

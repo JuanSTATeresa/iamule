@@ -7,13 +7,16 @@ use i_slint_backend_testing::ElementHandle;
 use iamule_desktop::agents::{ActivityReply, AgentsReply, Entry};
 use iamule_desktop::bridge::{Models, no_data};
 use iamule_desktop::chat::Event;
-use iamule_desktop::chats::{ChatStore, Usage};
+use iamule_desktop::chats::{Attachment, ChatStore, Usage};
 use iamule_desktop::client::Fetch;
 use iamule_desktop::downloads::Downloads;
 use iamule_desktop::library::Library;
 use iamule_desktop::session::{ChatSession, loading};
 use iamule_desktop::status::Status;
-use iamule_desktop::{AppWindow, ChatModelState, KeyValue, Page, StartupMark, StartupRow, Theme};
+use iamule_desktop::view::{self, DownloadQuestion};
+use iamule_desktop::{
+    AppWindow, ChatModelState, KeyValue, Page, PeerRow, StartupMark, StartupRow, Theme, VoteRow,
+};
 use slint::{ComponentHandle, Model};
 
 const FIXTURE: &str = include_str!("fixtures/status.json");
@@ -433,6 +436,19 @@ fn the_global_notice_is_a_band_with_its_text() {
 }
 
 #[test]
+fn the_review_notice_is_a_band_on_home_and_network() {
+    let window = window();
+    let notice = "Revisando los modelos que ya tienes: 12 de 57 GB.";
+    window.set_review_notice(notice.into());
+    for page in [Page::Home, Page::Network] {
+        window.set_page(page);
+        find(&window, notice);
+    }
+    window.set_page(Page::Settings);
+    assert!(missing(&window, notice));
+}
+
+#[test]
 fn the_start_button_fires_start_clicked() {
     let window = window();
     window.set_can_start(true);
@@ -489,6 +505,16 @@ fn the_internet_dialog_offers_connect_local_and_cancel() {
 }
 
 #[test]
+fn the_internet_dialog_says_when_saying_yes_starts_downloads() {
+    let window = window();
+    window.set_confirm_internet(true);
+    let said = "IAMule también descargará por su cuenta lo que necesite del modelo que recomiende la red. Puedes quitarlo en Ajustes.";
+    assert!(missing(&window, said));
+    window.set_confirm_starts_downloads(true);
+    find(&window, said);
+}
+
+#[test]
 fn the_welcome_screen_answers_with_the_mode_and_the_download_box() {
     let window = window();
     window.set_welcome(true);
@@ -506,6 +532,7 @@ fn the_welcome_screen_answers_with_the_mode_and_the_download_box() {
         if unticks {
             click(&window, "Descargar ya el modelo recomendado y compartirlo");
         }
+        assert_eq!(window.get_welcome_download_touched(), unticks);
         click(&window, label);
         assert!(!window.get_welcome(), "{label} closes the screen");
     }
@@ -562,6 +589,100 @@ fn the_startup_page_lists_four_steps_and_offers_to_enter_only_with_a_problem() {
 }
 
 #[test]
+fn the_startup_steps_are_centred_and_stay_put_when_their_texts_change() {
+    let window = window();
+    let row = |label: &str, mark, note: &str| StartupRow {
+        label: label.into(),
+        mark,
+        note: note.into(),
+    };
+    let rows = |mark, note: &str| -> slint::ModelRc<StartupRow> {
+        [
+            row("Arrancando", StartupMark::Done, ""),
+            row("Cargando el modelo", mark, note),
+        ]
+        .as_slice()
+        .into()
+    };
+    window.set_startup_rows(rows(StartupMark::Pending, ""));
+    window.set_startup_visible(true);
+    for (width, height) in [(960, 600), (1920, 1040)] {
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        window.set_startup_rows(rows(StartupMark::Pending, ""));
+        let title = find(&window, "Preparando…").absolute_position();
+        let longest = find(&window, "Cargando el modelo");
+        let (at, size) = (longest.absolute_position(), longest.size());
+        // The label's box is its text's, not a column wider than what is seen.
+        assert!(size.width < 200.0, "{}", size.width);
+        // The title and the icons start the block; the longest label ends it.
+        let right = width as f32 - (at.x + size.width);
+        assert!((title.x - right).abs() <= 2.0, "{} and {right}", title.x);
+        let bottom = height as f32 - (at.y + size.height);
+        assert!((title.y - bottom).abs() <= 2.0, "{} and {bottom}", title.y);
+        window.set_startup_rows(rows(StartupMark::Running, "Una nota bastante larga"));
+        window.set_startup_problem("Está tardando".into());
+        assert_eq!(find(&window, "Preparando…").absolute_position(), title);
+        window.set_startup_problem("".into());
+    }
+}
+
+#[test]
+fn the_columns_of_the_network_tables_line_up_with_their_headers() {
+    let window = window();
+    window.set_page(Page::Network);
+    let peer = |short: &str, text: &str| PeerRow {
+        short: short.into(),
+        hardware: text.into(),
+        serving: text.into(),
+        latency: "12 ms".into(),
+        ..PeerRow::default()
+    };
+    let vote = |short: &str, text: &str| VoteRow {
+        short: short.into(),
+        model: text.into(),
+        accepts: text.into(),
+        ..VoteRow::default()
+    };
+    let long = "Qwen3 4B, Qwen3.5 9B, Qwen3 14B, GLM-4.7 Flash, Qwen3.6 35B, GPT-OSS 20B";
+    window.set_peers([peer("uno", "corto"), peer("dos", long)].as_slice().into());
+    window.set_votes(
+        [vote("tres", "breve"), vote("cuatro", long)]
+            .as_slice()
+            .into(),
+    );
+    for width in [1100, 1920] {
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, 1040));
+        let lefts = |label: &str| -> Vec<f32> {
+            ElementHandle::find_by_accessible_label(&window, label)
+                .map(|e| e.absolute_position().x)
+                .collect()
+        };
+        for (header, short) in [
+            ("Hardware", "corto"),
+            ("Sirve", "corto"),
+            ("Vota por", "breve"),
+            ("Acepta", "breve"),
+        ] {
+            let header_at = lefts(header);
+            assert_eq!(header_at.len(), 1, "{header}");
+            // The text of both columns of a table is found twice per row.
+            for label in [short, long] {
+                assert!(
+                    lefts(label).iter().any(|x| (x - header_at[0]).abs() <= 1.0),
+                    "{header} at {} and {label:?} at {:?}, {width} wide",
+                    header_at[0],
+                    lefts(label)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn the_keyboard_does_not_reach_what_the_startup_page_covers() {
     let window = window();
     window.set_can_start(true);
@@ -612,10 +733,11 @@ fn home_warns_when_nobody_can_connect_and_offers_to_retry() {
 }
 
 #[test]
-fn home_asks_before_moving_up_to_a_bigger_model() {
+fn home_asks_before_downloading_a_model_the_network_can_use() {
     let window = window();
-    assert!(missing(&window, "Cambiar y descargar"));
+    assert!(missing(&window, "Ahora no"));
     window.set_upgrade_model("Qwen3-14B".into());
+    window.set_upgrade_size("3,1 GB".into());
     let (yes, no) = (counter(), counter());
     window.on_upgrade_answered({
         let (yes, no) = (yes.clone(), no.clone());
@@ -624,8 +746,11 @@ fn home_asks_before_moving_up_to_a_bigger_model() {
             answers.set(answers.get() + 1);
         }
     });
-    find(&window, "La red puede con Qwen3-14B.");
-    click(&window, "Cambiar y descargar");
+    find(
+        &window,
+        "La red puede usar Qwen3-14B. Para ayudar, este PC tiene que descargar hasta 3,1 GB.",
+    );
+    click(&window, "Descargar");
     click(&window, "Ahora no");
     assert_eq!((yes.get(), no.get()), (1, 1));
 }
@@ -816,7 +941,7 @@ fn the_home_page_lists_the_agents_and_those_without_a_key() {
     let _models = agents_shown(&window);
     assert_eq!(window.get_agents().row_count(), 3);
     find(&window, "OpenCode");
-    find(&window, "Desconocida (OpenCode)");
+    find(&window, "Programas sin clave (OpenCode)");
     find(&window, "Añadir clave");
 }
 
@@ -931,6 +1056,31 @@ fn deleting_an_agent_asks_first_and_also_works_on_one_without_access() {
         assert_eq!(deleted.borrow().last().map(String::as_str), Some(id));
     }
     assert_eq!(deleted.borrow().len(), 2);
+}
+
+#[test]
+fn programs_without_a_key_are_taken_off_the_list_after_asking() {
+    let window = window();
+    let models = agents_shown(&window);
+    let deleted = calls();
+    window.on_agent_delete({
+        let deleted = deleted.clone();
+        move |id| deleted.borrow_mut().push(id.to_string())
+    });
+    window.set_selected_agent("?opencode".into());
+    show(&models, &window, &agents_fixture());
+    // Not while one of them is being answered: its row would stay.
+    assert!(missing(&window, "Quitar de la lista"));
+    let mut idle = agents_fixture();
+    idle.unknown[0].busy = None;
+    show(&models, &window, &idle);
+    assert!(missing(&window, "Borrar"));
+    click(&window, "Quitar de la lista");
+    click(&window, "Cancelar");
+    assert!(deleted.borrow().is_empty(), "nothing before the answer");
+    click(&window, "Quitar de la lista");
+    click(&window, "Confirmar que se quita");
+    assert_eq!(*deleted.borrow(), ["?opencode"]);
 }
 
 #[test]
@@ -1090,7 +1240,14 @@ fn home_shown(session: &ChatSession) -> (AppWindow, Models) {
     let window = window();
     let models = attach(&window);
     window.set_page(Page::Home);
-    models.show_chat(&window, session, Some(&fixture()), None, NOW);
+    models.show_chat(
+        &window,
+        session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
     models.show_summary(Some(&fixture()));
     show(&models, &window, &agents_fixture());
     (window, models)
@@ -1111,7 +1268,7 @@ fn a_working_agent_shows_for_how_long() {
     let (_dir, session) = session_answered();
     let window = window();
     let models = attach(&window);
-    models.show_chat(&window, &session, None, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW, &view::Duty::default());
     // 1765000000 is 3 minutes after the busy agent of the fixture started.
     models.show_agents(
         &window,
@@ -1175,6 +1332,21 @@ fn nothing_is_sent_with_an_empty_message() {
 }
 
 #[test]
+fn editing_a_queued_question_says_which_one() {
+    let (_dir, mut session) = session_answered();
+    assert!(session.queue_send("luego", 1_765_000_002));
+    let asked = session.queued().next().unwrap().asked.to_string();
+    let (window, _models) = home_shown(&session);
+    let editing = calls();
+    window.on_chat_queue_editing({
+        let editing = editing.clone();
+        move |id| editing.borrow_mut().push(id.to_string())
+    });
+    click(&window, "Editar");
+    assert_eq!(*editing.borrow(), [asked]);
+}
+
+#[test]
 fn while_answering_the_button_stops() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
@@ -1184,7 +1356,7 @@ fn while_answering_the_button_stops() {
         move || stops.set(stops.get() + 1)
     });
     window.set_chat_busy(true);
-    assert!(missing(&window, "Enviar"));
+    find(&window, "Enviar");
     click(&window, "Detener");
     assert_eq!(stops.get(), 1);
 }
@@ -1201,7 +1373,6 @@ fn a_question_at_startup_shows_that_the_model_is_loading() {
     let (window, _models) = home_shown(&session);
     find(&window, &loading());
     find(&window, "Detener");
-    assert!(missing(&window, "Enviar"));
 }
 
 #[test]
@@ -1219,15 +1390,175 @@ fn a_failed_question_shows_why_and_retry_fires_chat_retry() {
         let retries = retries.clone();
         move || retries.set(retries.get() + 1)
     });
-    click(&window, "Reintentar");
+    click(&window, AGAIN);
     assert_eq!(retries.get(), 1);
 }
 
 #[test]
-fn a_good_chat_has_no_retry() {
+fn a_good_chat_can_write_its_last_answer_again_and_shows_no_failure() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
-    assert!(missing(&window, "Reintentar"));
+    find(&window, AGAIN);
+    assert!(missing(&window, "Has parado la respuesta."));
+}
+
+#[test]
+fn a_half_written_answer_that_failed_says_so_once_at_its_foot() {
+    let (_dir, mut session) = empty_session();
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    session.on_event(generation, Event::Text("Mad".into()), 1_765_000_001);
+    let why = "12D3KooWx, which was writing the answer, stopped: no word for 60s";
+    session.on_event(generation, Event::Failed(why.into()), 1_765_000_001);
+    let (window, _models) = home_shown(&session);
+    find(
+        &window,
+        "La respuesta se cortó: El equipo que estaba escribiendo la respuesta se ha parado.",
+    );
+    assert!(missing(
+        &window,
+        "No se pudo responder: El equipo que estaba escribiendo la respuesta se ha parado."
+    ));
+    find(&window, AGAIN);
+}
+
+#[test]
+fn a_stopped_question_offers_to_answer_it() {
+    let (_dir, mut session) = empty_session();
+    session.send("hola", 1_765_000_000).unwrap();
+    session.stop(1_765_000_001);
+    let (window, _models) = home_shown(&session);
+    find(&window, "Has parado la respuesta.");
+    let retries = counter();
+    window.on_chat_retry({
+        let retries = retries.clone();
+        move || retries.set(retries.get() + 1)
+    });
+    click(&window, AGAIN);
+    assert_eq!(retries.get(), 1);
+}
+
+/// Moves the mouse over the button to answer again of `session`, and presses it.
+fn answer_again_with_the_mouse(session: &ChatSession) {
+    use slint::platform::{PointerEventButton::Left, WindowEvent};
+    let (window, _models) = home_shown(session);
+    let retries = counter();
+    window.on_chat_retry({
+        let retries = retries.clone();
+        move || retries.set(retries.get() + 1)
+    });
+    let button = find(&window, AGAIN);
+    let (at, size) = (button.absolute_position(), button.size());
+    let position = slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+    let w = window.window();
+    for _ in 0..3 {
+        w.dispatch_event(WindowEvent::PointerMoved { position });
+        assert_eq!(find(&window, AGAIN).absolute_position(), at);
+    }
+    w.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: Left,
+    });
+    w.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: Left,
+    });
+    assert_eq!(retries.get(), 1);
+}
+
+#[test]
+fn the_button_to_answer_again_stays_under_the_mouse_after_a_stop() {
+    let (_dir, mut session) = empty_session();
+    session.send("hola", 1_765_000_000).unwrap();
+    session.stop(1_765_000_001);
+    answer_again_with_the_mouse(&session);
+}
+
+#[test]
+fn the_button_to_answer_again_stays_under_the_mouse_below_an_answer() {
+    let (_dir, session) = session_answered();
+    answer_again_with_the_mouse(&session);
+}
+
+#[test]
+fn a_long_failure_is_shown_whole_in_a_narrow_window() {
+    let (_dir, mut session) = empty_session();
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    let why = "a reason that does not fit in one line ".repeat(8);
+    session.on_event(
+        generation,
+        Event::Failed(why.as_str().into()),
+        1_765_000_001,
+    );
+    let (window, _models) = home_shown(&session);
+    window.window().set_size(slint::PhysicalSize::new(960, 700));
+    let said = format!("No se pudo responder: {why}");
+    let wide = find(&window, &said).size().height;
+    window.window().set_size(slint::PhysicalSize::new(720, 700));
+    let narrow = find(&window, &said).size().height;
+    // Every line is inside: narrower, it takes more of them.
+    assert!(narrow > wide, "{narrow} {wide}");
+}
+
+#[test]
+fn audio_can_always_be_attached_and_images_only_if_the_model_sees() {
+    let (_dir, mut session) = empty_session();
+    let (window, models) = home_shown(&session);
+    let asked = recorder();
+    window.global::<ChatModelState>().on_attach_only({
+        let asked = asked.clone();
+        move |kind| asked.borrow_mut().push(kind.to_string())
+    });
+    click(&window, "Adjuntar audio");
+    let images = "Este modelo no entiende imágenes";
+    assert_eq!(find(&window, images).accessible_enabled(), Some(false));
+    let mut library = library_fixture();
+    for model in &mut library.models {
+        model.images = model.id == "qwen3-4b";
+    }
+    session.set_model(Some("qwen3-4b".into()));
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
+    click(&window, "Adjuntar imágenes");
+    assert_eq!(asked.borrow().as_slice(), &["2", "1"]);
+}
+
+#[test]
+fn reading_says_how_far_it_is_and_can_be_cancelled() {
+    let (_dir, mut session) = empty_session();
+    session.set_reading(true);
+    session.set_reading_note("Pasando el audio a texto: 42 %".into());
+    let (window, _models) = home_shown(&session);
+    find(&window, "Pasando el audio a texto: 42 %");
+    let cancelled = counter();
+    window.global::<ChatModelState>().on_cancel_reading({
+        let cancelled = cancelled.clone();
+        move || cancelled.set(cancelled.get() + 1)
+    });
+    click(&window, "Cancelar");
+    assert_eq!(cancelled.get(), 1);
+}
+
+#[test]
+fn a_picture_attached_says_who_receives_it() {
+    let (_dir, mut session) = empty_session();
+    session.attach(Attachment {
+        name: "gato.png".into(),
+        images: vec!["AAAA".into()],
+        sight_only: true,
+        ..Attachment::default()
+    });
+    let (window, _models) = home_shown(&session);
+    find(&window, "Fichero adjunto: gato.png");
+    find(
+        &window,
+        "El ordenador que coordina la respuesta recibe las imágenes y los fotogramas del vídeo. El audio original no sale nunca de este PC: solo su texto.",
+    );
 }
 
 #[test]
@@ -1240,7 +1571,14 @@ fn every_message_has_a_copy_button_and_the_chat_one_copies_it_all() {
 
     let store = ChatStore::beside(&dir.path().join("other.key"));
     let empty = spanish_session(store);
-    models.show_chat(&window, &empty, Some(&fixture()), None, NOW);
+    models.show_chat(
+        &window,
+        &empty,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
     assert!(missing(&window, "Copiar chat"));
 }
 
@@ -1399,7 +1737,10 @@ fn the_chat_shows_its_messages_the_model_and_the_context() {
         find(&window, label);
     }
     // The model the selector names answered: no line repeats it.
-    assert!(missing(&window, "Modelo: Auto · qwen3-4b"));
+    assert!(missing(
+        &window,
+        "Modelo: Auto · última respuesta: qwen3-4b"
+    ));
     let mine: Vec<bool> = window.get_chat_messages().iter().map(|m| m.mine).collect();
     assert_eq!(mine, [true, false]);
 }
@@ -1433,22 +1774,64 @@ fn selecting_an_agent_shows_its_detail_and_a_chat_brings_the_chat_back() {
     assert!(missing(&window, "Conexión"));
 }
 
+/// The answered chat of `session_answered` and, after it, a second one titled "adiós",
+/// open; `done` if its answer ended.
+fn two_chats(done: bool) -> (tempfile::TempDir, ChatSession) {
+    let (dir, mut session) = session_answered();
+    session.new_chat(1_765_000_100_000);
+    let (generation, _) = session.send("adiós", 1_765_000_100).unwrap();
+    if done {
+        session.on_event(generation, Event::Text("Chao".into()), 1_765_000_101);
+        session.on_event(generation, Event::Done, 1_765_000_101);
+    }
+    (dir, session)
+}
+
 #[test]
-fn deleting_a_chat_asks_first() {
-    let (_dir, session) = session_answered();
+fn deleting_a_chat_from_the_list_asks_first_naming_it() {
+    let (_dir, session) = two_chats(true);
+    let (window, _models) = home_shown(&session);
+    let (deleted, selected) = (calls(), calls());
+    window.on_chat_delete({
+        let deleted = deleted.clone();
+        move |id| deleted.borrow_mut().push(id.to_string())
+    });
+    window.on_chat_selected({
+        let selected = selected.clone();
+        move |id| selected.borrow_mut().push(id.to_string())
+    });
+    // One place to delete: the list.
+    assert!(missing(&window, "Borrar chat"));
+    click(&window, "Borrar chat: adiós");
+    find(
+        &window,
+        "“adiós” se borra de este equipo y no se puede recuperar.",
+    );
+    click(&window, "Cancelar");
+    assert!(deleted.borrow().is_empty());
+    click(&window, "Borrar chat: adiós");
+    click(&window, "Borrar");
+    assert_eq!(*deleted.borrow(), ["1765000100000"]);
+    // Another one than the open one: it is not chosen.
+    click(&window, "Borrar chat: hola");
+    click(&window, "Borrar");
+    assert_eq!(*deleted.borrow(), ["1765000100000", "1765000000000"]);
+    assert!(selected.borrow().is_empty());
+    assert_eq!(window.get_selected_chat(), "1765000100000");
+}
+
+#[test]
+fn a_chat_that_is_being_answered_can_be_deleted_from_the_list() {
+    let (_dir, session) = two_chats(false);
     let (window, _models) = home_shown(&session);
     let deleted = calls();
     window.on_chat_delete({
         let deleted = deleted.clone();
         move |id| deleted.borrow_mut().push(id.to_string())
     });
-    click(&window, "Borrar chat");
-    assert!(deleted.borrow().is_empty());
-    click(&window, "Cancelar");
-    assert!(deleted.borrow().is_empty());
-    click(&window, "Borrar chat");
+    click(&window, "Borrar chat: adiós");
     click(&window, "Borrar");
-    assert_eq!(*deleted.borrow(), ["1765000000000"]);
+    assert_eq!(*deleted.borrow(), ["1765000100000"]);
 }
 
 #[test]
@@ -1458,10 +1841,10 @@ fn a_new_chat_has_nothing_to_delete() {
     let session = spanish_session(store);
     let (window, _models) = home_shown(&session);
     assert_eq!(window.get_selected_chat(), "");
-    assert!(missing(&window, "Borrar chat"));
+    assert!(missing(&window, "Borrar chat: Chat nuevo"));
     find(
         &window,
-        "Escribe para empezar. El chat se queda en este equipo.",
+        "Escribe para empezar. El chat se guarda en este equipo, y quien responda puede leerlo.",
     );
 }
 
@@ -1540,10 +1923,10 @@ fn a_growing_answer_keeps_the_rows_before_it() {
     let window = window();
     let models = attach(&window);
     session.on_event(g, Event::Text("Mad".into()), 1_765_000_001);
-    models.show_chat(&window, &session, None, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW, &view::Duty::default());
     assert_eq!(window.get_chat_messages().row_count(), 2);
     session.on_event(g, Event::Text("rid".into()), 1_765_000_001);
-    models.show_chat(&window, &session, None, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW, &view::Duty::default());
     let texts: Vec<String> = window
         .get_chat_messages()
         .iter()
@@ -1551,6 +1934,145 @@ fn a_growing_answer_keeps_the_rows_before_it() {
         .collect();
     assert_eq!(texts, ["hola", "Madrid"]);
     assert!(window.get_chat_busy());
+}
+
+#[test]
+fn a_missing_file_is_asked_with_download_and_cancel() {
+    let window = window();
+    let models = attach(&window);
+    let answers: Rc<RefCell<Vec<i32>>> = Rc::default();
+    window.global::<ChatModelState>().on_answer({
+        let answers = answers.clone();
+        move |answer| answers.borrow_mut().push(answer)
+    });
+    models.show_question(
+        &window,
+        Some(DownloadQuestion {
+            title: "Falta un fichero".into(),
+            text: "Texto".into(),
+            download: false,
+            network: false,
+            file: true,
+        }),
+    );
+    find(&window, "Cancelar");
+    click(&window, "Descargar");
+    assert_eq!(*answers.borrow(), [2]);
+}
+
+#[test]
+fn a_model_that_cannot_be_had_offers_auto() {
+    let window = window();
+    let chosen = Rc::new(RefCell::new(Vec::new()));
+    let state = window.global::<ChatModelState>();
+    window.on_chat_model_chosen({
+        let chosen = chosen.clone();
+        move |index| chosen.borrow_mut().push(index)
+    });
+    assert!(missing(&window, "Usar Auto"));
+    state.set_blocked("Nadie lo sirve.".into());
+    find(&window, "Nadie lo sirve.");
+    click(&window, "Usar Auto");
+    assert_eq!(*chosen.borrow(), [0]);
+}
+
+#[test]
+fn pinning_a_model_of_this_pc_asks_first() {
+    let (window, _models) = disk_window();
+    let fired = recorder();
+    window.on_model_pin({
+        let fired = fired.clone();
+        move |id| fired.borrow_mut().push(id.to_string())
+    });
+    let pin = "Fijar este PC a Qwen3.5-0.8B";
+    let question = "Este PC servirá solo Qwen3.5-0.8B, necesite lo que necesite la red, \
+                    hasta que vuelvas a Auto.";
+    assert!(missing(&window, question));
+    click(&window, pin);
+    find(&window, question);
+    click(&window, "Cancelar");
+    assert!(fired.borrow().is_empty());
+    click(&window, pin);
+    click(&window, "Confirmar");
+    assert_eq!(*fired.borrow(), ["qwen3.5-0.8b"]);
+    window.set_read_only(true);
+    assert!(missing(&window, pin));
+}
+
+#[test]
+fn what_this_pc_serves_by_wish_is_said_on_every_page() {
+    let window = window();
+    let fired = counter();
+    // A model loaded for a chat; a pin says "Volver a Auto".
+    let now = "Volver ya a Auto";
+    window.on_back_to_auto({
+        let fired = fired.clone();
+        move || fired.set(fired.get() + 1)
+    });
+    let text = "Tu PC: fijado a Qwen3-4B · sirviendo Qwen3-4B";
+    for page in [
+        Page::Home,
+        Page::Network,
+        Page::Downloads,
+        Page::Credits,
+        Page::Settings,
+        Page::About,
+    ] {
+        window.set_page(page);
+        window.set_this_pc_line(text.into());
+        window.set_has_duty(false);
+        find(&window, text);
+        assert!(missing(&window, now), "{page:?}");
+        window.set_has_duty(true);
+        find(&window, now);
+    }
+    click(&window, now);
+    assert_eq!(fired.get(), 1);
+    // A pin of a node run by hand cannot be changed; a loan of ours can be ended.
+    window.set_read_only(true);
+    let enabled = || find(&window, now).accessible_enabled();
+    window.set_duty_pinned(true);
+    let pinned = find(&window, "Volver a Auto");
+    assert_eq!(pinned.accessible_enabled(), Some(false));
+    window.set_duty_pinned(false);
+    assert_eq!(enabled(), Some(true));
+    window.set_can_back_to_auto(false);
+    assert_eq!(enabled(), Some(false));
+    // A failed order is said wherever the person is, with a band about the duty or not.
+    window.set_has_duty(false);
+    window.set_duty_error("No se pudo guardar".into());
+    for page in [Page::Home, Page::Downloads, Page::About] {
+        window.set_page(page);
+        find(&window, "No se pudo guardar");
+    }
+}
+
+#[test]
+fn the_return_to_auto_is_told_once_with_the_way_back() {
+    let window = window();
+    let (again, seen) = (counter(), counter());
+    window.on_pin_again({
+        let again = again.clone();
+        move || again.set(again.get() + 1)
+    });
+    window.on_unpinned_seen({
+        let seen = seen.clone();
+        move || seen.set(seen.get() + 1)
+    });
+    assert!(missing(&window, "Volver a fijarlo"));
+    let text = "Este PC estaba fijado a Qwen3-4B y ha vuelto a Auto.";
+    window.set_unpinned_text(text.into());
+    window.set_page(Page::Settings);
+    find(&window, text);
+    // Without an API there is nobody to pin it with.
+    assert_eq!(
+        find(&window, "Volver a fijarlo").accessible_enabled(),
+        Some(false)
+    );
+    window.set_can_pin_again(true);
+    click(&window, "Volver a fijarlo");
+    click(&window, "Entendido");
+    assert_eq!((again.get(), seen.get()), (1, 1));
 }
 
 #[test]
@@ -1821,6 +2343,7 @@ fn chat_model_selector_shows_status_and_download_link() {
         Some(&fixture()),
         Some(&library_fixture()),
         NOW,
+        &view::Duty::default(),
     );
     let options: Vec<String> = window
         .get_chat_model_options()
@@ -1857,7 +2380,14 @@ fn chat_model_selector_resolves_rows_by_position_and_links_to_downloads() {
     let models = attach(&window);
     window.set_page(Page::Home);
     let library = library_fixture();
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
 
     // Row 0 is Auto and every other row is the catalogue model in the same position,
     // whatever its label says about its state.
@@ -1874,7 +2404,14 @@ fn chat_model_selector_resolves_rows_by_position_and_links_to_downloads() {
 
     // Waiting for the chosen model shows what happens, apart from the notice, and a link.
     session.set_waiting_notice("Descargando 40 %");
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
     assert!(window.get_chat_action().contains("40 %"));
     assert_eq!(window.get_chat_notice(), "");
     click(&window, "Ver descargas");
@@ -1901,7 +2438,17 @@ fn the_chat_model_picker_filters_by_name_and_chooses_by_position() {
         }
     });
     let library = library_fixture();
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty {
+            can_lend: true,
+            ..view::Duty::default()
+        },
+    );
     let labels: Vec<String> = window
         .get_chat_model_options()
         .iter()
@@ -1952,7 +2499,14 @@ fn the_chat_model_picker_closes_without_choosing() {
         move |_| chosen.set(chosen.get() + 1)
     });
     let library = library_fixture();
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
     let model = window
         .get_chat_model_options()
         .row_data(1)
@@ -1984,15 +2538,29 @@ fn the_question_waiting_for_the_model_is_shown_as_pending() {
     window.set_page(Page::Home);
     let library = library_fixture();
     session.set_model(Some(library.models[0].id.clone()));
-    assert!(session.queue_send("hola"));
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
-    assert_eq!(window.get_chat_pending(), "hola");
+    assert!(session.queue_send("hola", 1_765_000_000));
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
+    assert_eq!(window.get_chat_queue().row_count(), 1);
     find(&window, "Pendiente de enviar: hola");
-    // Dropped (another model): gone from the transcript and given back to the field.
-    session.set_model(None);
+    // Given up: gone from the queue and back to the field.
+    session.cancel_waiting();
     assert_eq!(session.take_discarded().as_deref(), Some("hola"));
-    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
-    assert_eq!(window.get_chat_pending(), "");
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
+    assert_eq!(window.get_chat_queue().row_count(), 0);
 }
 
 /// A window whose updater offers `version` (the switch on).
@@ -2188,12 +2756,26 @@ fn a_failed_download_is_said_only_in_the_chat_of_its_model() {
     let mut status = fixture();
     status.model.chosen = Some("qwen3-4b".into());
     models.show_library(&window, Some(&library));
-    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&status),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
     let state = window.global::<ChatModelState>();
     assert_eq!(state.get_failed(), "");
     assert_eq!(window.get_catalogue_notice(), "La última descarga falló.");
     status.model.chosen = Some("hy3".into());
-    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&status),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
     assert_eq!(state.get_failed(), "La última descarga falló.");
 }
 
@@ -2211,7 +2793,14 @@ fn the_selector_shows_the_download_of_a_model_closed_and_in_its_row() {
         model.downloading = false;
     }
     models.show_library(&window, Some(&library));
-    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&status),
+        Some(&library),
+        NOW,
+        &view::Duty::default(),
+    );
     // The node fetches the layers of a model on its own: the chat is on Auto.
     let downloads = |done: u64| -> Downloads {
         serde_json::from_value(serde_json::json!({"rows": [{
@@ -2261,4 +2850,353 @@ fn a_long_credit_explanation_wraps_inside_the_window() {
     assert!(left + size.width <= 960.0, "{left} + {}", size.width);
     let one_line = find(&window, "Capas servidas").size().height;
     assert!(size.height > one_line, "{} <= {one_line}", size.height);
+}
+
+fn attachment(name: &str) -> Attachment {
+    Attachment {
+        name: name.into(),
+        text: "x".into(),
+        ..Attachment::default()
+    }
+}
+
+fn empty_session() -> (tempfile::TempDir, ChatSession) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let session = spanish_session(store);
+    (dir, session)
+}
+
+const ATTACH: &str = "Adjuntar ficheros de texto, código, PDF, imágenes, audio y vídeo";
+const AGAIN: &str = "Volver a generar la respuesta";
+
+#[test]
+fn the_chips_of_the_attached_files_show_and_go() {
+    let (_dir, mut session) = empty_session();
+    session.attach(attachment("a.txt"));
+    session.attach(attachment("b.txt"));
+    let (window, models) = home_shown(&session);
+    find(&window, "Fichero adjunto: a.txt");
+    let dropped = recorder();
+    window.on_chat_detach({
+        let dropped = dropped.clone();
+        move |at| dropped.borrow_mut().push(at.to_string())
+    });
+    click(&window, "Quitar b.txt");
+    assert_eq!(dropped.borrow().as_slice(), &["1"]);
+    session.detach(1);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    assert!(missing(&window, "Fichero adjunto: b.txt"));
+    find(&window, "Fichero adjunto: a.txt");
+}
+
+#[test]
+fn a_sent_message_keeps_its_chips_and_only_a_failed_one_can_drop_them() {
+    let (_dir, mut session) = empty_session();
+    session.attach(attachment("a.txt"));
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    let (window, models) = home_shown(&session);
+    find(&window, "Fichero adjunto: a.txt");
+    assert!(missing(&window, "Quitar a.txt"));
+    let why = Event::Failed("the answer was cut off".into());
+    session.on_event(generation, why, 1_765_000_001);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    let dropped = counter();
+    window.on_chat_detach_failed({
+        let dropped = dropped.clone();
+        move |_, _| dropped.set(dropped.get() + 1)
+    });
+    click(&window, "Quitar a.txt");
+    assert_eq!(dropped.get(), 1);
+    // Also after another question: it may be why the conversation does not fit.
+    let (generation, _) = session.send("otra", 1_765_000_002).unwrap();
+    session.on_event(generation, Event::Done, 1_765_000_003);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    click(&window, "Quitar a.txt");
+    assert_eq!(dropped.get(), 2);
+}
+
+#[test]
+fn files_can_be_attached_while_answering() {
+    let (_dir, mut session) = empty_session();
+    let (window, models) = home_shown(&session);
+    let asked = counter();
+    window.on_chat_attach({
+        let asked = asked.clone();
+        move || asked.set(asked.get() + 1)
+    });
+    click(&window, ATTACH);
+    assert_eq!(asked.get(), 1);
+    session.send("hola", 1_765_000_000).unwrap();
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    // They go with a question that joins the queue.
+    click(&window, ATTACH);
+    assert_eq!(asked.get(), 2);
+}
+
+#[test]
+fn what_the_model_does_not_take_is_shown_disabled() {
+    let (_dir, session) = empty_session();
+    let (window, _models) = home_shown(&session);
+    let images = find(&window, "Este modelo no entiende imágenes");
+    assert_eq!(images.accessible_enabled(), Some(false));
+}
+
+#[test]
+fn the_privacy_notice_of_attachments_closes_for_good() {
+    let (_dir, session) = empty_session();
+    let (window, _models) = home_shown(&session);
+    let notice = "Los ficheros adjuntos viajan con la conversación: el nodo que coordina \
+                  la respuesta puede leerlos.";
+    assert!(missing(&window, notice));
+    window.set_chat_file_warning(true);
+    find(&window, notice);
+    click(&window, "Entendido");
+    assert!(!window.get_chat_file_warning());
+    assert!(missing(&window, notice));
+}
+
+fn with_code(answer: &str) -> (tempfile::TempDir, ChatSession) {
+    let (dir, mut session) = empty_session();
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    session.on_event(generation, Event::Text(answer.into()), 1_765_000_001);
+    session.on_event(generation, Event::Done, 1_765_000_001);
+    (dir, session)
+}
+
+const SAVED_NOTE: &str = "Se guarda tal como lo escribió el modelo: revísalo antes de abrirlo.";
+
+#[test]
+fn a_block_and_the_whole_answer_can_be_saved() {
+    let (_dir, session) = with_code("mira\n\n```python\nprint(1)\n```");
+    let (window, _models) = home_shown(&session);
+    let saved = recorder();
+    window.on_chat_save_block({
+        let saved = saved.clone();
+        move |number, lang, text| saved.borrow_mut().push(format!("{number} {lang} {text}"))
+    });
+    window.on_chat_save_answer({
+        let saved = saved.clone();
+        move |text| saved.borrow_mut().push(text.to_string())
+    });
+    find(&window, SAVED_NOTE);
+    click(&window, "Guardar código");
+    click(&window, "Guardar como…");
+    assert_eq!(
+        saved.borrow().as_slice(),
+        &["2 python print(1)", "mira\n\n```python\nprint(1)\n```"]
+    );
+    assert!(missing(&window, "Abrir sin scripts"));
+}
+
+#[test]
+fn a_page_or_a_drawing_can_be_opened() {
+    let (_dir, page) = with_code("```html\n<b/>\n```");
+    let (window, models) = home_shown(&page);
+    let opened = recorder();
+    window.on_chat_open_block({
+        let opened = opened.clone();
+        move |lang, text| opened.borrow_mut().push(format!("{lang} {text}"))
+    });
+    click(&window, "Abrir sin scripts");
+    let (_dir, drawing) = with_code("```SVG\n<svg/>\n```");
+    models.show_chat(
+        &window,
+        &drawing,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    click(&window, "Abrir sin scripts");
+    assert_eq!(opened.borrow().as_slice(), &["html <b/>", "SVG <svg/>"]);
+}
+
+#[test]
+fn a_cut_answer_says_so_under_it() {
+    let (_dir, mut session) = empty_session();
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    session.on_event(generation, Event::Text("Mad".into()), 1_765_000_001);
+    session.on_event(generation, Event::Cut, 1_765_000_001);
+    session.on_event(generation, Event::Done, 1_765_000_001);
+    let (window, _models) = home_shown(&session);
+    find(
+        &window,
+        "La respuesta se ha cortado porque ha llegado al límite de longitud.",
+    );
+}
+
+#[test]
+fn nothing_can_be_sent_while_files_are_read() {
+    let (_dir, mut session) = empty_session();
+    let (window, models) = home_shown(&session);
+    let sent = counter();
+    window.on_chat_send({
+        let sent = sent.clone();
+        move |_| sent.set(sent.get() + 1)
+    });
+    find(&window, "Mensaje").set_accessible_value("hola");
+    session.set_reading(true);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    find(&window, "Leyendo los ficheros…");
+    assert_eq!(find(&window, "Enviar").accessible_enabled(), Some(false));
+    session.set_reading(false);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        None,
+        NOW,
+        &view::Duty::default(),
+    );
+    assert!(missing(&window, "Leyendo los ficheros…"));
+    click(&window, "Enviar");
+    assert_eq!(sent.get(), 1);
+}
+
+#[test]
+fn an_answer_can_be_saved_as_pdf() {
+    let long = "Madrid. ".repeat(30);
+    let (_dir, session) = with_code(&long);
+    let (window, _models) = home_shown(&session);
+    let saved = recorder();
+    window.on_chat_save_pdf({
+        let saved = saved.clone();
+        move |text| saved.borrow_mut().push(text.to_string())
+    });
+    click(&window, "Guardar como PDF…");
+    assert_eq!(saved.borrow().as_slice(), &[long.trim()]);
+}
+
+#[test]
+fn the_chat_says_what_this_pc_and_the_network_serve() {
+    let (_dir, mut session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    window.set_page(Page::Home);
+    window.window().set_size(slint::PhysicalSize::new(960, 600));
+    let (mine, network) = (
+        "Tu PC: Qwen3-4B, porque lo elegiste en un chat · vuelve a Auto en 12 min",
+        "La red: Qwen3-4B (2 PC, contando el tuyo)",
+    );
+    window.set_this_pc_line(mine.into());
+    window.set_network_line(network.into());
+    window.set_has_duty(true);
+    let library = library_fixture();
+    session.set_model(Some("qwen3-4b".into()));
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library),
+        NOW,
+        &view::Duty {
+            can_lend: true,
+            ..view::Duty::default()
+        },
+    );
+    find(&window, mine);
+    find(&window, network);
+    find(&window, "Volver ya a Auto");
+    find(
+        &window,
+        "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto.",
+    );
+    // With the list open the box to write in stays inside the window.
+    click(&window, "Modelo del chat");
+    let row = find(&window, "Qwen3-4B");
+    let said = row.accessible_description().unwrap();
+    assert!(
+        said.starts_with("Lo cargará tu PC mientras lo uses · Razonamiento"),
+        "{said}"
+    );
+    let field = find(&window, "Mensaje");
+    let bottom = field.absolute_position().y + field.size().height;
+    assert!(bottom <= 600.0, "{bottom}");
+}
+
+#[test]
+fn switching_chats_while_one_is_answered_shows_only_the_rows_of_the_chosen_one() {
+    let (_dir, mut session) = empty_session();
+    let short = session.open().id;
+    let (generation, _) = session.send("corta", 1_765_000_000).unwrap();
+    session.on_event(generation, Event::Text("breve".into()), 1_765_000_001);
+    session.on_event(generation, Event::Done, 1_765_000_001);
+    session.new_chat(1_765_000_100_000);
+    let long = session.open().id;
+    for n in 0..5 {
+        let (generation, _) = session.send(&format!("larga {n}"), 1_765_000_100).unwrap();
+        session.on_event(generation, Event::Text(format!("vale {n}")), 1_765_000_101);
+        session.on_event(generation, Event::Done, 1_765_000_101);
+    }
+    let (generation, _) = session.send("sigue", 1_765_000_102).unwrap();
+    session.on_event(generation, Event::Text("a medias".into()), 1_765_000_103);
+    let (window, models) = home_shown(&session);
+    let show = |session: &ChatSession| {
+        models.show_chat(
+            &window,
+            session,
+            Some(&fixture()),
+            None,
+            NOW,
+            &view::Duty::default(),
+        )
+    };
+    let texts = || -> Vec<String> {
+        (window.get_chat_messages().iter())
+            .map(|row| row.text.to_string())
+            .collect()
+    };
+    assert_eq!(texts().len(), 12);
+    assert!(session.select(short));
+    // The answer goes on in the other chat.
+    session.on_event(generation, Event::Text(" y sigue".into()), 1_765_000_104);
+    show(&session);
+    assert_eq!(texts(), ["corta", "breve"]);
+    let blocks: Vec<usize> = (window.get_chat_messages().iter())
+        .map(|row| row.blocks.row_count())
+        .collect();
+    assert_eq!(blocks, [0, 1]);
+    find(&window, "breve");
+    assert!(missing(&window, "a medias y sigue"));
+    assert!(session.select(long));
+    show(&session);
+    assert_eq!(texts().len(), 12);
+    assert_eq!(texts()[11], "a medias y sigue");
+    assert!(missing(&window, "breve"));
 }

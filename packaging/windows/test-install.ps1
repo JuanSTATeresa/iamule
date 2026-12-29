@@ -13,6 +13,9 @@ $home_ = Join-Path $root 'home'
 $keyRoot = "HKCU:\Software\IAMuleTest-$PID"
 $envKey = "$keyRoot\Environment"
 $uninstallKey = "$keyRoot\Uninstall"
+$runKey = "$keyRoot\Run"
+$realRun = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$realAutostart = (Get-Item -LiteralPath $realRun).GetValue('IAMule', $null)
 $startMenu = Join-Path $home_ 'StartMenu'
 $installDir = Join-Path $home_ 'Local\Programs\IAMule'
 $configDir = Join-Path $home_ 'Roaming\iamule'
@@ -34,7 +37,7 @@ function Check([string]$name, [scriptblock]$body) {
     if ($result -ne $true) { Fail $name "got: $result" }
     $script:checks++
 }
-function Roots { @('-EnvKey', $envKey, '-UninstallKey', $uninstallKey, '-StartMenuDir', $startMenu) }
+function Roots { @('-EnvKey', $envKey, '-UninstallKey', $uninstallKey, '-StartMenuDir', $startMenu, '-RunKey', $runKey) }
 # Runs a script in a child PowerShell; returns exit code and text.
 function Run-Script([string]$file, [string[]]$more = @()) {
     $text = & powershell -NoProfile -ExecutionPolicy Bypass -File $file @(Roots) @more 2>&1 | Out-String
@@ -54,6 +57,51 @@ function Wait-For([scriptblock]$condition, [int]$seconds) {
     }
     return [bool](& $condition)
 }
+
+# The firewall rules, checked as text (nothing is elevated or changed). What setup.exe
+# runs as administrator is built in its own code, never read from a file that another
+# program of the user could rewrite, and it is the command of firewall.ps1.
+$iss = [IO.File]::ReadAllText((Join-Path $scripts 'iamule.iss'))
+. (Join-Path $scripts 'firewall.ps1')
+$sample = "C:\Users\Jos$([char]0xE9) (test)\IAMule"
+Check 'setup_elevates_no_text_read_from_a_file' {
+    $iss -notmatch 'CommandFile' -and $iss -match 'Command := FirewallCommand\(\);' -and
+    $iss -match "ShellExec\('runas', ExpandConstant\('\{sys\}\\cmd\.exe'\), '/d /c ' \+ Command,"
+}
+Check 'setup_builds_the_command_of_firewall_ps1' {
+    $netsh = Join-Path ([Environment]::GetFolderPath('System')) 'netsh.exe'
+    $templates = @{}
+    foreach ($name in 'FirewallDelete', 'FirewallAdd') {
+        if ($iss -notmatch "  $name = '([^']*)';") { return "no $name in iamule.iss" }
+        $templates[$name] = $Matches[1]
+    }
+    function Line([string]$name, [string]$program) {
+        $templates[$name].Replace('%1', $netsh).Replace('%2', (Join-Path $sample $program))
+    }
+    $built = (Line FirewallDelete 'iamule.exe') + ' & ' + (Line FirewallDelete 'iamule-cuda12.exe') + ' & ' +
+        (Line FirewallAdd 'iamule.exe') + ' && ' + (Line FirewallAdd 'iamule-cuda12.exe')
+    $built -ceq (Get-FirewallCommand $sample)
+}
+# The order in which iamule.iss joins them, and what it puts in them.
+foreach ($line in @(
+    "Netsh := ExpandConstant('{sys}\netsh.exe');",
+    "Folder := RemoveBackslash(WizardDirValue());",
+    "Node := Folder + '\iamule.exe';",
+    "Gpu := Folder + '\iamule-cuda12.exe';",
+    "Removing := FmtMessage(FirewallDelete, [Netsh, Node]) + ' & ' + FmtMessage(FirewallDelete, [Netsh, Gpu]);",
+    "Adding := FmtMessage(FirewallAdd, [Netsh, Node]) + ' && ' + FmtMessage(FirewallAdd, [Netsh, Gpu]);",
+    "Result := Removing + ' & ' + Adding;",
+    "if Pos('%', Folder) > 0 then")) {
+    Check "setup_has: $line" { $iss.Contains($line) }
+}
+Check 'the_firewall_rules_cover_the_programs_that_listen' {
+    $text = Get-FirewallCommand $sample
+    $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$sample\iamule.exe`" enable=yes profile=domain,private,public") -and
+    $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$sample\iamule-cuda12.exe`"") -and
+    $text.Contains("delete rule name=all program=`"$sample\iamule.exe`"")
+}
+# cmd would expand %NAME% even inside quotes: no rule for such a folder.
+Check 'a_folder_with_a_percent_sign_gets_no_firewall_rule' { (Get-FirewallCommand 'C:\100% IAMule') -eq '' }
 
 try {
     New-Item -ItemType Directory -Force $zip, "$home_\Local", "$home_\Roaming" | Out-Null
@@ -359,31 +407,15 @@ try {
         $purged.Code -eq 0 -and -not (Test-Path "$defaultModels\Qwen3-0.6B-Q8_0.gguf") -and
         -not (Test-Path $installDir)
     }
-    # The firewall rules: only when asked, for the programs that listen, and taken out
-    # with the program. The installer only writes the command, which setup.exe runs
-    # elevated before it leaves the marker; -FirewallLog makes the uninstaller record its
-    # commands, so the real firewall is never touched.
+    # The firewall rules are added by setup.exe itself (checked above) and taken out with
+    # the program. -FirewallLog makes the uninstaller record its commands, so the real
+    # firewall is never touched.
     $fwLog = Join-Path $root 'firewall.log'
     $fwResult = Join-Path $root 'setup result.txt'
-    $commandFile = Join-Path $root 'firewall command.txt'
     $marker = "$installDir\firewall.txt"
     function Fw-Lines { @(if (Test-Path -LiteralPath $fwLog) { [IO.File]::ReadAllLines($fwLog) }) }
-    $plain = Install
-    Check 'without_the_firewall_switch_no_rule_is_asked_for' {
-        $plain.Code -eq 0 -and -not (Test-Path $commandFile) -and -not (Test-Path $marker)
-    }
-    $asked = Install @('-FirewallCommandFile', $commandFile, '-ResultFile', $fwResult)
-    Check 'setup_is_given_the_firewall_command_to_elevate_itself' {
-        $text = [IO.File]::ReadAllText($commandFile)
-        $netsh = Join-Path ([Environment]::GetFolderPath('System')) 'netsh.exe'
-        $asked.Code -eq 0 -and -not (Test-Path $marker) -and $text.StartsWith("$netsh ")
-    }
-    Check 'the_firewall_rules_cover_the_programs_that_listen' {
-        $text = [IO.File]::ReadAllText($commandFile)
-        $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$installDir\iamule.exe`" enable=yes profile=domain,private,public") -and
-        $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$installDir\iamule-cuda12.exe`"") -and
-        $text.Contains("delete rule name=all program=`"$installDir\iamule.exe`"")
-    }
+    $plain = Install @('-ResultFile', $fwResult)
+    Check 'the_installer_leaves_no_record_of_rules_it_did_not_add' { $plain.Code -eq 0 -and -not (Test-Path $marker) }
     Check 'an_installation_writes_its_outcome_to_the_result_file' { [IO.File]::ReadAllText($fwResult) -like 'ok *' }
     # What setup.exe leaves once the rules are in.
     Set-Content -LiteralPath $marker -Value 'IAMule'
@@ -399,26 +431,6 @@ try {
     $null = Install
     $null = Uninstall @('-FirewallLog', $fwLog)
     Check 'uninstall_without_rules_asks_for_nothing' { -not (Test-Path $fwLog) -and -not (Test-Path $installDir) }
-
-    # cmd would expand %NAME% even inside quotes: no rule for such a folder.
-    $percent = Join-Path $root '100% IAMule'
-    Remove-Item -LiteralPath $commandFile
-    $odd = Install @('-InstallDir', $percent, '-FirewallCommandFile', $commandFile)
-    Check 'a_folder_with_a_percent_sign_gets_no_firewall_rule' {
-        $odd.Code -eq 0 -and [IO.File]::ReadAllText($commandFile) -eq ''
-    }
-    Remove-Item -LiteralPath $percent -Recurse -Force
-
-    # setup.exe reads the command: the BOM keeps a path with accents from being read as ANSI.
-    $accented = Join-Path $root "Jos$([char]0xE9) IAMule"
-    $tilde = Install @('-InstallDir', $accented, '-FirewallCommandFile', $commandFile)
-    Check 'a_folder_with_an_accent_reaches_the_firewall_command_intact' {
-        $bytes = [IO.File]::ReadAllBytes($commandFile)
-        $tilde.Code -eq 0 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF -and
-        [IO.File]::ReadAllText($commandFile).Contains("program=`"$accented\iamule.exe`"")
-    }
-    Remove-Item -LiteralPath $accented -Recurse -Force
-    $null = Install
 
     # What is not IAMule's stays, in any program folder.
     New-Item -ItemType Directory -Force "$installDir\models" | Out-Null
@@ -472,6 +484,59 @@ try {
         Checked 'inside-program' @('-InstallDir', $new, '-ModelsDir', "$new\models")
     }
     Check 'check_says_not_a_folder' { Checked 'not-a-folder' @('-InstallDir', "$foreign\ggml\thesis.txt") }
+
+    # Start with Windows: turned on once, never put back after the person removes it.
+    function Autostart { if (Test-Path -LiteralPath $runKey) { (Get-Item -LiteralPath $runKey).GetValue('IAMule', $null) } }
+    $autoMarker = "$configDir\autostart-set"
+    function Forget-Autostart {
+        Remove-ItemProperty -LiteralPath $runKey -Name IAMule -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $autoMarker -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "$zip\iamule-app.exe" -ErrorAction SilentlyContinue
+    Forget-Autostart
+    $null = Install
+    Check 'without_the_app_nothing_starts_with_windows' { $null -eq (Autostart) -and -not (Test-Path $autoMarker) }
+    Copy-Item $standIn "$zip\iamule-app.exe"
+    $null = Install
+    $expected = "`"$installDir\iamule-app.exe`" --background"
+    Check 'the_first_installation_starts_the_app_with_windows_in_the_background' {
+        (Autostart) -eq $expected -and (Test-Path $autoMarker)
+    }
+    Remove-ItemProperty -LiteralPath $runKey -Name IAMule
+    $null = Install
+    $null = Update
+    Check 'what_the_person_removed_is_not_put_back' { $null -eq (Autostart) }
+    $gone = Uninstall
+    Check 'uninstall_forgets_that_it_was_turned_on' { $gone.Code -eq 0 -and -not (Test-Path $autoMarker) }
+    $null = Install
+    Check 'a_new_installation_turns_it_on_again' { (Autostart) -eq $expected }
+    $gone = Uninstall
+    Check 'uninstall_removes_the_autostart' { $gone.Code -eq 0 -and $null -eq (Autostart) }
+    # An installation from before this existed: its first update turns it on.
+    $null = Install
+    Forget-Autostart
+    $null = Update
+    Check 'the_first_update_of_an_earlier_installation_turns_it_on' { (Autostart) -eq $expected }
+    Forget-Autostart
+    Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value 'C:\elsewhere'
+    $null = Update
+    Check 'updating_a_copy_that_is_not_the_installation_leaves_the_start_alone' {
+        $null -eq (Autostart) -and -not (Test-Path $autoMarker)
+    }
+    Set-ItemProperty -LiteralPath $uninstallKey -Name InstallLocation -Value $installDir
+    $null = Install
+    $moved = Join-Path $root 'moved IAMule'
+    $null = Install @('-InstallDir', $moved)
+    Check 'the_start_follows_the_program_to_another_folder' { (Autostart) -eq "`"$moved\iamule-app.exe`" --background" }
+    Remove-ItemProperty -LiteralPath $runKey -Name IAMule
+    $gone = Uninstall
+    Check 'the_uninstaller_of_a_folder_no_longer_in_use_does_not_forget_what_was_turned_off' {
+        $gone.Code -ne 0 -and (Test-Path $autoMarker)
+    }
+    Check 'the_real_start_of_this_user_is_untouched' {
+        (Get-Item -LiteralPath $realRun).GetValue('IAMule', $null) -eq $realAutostart
+    }
 
     Write-Host "PASS: $checks checks"
 } catch {

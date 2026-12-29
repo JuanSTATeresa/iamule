@@ -4,10 +4,7 @@
 # panel, if the app is not in the archive) and an entry in "Installed apps". Models
 # are never moved or copied.
 #
-# -FirewallCommandFile (setup.exe's ticked box) writes to that file the command that adds
-# the firewall rules that let other nodes connect, for setup.exe to run elevated itself
-# (its prompt then shows in front). A normal installation writes its outcome to
-# -ResultFile too, which setup.exe shows.
+# A normal installation writes its outcome to -ResultFile too, which setup.exe shows.
 #
 # -Check installs nothing: it says whether -InstallDir and -ModelsDir can be used, `ok`,
 # or why not as a short code (`taken cuda, ggml`, `inside-program`, `not-a-folder`) with
@@ -16,6 +13,11 @@
 #
 # The root parameters only change where it writes; the tests use them so the real PATH,
 # Start menu and registry stay untouched. -NoLaunch keeps it from opening the app at the end.
+#
+# IAMule starts with Windows, in the background: a value in the user's Run key, written
+# once per installation (a marker in the configuration says so), so that an update never
+# puts back what the person removed. -RunKey is where; only the real installation (the
+# default -UninstallKey) writes the real one.
 #
 # -Update is what the app (and `iamule update`) run once a release is downloaded and its
 # signature checked: it writes `running` to -ResultFile at once (the app waits for that
@@ -32,16 +34,19 @@ param(
     [string]$StartMenuDir = [Environment]::GetFolderPath('Programs'),
     [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule'),
     [switch]$NoLaunch,
-    [string]$FirewallCommandFile = '',
     [switch]$Check,
     [switch]$Update,
     [int]$WaitPid = 0,
     [string]$ResultFile = '',
     [switch]$Pause,
     # setup.exe: say which operation is next, for its list of steps.
-    [switch]$Steps
+    [switch]$Steps,
+    [string]$RunKey = ''
 )
 $ErrorActionPreference = 'Stop'
+if (-not $RunKey -and $UninstallKey -eq 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule') {
+    $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+}
 
 function Step([string]$name) { if ($Steps) { Write-Host "##step $name" } }
 
@@ -184,6 +189,25 @@ function Get-Kilobytes {
     [int][Math]::Ceiling(($files | Measure-Object Length -Sum).Sum / 1KB)
 }
 
+# Turns on starting with Windows the first time; later only moves what is still there to
+# the program's folder. A failure here never fails the installation.
+function Set-Autostart {
+    $app = Join-Path $InstallDir 'iamule-app.exe'
+    if (-not $RunKey -or -not (Test-Path -LiteralPath $app)) { return }
+    try {
+        $command = "`"$app`" --background"
+        $marker = Join-Path $ConfigDir 'autostart-set'
+        if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
+        $current = (Get-Item -LiteralPath $RunKey).GetValue('IAMule', $null)
+        if ((Test-Path -LiteralPath $marker) -and $null -eq $current) { return }
+        Set-ItemProperty -LiteralPath $RunKey -Name 'IAMule' -Value $command -Type String
+        New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+        [IO.File]::WriteAllText($marker, '')
+    } catch {
+        Write-Host "IAMule will not start with Windows: $($_.Exception.Message)"
+    }
+}
+
 if ($Update) {
     $failure = $null
     try {
@@ -198,6 +222,7 @@ if ($Update) {
             ((Get-ItemProperty -LiteralPath $UninstallKey).InstallLocation -ieq $InstallDir)) {
             Set-ItemProperty -LiteralPath $UninstallKey -Name 'DisplayVersion' -Value $version
             Set-ItemProperty -LiteralPath $UninstallKey -Name 'EstimatedSize' -Value (Get-Kilobytes) -Type DWord
+            Set-Autostart
         }
         $outcome = "ok $version"
         Write-Host "IAMule $version installed in $InstallDir"
@@ -324,6 +349,7 @@ foreach ($name in $entry.Keys) {
 Set-ItemProperty -LiteralPath $UninstallKey -Name 'EstimatedSize' -Value (Get-Kilobytes) -Type DWord
 Set-ItemProperty -LiteralPath $UninstallKey -Name 'NoModify' -Value 1 -Type DWord
 Set-ItemProperty -LiteralPath $UninstallKey -Name 'NoRepair' -Value 1 -Type DWord
+Set-Autostart
 
 # 7. Models: point at the folder, never move or copy anything.
 function Write-Pointer([string]$folder) {
@@ -339,13 +365,7 @@ if ($ModelsDir) {
     if ($LASTEXITCODE -ne 0) { throw "iamule models --adopt failed" }
 }
 
-# 8. The firewall rules.
-if ($FirewallCommandFile) {
-    . (Join-Path $InstallDir 'firewall.ps1')
-    [IO.File]::WriteAllText($FirewallCommandFile, (Get-FirewallCommand $InstallDir), (New-Object Text.UTF8Encoding($true)))
-}
-
-# 9. What next.
+# 8. What next.
 $modelsFolder = (& (Join-Path $InstallDir 'iamule.exe') models --dir) -join ' '
 if ($LASTEXITCODE -ne 0) { throw "iamule models --dir failed" }
 Write-Result "ok $version"

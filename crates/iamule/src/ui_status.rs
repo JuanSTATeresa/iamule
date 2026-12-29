@@ -28,6 +28,7 @@ use crate::models::{self, ModelId, Stars};
 use crate::models_dir::{self, ModelsDir};
 use crate::node::{self, CacheStatus};
 use crate::peers::{PeerTable, read_status_json, status_json_file};
+use crate::review::Reviewing;
 use crate::store::{self, PieceStore};
 use crate::ui_network::{self, Holder, NetworkModel, Vote};
 use crate::unix_now;
@@ -128,6 +129,9 @@ pub struct Status {
     /// this node: nothing when none is.
     #[serde(default)]
     pub importing: Option<Importing>,
+    /// The node's review of the models already on this PC: nothing without one.
+    #[serde(default)]
+    pub reviewing: Option<Reviewing>,
 }
 
 /// The progress of importing a local GGUF (`verifying` it, then `importing` its pieces).
@@ -223,16 +227,24 @@ pub(crate) fn network_fit(table: &PeerTable, model: ModelId) -> NetworkFit {
     }
 }
 
-/// The most capable rung the network could serve, if every node that asks said yes, or that
-/// most nodes vote for, when it is above the one `node` (this PC's) serves and it
-/// does not accept it. A node that states no rungs is never asked.
+/// The rung to ask the owner of `node` (this PC's) about, one it does not accept: the
+/// most capable above its own that the network could serve, if every node that asks
+/// said yes, or that most nodes in Auto serve; or else the one most of them serve,
+/// whatever its size. Pinned nodes offer nothing and have no say, as in the node's
+/// own choice. A node that states no rungs is never asked.
 fn upgrade_of(table: &PeerTable, ladder: &Ladder, node: &Holdings) -> Option<ModelId> {
     let served = ladder.rung_of(&node.model)?;
+    if node.accepts == 0 {
+        return None;
+    }
     let affordable = ladder.affordable(&table.offers_after_yes(ladder));
-    let voted = ladder.network_rung(&table.votes(ladder));
-    let best = affordable.into_iter().chain(voted).min()?;
-    (best < served && node.accepts != 0 && !in_mask(node.accepts, best))
-        .then(|| ladder.rungs[best].id)
+    let used = ladder.network_rung(&table.offers(ladder));
+    let bigger = affordable.into_iter().chain(used).min();
+    (bigger.filter(|&rung| rung < served))
+        .into_iter()
+        .chain(used.filter(|&rung| rung != served))
+        .find(|&rung| !in_mask(node.accepts, rung))
+        .map(|rung| ladder.rungs[rung].id)
 }
 
 /// A rung: the pieces the nodes serve and the reserve to coordinate. The two
@@ -433,6 +445,9 @@ pub struct ModelPieces {
     /// does not include; it is still the same snapshot read.
     #[serde(default)]
     pub needed: Vec<(String, u64, bool)>,
+    /// Bytes of the missing ones that no GGUF on disk holds.
+    #[serde(default)]
+    pub not_in_gguf: u64,
 }
 
 /// What is missing, being downloaded, done and failed. The only things that can
@@ -837,6 +852,10 @@ fn model_pieces(id: ModelId, unique: &mut HashMap<String, (u64, bool)>) -> Model
                 .collect()
         })
         .unwrap_or_default();
+    let not_in_gguf = (needed.iter().flatten())
+        .filter(|item| !item.here && !item.in_gguf)
+        .map(|item| item.bytes)
+        .sum();
     let (downloaded, error) = downloaded_of(needed, unique);
     // One directory read per store, not one `metadata` per piece.
     let sizes = inspected.stored_sizes();
@@ -845,6 +864,7 @@ fn model_pieces(id: ModelId, unique: &mut HashMap<String, (u64, bool)>) -> Model
             .map(|(piece, info)| (info.bytes(), inspected.has_in(&sizes, &piece))),
     );
     ModelPieces {
+        not_in_gguf,
         id: id.to_string(),
         pieces,
         downloaded,
@@ -1010,6 +1030,7 @@ pub(crate) fn snapshot(
         network,
         votes,
         importing: Importing::of(ladder.ids()),
+        reviewing: crate::review::reviewing(status_file),
     }
 }
 
@@ -1038,6 +1059,7 @@ fn draft_pieces_at(dirs: &[PathBuf]) -> ModelPieces {
         .any(|missing| missing.name == file.name);
     ModelPieces {
         id: "qwen3-0.6b".into(),
+        not_in_gguf: 0,
         needed: vec![(file.name.to_string(), file.size, here)],
         pieces: Progress::default(),
         downloaded: Progress::of([(file.size, here)]),
@@ -1108,6 +1130,10 @@ pub struct ModelView {
     /// What those occupy.
     #[serde(default)]
     pub lacking_bytes: Memory,
+    /// What of them has to be downloaded: not the pieces the GGUF on disk holds,
+    /// which are cut from it.
+    #[serde(default)]
+    pub to_download: Memory,
     /// Nodes that serve layers of it now (this one and the peers).
     #[serde(default)]
     pub nodes: usize,
@@ -1151,6 +1177,9 @@ pub struct ModelView {
     /// The orientative rating (see [`ModelId::stars`]); no data for the draft.
     #[serde(default)]
     pub stars: Stars,
+    /// Whether it reads images here: the model has vision and so does this platform.
+    #[serde(default)]
+    pub images: bool,
 }
 
 /// The three network rungs, the small draft and the test MoE.
@@ -1356,13 +1385,21 @@ struct Holding {
     percent: f64,
     /// The client files and pieces still missing, with their size.
     lacking: Vec<(String, u64)>,
+    /// The bytes of those a GGUF on disk does not hold.
+    to_download: u64,
 }
 
 /// The state of a model on this PC. `gguf` is whether its verified GGUF is in the
 /// models folder, `pieces` the node pieces cut from it and `client` the client
-/// files and pieces (`name, bytes, here`). A GGUF on disk is never `Missing`: the
+/// files and pieces (`name, bytes, here`), `not_in_gguf` the bytes of the missing
+/// ones it does not hold. A GGUF on disk is never `Missing`: the
 /// node cuts the pieces from it when it uses the model.
-fn holding(gguf: bool, pieces: &Progress, client: &[(String, u64, bool)]) -> Holding {
+fn holding(
+    gguf: bool,
+    pieces: &Progress,
+    client: &[(String, u64, bool)],
+    not_in_gguf: u64,
+) -> Holding {
     let need = Progress::of(client.iter().map(|&(_, bytes, here)| (bytes, here)));
     let client_ready = need.total > 0 && need.count == need.total;
     let cut = pieces.total > 0 && pieces.count == pieces.total;
@@ -1379,11 +1416,16 @@ fn holding(gguf: bool, pieces: &Progress, client: &[(String, u64, bool)]) -> Hol
     } else {
         (Availability::Missing, 0.0)
     };
-    let lacking = (client.iter())
+    let lacking: Vec<(String, u64)> = (client.iter())
         .filter(|(_, _, here)| !here)
         .map(|(name, bytes, _)| (name.clone(), *bytes))
         .collect();
+    let to_download = match gguf {
+        true => not_in_gguf,
+        false => lacking.iter().map(|(_, bytes)| bytes).sum(),
+    };
     Holding {
+        to_download,
         status,
         percent,
         lacking,
@@ -1471,7 +1513,7 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
         .iter()
         .map(|item| {
             let (id, model, role) = (item.id.as_str(), item.model, item.role);
-            let pieces = match model {
+            let mut pieces = match model {
                 Some(id) => status
                     .models
                     .iter()
@@ -1482,8 +1524,19 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
             };
             let (pieces_ram, pieces_gpu) = served(status, model);
             let files = files_of_at(dirs, model);
+            // With a model still to be downloaded goes what reads its pictures. One
+            // already here gets it at its first picture.
+            let gguf = gguf_here(dirs, model);
+            let vision = model.and_then(crate::image_encoder::file_to_fetch);
+            if let Some(file) = vision
+                && !gguf
+                && pieces.needed.iter().any(|(_, _, here)| !here)
+            {
+                let here = models::missing_in(dirs, &[file]).is_empty();
+                pieces.needed.push((file.name.to_string(), file.size, here));
+            }
             let download = download_of(&pieces, &files);
-            let held = holding(gguf_here(dirs, model), &pieces.pieces, &pieces.needed);
+            let held = holding(gguf, &pieces.pieces, &pieces.needed, pieces.not_in_gguf);
             let mine = model.map_or_else(Vec::new, |m| layers_on(&status.nodes.local, m));
             let serving = served_by(status, model, &mine);
             let needs_network = needs_network(model, &status.nodes.local, serving.whole_here);
@@ -1533,6 +1586,7 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                 percent: download.percent,
                 have_percent: held.percent,
                 lacking_bytes: Memory::of(held.lacking.iter().map(|(_, bytes)| bytes).sum()),
+                to_download: Memory::of(held.to_download),
                 lacking: held.lacking.into_iter().map(|(name, _)| name).collect(),
                 nodes: serving_nodes(status, model),
                 pieces_bytes: pieces.pieces.bytes,
@@ -1565,6 +1619,8 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                     && model.is_some_and(|m| !serves_locally(status, m)),
                 network_fit: fit,
                 stars: model.map(ModelId::stars).unwrap_or_default(),
+                images: model.is_some_and(ModelId::sees_images)
+                    && crate::backends::VISION.is_some(),
                 id: id.to_string(),
                 label: item.label.clone(),
                 role,
@@ -1628,6 +1684,7 @@ pub fn offline_status() -> Status {
         network: Vec::new(),
         votes: Vec::new(),
         importing: None,
+        reviewing: None,
     }
 }
 
@@ -1940,6 +1997,7 @@ mod tests {
             name: name.into(),
             bytes,
             here,
+            in_gguf: false,
         }
     }
 
@@ -2105,6 +2163,7 @@ mod tests {
 
     fn model_pieces_of(id: &str, files: (usize, usize), pieces: (usize, usize)) -> ModelPieces {
         ModelPieces {
+            not_in_gguf: 0,
             id: id.into(),
             needed: ["a.gguf", "tokenizer.json", "pieza-extra"]
                 .into_iter()
@@ -2131,7 +2190,12 @@ mod tests {
 
     #[test]
     fn a_complete_model_has_its_pieces_and_its_client_files() {
-        let held = holding(false, &progress(3, 3, 30, 30), &client_items(&[true, true]));
+        let held = holding(
+            false,
+            &progress(3, 3, 30, 30),
+            &client_items(&[true, true]),
+            0,
+        );
         assert_eq!((held.status, held.percent), (Availability::Ready, 100.0));
         assert!(held.lacking.is_empty());
     }
@@ -2143,6 +2207,7 @@ mod tests {
             true,
             &progress(0, 40, 0, 400),
             &client_items(&[false, false]),
+            0,
         );
         assert_eq!((held.status, held.percent), (Availability::OnDisk, 100.0));
         // With part of the pieces cut it is still the GGUF that makes it usable.
@@ -2150,10 +2215,25 @@ mod tests {
             true,
             &progress(9, 40, 90, 400),
             &client_items(&[true, false]),
+            0,
         );
         assert_eq!(held.status, Availability::OnDisk);
         // What is still missing (a tokenizer) is reported, so it can be downloaded.
         assert_eq!(held.lacking, vec![("part1".to_string(), 100)]);
+    }
+
+    #[test]
+    fn only_what_the_gguf_does_not_hold_is_to_download() {
+        let items = |names: &[&str]| -> Vec<(String, u64, bool)> {
+            (names.iter())
+                .map(|name| (name.to_string(), 100, false))
+                .collect()
+        };
+        let needed = items(&["tokenizer.json", "m ends", "m ple", "m mtp"]);
+        let pieces = progress(0, 40, 0, 400);
+        let held = holding(true, &pieces, &needed, 200);
+        assert_eq!((held.lacking.len(), held.to_download), (4, 200));
+        assert_eq!(holding(false, &pieces, &needed, 200).to_download, 400);
     }
 
     #[test]
@@ -2162,6 +2242,7 @@ mod tests {
             false,
             &progress(0, 40, 0, 400),
             &client_items(&[true, true]),
+            0,
         );
         assert_eq!((held.status, held.percent), (Availability::Client, 100.0));
         // Some pieces cut on top of the client part are still a client.
@@ -2169,6 +2250,7 @@ mod tests {
             false,
             &progress(5, 40, 50, 400),
             &client_items(&[true, true]),
+            0,
         );
         assert_eq!(held.status, Availability::Client);
     }
@@ -2179,6 +2261,7 @@ mod tests {
             false,
             &progress(0, 40, 0, 400),
             &client_items(&[true, false, false]),
+            0,
         );
         assert_eq!(held.status, Availability::Partial);
         assert_eq!(held.percent, 33.3);
@@ -2191,6 +2274,7 @@ mod tests {
             false,
             &progress(3, 40, 30, 400),
             &client_items(&[false, false]),
+            0,
         );
         assert_eq!((held.status, held.percent), (Availability::Partial, 0.0));
     }
@@ -2248,6 +2332,36 @@ mod tests {
             "a 0.12.x node, or no download"
         );
 
+        // What the other PCs in Auto serve is asked about too, bigger or smaller;
+        // a pinned PC (no offer) does not count: the node decides without it.
+        let serving = |rung: usize, offer_gib: u64| Holdings {
+            model: ladder.rungs[rung].name.clone(),
+            ..node(0, 0, offer_gib)
+        };
+        let asked = |mine: &Holdings, other: &Holdings| {
+            let mut table = table_of(mine);
+            for _ in 0..2 {
+                let peer = iamule_net::PeerId::random();
+                crate::node::tests::hear(&mut table, peer, Some(other.clone()));
+            }
+            upgrade_of(&table, ladder, mine)
+        };
+        // The node's own memory is too little for anything bigger than it serves.
+        let mine = node(1 << bottom, u8::MAX, 4);
+        assert_eq!(asked(&mine, &serving(0, 0)), None, "pinned");
+        let mine = Holdings {
+            model: ladder.rungs[1].name.clone(),
+            ..node(1 << 1, u8::MAX, 4)
+        };
+        let smaller = ladder.rungs[2].id;
+        assert_eq!(asked(&mine, &serving(2, 4)), Some(smaller));
+        assert_eq!(asked(&mine, &serving(2, 0)), None, "pinned");
+        let accepting = Holdings {
+            accepts: 0b110,
+            ..mine.clone()
+        };
+        assert_eq!(asked(&accepting, &serving(2, 4)), None, "accepted already");
+
         // The library's bars agree with the question.
         let top = ladder.rungs[0].id;
         assert!(network_fit(&table_of(&held_back), top).offered.bytes > 0);
@@ -2282,10 +2396,11 @@ mod tests {
             false,
             &progress(0, 40, 0, 400),
             &client_items(&[false, false]),
+            0,
         );
         assert_eq!((held.status, held.percent), (Availability::Missing, 0.0));
         // The small draft has no pieces: its file is all there is.
-        let held = holding(true, &Progress::default(), &client_items(&[true]));
+        let held = holding(true, &Progress::default(), &client_items(&[true]), 0);
         assert_eq!(held.status, Availability::Ready);
     }
 
@@ -2394,6 +2509,7 @@ mod tests {
             network: Vec::new(),
             votes: Vec::new(),
             importing: None,
+            reviewing: None,
         }
     }
 

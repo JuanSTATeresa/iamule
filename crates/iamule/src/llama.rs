@@ -64,10 +64,10 @@ pub fn context_for(longest_prompt: usize, tokens: usize, lookup: usize) -> u32 {
 }
 
 #[repr(C)]
-struct LlamaModelParams {
+pub(crate) struct LlamaModelParams {
     devices: *mut *mut c_void,
     tensor_buft_overrides: *const c_void,
-    n_gpu_layers: i32,
+    pub(crate) n_gpu_layers: i32,
     split_mode: i32,
     load_mode: i32,
     lazy_mode: i32,
@@ -76,7 +76,7 @@ struct LlamaModelParams {
     progress_callback: *const c_void,
     progress_callback_user_data: *mut c_void,
     kv_overrides: *const c_void,
-    vocab_only: bool,
+    pub(crate) vocab_only: bool,
     check_tensors: bool,
     use_extra_bufts: bool,
     no_host: bool,
@@ -211,12 +211,6 @@ impl Symbols {
             libs.push(open_library(dll).with_context(|| format!("loading {}", dll.display()))?);
             let n = libs.len();
             let (ggml, lib) = (&libs[n - 2], &libs[n - 1]);
-            unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T> {
-                let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.with_context(|| {
-                    format!("llama.cpp lacks {}", String::from_utf8_lossy(name))
-                })?;
-                Ok(*s)
-            }
             Ok(Self {
                 #[cfg(windows)]
                 backend_load: sym(ggml, b"ggml_backend_load\0")?,
@@ -251,9 +245,27 @@ pub fn check() -> Result<()> {
     symbols().map(drop)
 }
 
+/// Looks up `name` in `lib`.
+///
+/// # Safety
+/// `T` is the symbol's signature, and the pointer is not used after `lib` is unloaded.
+pub(crate) unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T> {
+    let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
+        .with_context(|| format!("llama.cpp lacks {}", String::from_utf8_lossy(name)))?;
+    Ok(*s)
+}
+
+pub(crate) fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.to_string_lossy().as_bytes()).context("path contains a NUL byte")
+}
+
 static SYMBOLS: OnceLock<Arc<Symbols>> = OnceLock::new();
 
 fn symbols() -> Result<Arc<Symbols>> {
+    if let Some(lib) = SYMBOLS.get() {
+        return Ok(lib.clone());
+    }
+    let _registering = iamule_model::ggml::engine_lock();
     if let Some(lib) = SYMBOLS.get() {
         return Ok(lib.clone());
     }
@@ -278,10 +290,6 @@ fn symbols() -> Result<Arc<Symbols>> {
 /// The libraries of `lib` are loaded.
 #[cfg_attr(not(windows), allow(unused_variables))]
 unsafe fn register_backends(lib: &Symbols, dir: &Path, kind: Kind) -> Result<()> {
-    let c_path = |path: &Path| {
-        CString::new(path.to_string_lossy().as_bytes())
-            .context("llama.cpp DLL directory contains a NUL byte")
-    };
     #[cfg(windows)]
     {
         // The first is the graphics backend of the package in `dir`: without it the model
@@ -363,8 +371,7 @@ unsafe impl Sync for LlamaModel {}
 impl LlamaModel {
     pub fn load(path: &Path) -> Result<Arc<Self>> {
         let lib = symbols()?;
-        let name = CString::new(path.to_string_lossy().as_bytes())
-            .context("model path contains a NUL byte")?;
+        let name = c_path(path)?;
         let _gpu = decoding();
         // SAFETY: `name` is a valid C string and `lib` is loaded.
         let model = unsafe {
@@ -387,7 +394,6 @@ impl LlamaModel {
             ctx: LlamaContext::new(self, n_ctx, n_ubatch)?,
             model: self.clone(),
             n_ctx,
-            n_ubatch,
             held: Vec::new(),
         })
     }
@@ -474,7 +480,6 @@ pub struct LlamaSession {
     ctx: LlamaContext,
     model: Arc<LlamaModel>,
     n_ctx: u32,
-    n_ubatch: u32,
     held: Vec<u32>,
 }
 
@@ -489,19 +494,6 @@ impl LlamaSession {
 
     pub fn n_ctx(&self) -> u32 {
         self.n_ctx
-    }
-
-    /// Makes room for `positions`: a bigger context, and the tokens it held decoded again.
-    pub fn reserve(&mut self, positions: usize) -> Result<()> {
-        if positions <= self.n_ctx as usize {
-            return Ok(());
-        }
-        let n_ctx = u32::try_from(positions).context("too many positions for llama.cpp")?;
-        self.ctx = LlamaContext::new(&self.model, n_ctx, self.n_ubatch)?;
-        self.n_ctx = n_ctx;
-        let held = std::mem::take(&mut self.held);
-        self.feed(&held, 0, false)?;
-        Ok(())
     }
 
     /// `GreedyLm::argmax` for a conversation whose tokens before `offset` are `before`:
@@ -2712,23 +2704,6 @@ Write one sentence about the sea.<|im_end|>
             .unwrap()
             .last()
             .unwrap()
-    }
-
-    #[test]
-    #[ignore = "needs Qwen3-4B-Q4_K_M.gguf in IAMULE_TEST_MODEL and IAMULE_LLAMA_DLL"]
-    fn a_session_restores_its_prefix_after_growing() {
-        let model = LlamaModel::load(&qwen3_4b()).unwrap();
-        let mut session = model.session(256, BENCH_UBATCH).unwrap();
-        let prompt = [9707u32, 11, 1246, 525, 498, 30];
-        let (mut all, _) =
-            futures::executor::block_on(generate(&mut session, &prompt, 8, &[])).unwrap();
-        let mut ids = prompt.to_vec();
-        ids.append(&mut all);
-        session.reserve(2048).unwrap();
-        assert_eq!(session.n_ctx(), 2048);
-        let ours = session.argmax_after(&ids, &[9707], ids.len()).unwrap();
-        ids.push(9707);
-        assert_eq!(ours.last(), Some(&next_alone(&model, &ids, 2048)));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! `/iamule/chat/0.1.0`: ask a node to answer a conversation.
+//! `/iamule/chat/0.2.0`: ask a node to answer a conversation.
 //!
 //! A client opens one stream per question and sends the request; the node,
 //! its coordinator, sends the answer back over the same stream as it is
@@ -7,9 +7,10 @@
 //! strings are `len u32 | utf-8`:
 //!
 //! ```text
-//! request: model | n u32 | n × ( role | content | reasoning_content ) |
+//! request: model | n u32 | n × ( role | content | reasoning_content | images ) |
 //!          max_tokens ( 0u8 | 1u8 u32 ) |
 //!          n u32 | n × stop | conversation ( 0u8 | 1u8 u64 )
+//! images:  n u32 | n × ( len u32 | the bytes of a PNG, JPEG or WebP )
 //! chunk:   0u8 | utf-8 text to the end of the frame                          (text)
 //!          1u8 | prompt u32 | completion u32 | cached u32 | finish u8          (done)
 //!          2u8 | kind u8 | utf-8 message to the end of the frame               (error)
@@ -33,15 +34,16 @@ use libp2p::{PeerId, StreamProtocol};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::NetEvent;
 use crate::protocol::{
-    MAX_MODEL_BYTES, Reader, check_size, invalid, put_count, put_text, read_frame, send_frame,
+    MAX_MODEL_BYTES, Reader, check_size, invalid, put_count, put_text, read_answer_frame,
+    read_frame, send_frame, whole,
 };
+use crate::{NetEvent, OwnClients};
 
 /// See the module docs: the client keeps its side open while it waits.
-pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/chat/0.1.0");
+pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/chat/0.2.0");
 
-/// A long conversation is a few MB of text at most.
+/// A long conversation is a few MB of text at most, and its images 12 MiB more.
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 /// A chunk is a few tokens of text, or an error message.
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
@@ -49,15 +51,26 @@ const MAX_ROLE_BYTES: usize = 64;
 const MAX_MESSAGES: usize = 16 * 1024;
 const MAX_STOPS: usize = 64;
 const MAX_STOP_BYTES: usize = 1024;
+/// Images in one request, those of its history included.
+pub const MAX_IMAGES: usize = 8;
+/// The bytes of one image as sent (compressed): a phone photo.
+pub const MAX_IMAGE_BYTES: usize = 8 << 20;
+/// The bytes of all the images of a request; leaves 4 MiB to the text.
+pub const MAX_IMAGES_BYTES: usize = 12 << 20;
+/// Where a message's text has a picture: a Unicode noncharacter.
+pub const IMAGE_MARK: char = '\u{FDD0}';
 /// How long the node waits for the request once the stream opens.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Its images take a while: 12 MiB in two minutes is under 1 Mbit/s.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Questions whose request is still on its way: more streams are refused,
 /// so peers cannot tie up the node's memory with requests they never finish.
 const MAX_ARRIVING: usize = 16;
 /// The same from one peer, so that one cannot take every place.
-const MAX_ARRIVING_PER_PEER: usize = 2;
-/// How long a refused client gets to send its request and take its refusal.
-const REFUSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ARRIVING_PER_PEER: usize = 4;
+/// How long a refused client gets to send its request and take its refusal: as
+/// long as one that is served, or a slow one with pictures would see the node
+/// fail instead of refusing.
+const REFUSE_TIMEOUT: Duration = REQUEST_TIMEOUT;
 /// The longest the client waits between two chunks. Generous: a question may
 /// wait its turn behind others, then prefill a long prompt on a CPU. The
 /// node waits on its consumer for the next chunk with no limit.
@@ -88,6 +101,9 @@ pub struct ChatMessage {
     pub content: String,
     /// Optional hidden reasoning kept for models that expose it.
     pub reasoning_content: Option<String>,
+    /// The pictures of the message as they were sent (PNG, JPEG or WebP), one
+    /// for each [`IMAGE_MARK`] of its `content`, in order.
+    pub images: Vec<Arc<[u8]>>,
 }
 
 /// A question for a coordinator: the conversation so far, to be answered by `model`.
@@ -164,6 +180,10 @@ pub enum ChatErrorKind {
     /// The conversation does not fit: in the model's context, or in the memory
     /// the chain's nodes have for it.
     ContextTooLong,
+    /// Its machine cannot read images for the model: another may.
+    CannotSee,
+    /// An image of the question cannot be read: no coordinator would.
+    BadImage,
     /// Anything else, including an answer cut short.
     Internal,
 }
@@ -194,6 +214,8 @@ impl ChatErrorKind {
             Self::Internal => 3,
             Self::NoRoomCoordinator => 4,
             Self::NotCovered => 5,
+            Self::CannotSee => 6,
+            Self::BadImage => 7,
         }
     }
 
@@ -205,6 +227,8 @@ impl ChatErrorKind {
             2 => Self::ContextTooLong,
             4 => Self::NoRoomCoordinator,
             5 => Self::NotCovered,
+            6 => Self::CannotSee,
+            7 => Self::BadImage,
             _ => Self::Internal,
         }
     }
@@ -214,6 +238,7 @@ fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     put_text(&mut buf, &req.model, MAX_MODEL_BYTES, "model name")?;
     put_count(&mut buf, req.messages.len(), MAX_MESSAGES, "messages")?;
+    let (mut images, mut image_bytes) = (0, 0);
     for m in &req.messages {
         put_text(&mut buf, &m.role, MAX_ROLE_BYTES, "role")?;
         put_text(&mut buf, &m.content, MAX_REQUEST_BYTES, "message")?;
@@ -223,6 +248,17 @@ fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
                 buf.push(1);
                 put_text(&mut buf, reasoning, MAX_REQUEST_BYTES, "reasoning text")?;
             }
+        }
+        images += m.images.len();
+        if images > MAX_IMAGES {
+            return Err(invalid(format!("{images} images exceed the limit")));
+        }
+        put_count(&mut buf, m.images.len(), MAX_IMAGES, "images")?;
+        for image in &m.images {
+            image_bytes += image.len();
+            check_image(image.len(), image_bytes)?;
+            buf.extend_from_slice(&(image.len() as u32).to_le_bytes());
+            buf.extend_from_slice(image);
         }
     }
     match req.max_tokens {
@@ -247,11 +283,24 @@ fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Fails unless an image of `len` bytes fits, those of its request adding up
+/// to `total` with it.
+fn check_image(len: usize, total: usize) -> io::Result<()> {
+    if len > MAX_IMAGE_BYTES || total > MAX_IMAGES_BYTES {
+        return Err(invalid(format!(
+            "an image of {len} bytes, {total} with those before it, exceeds the limit"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
     let mut r = Reader(buf);
     let model = r.text(MAX_MODEL_BYTES, "model name")?;
     let n = r.count(MAX_MESSAGES, "messages")?;
     let mut messages = Vec::with_capacity(n.min(64));
+    // Over the whole request.
+    let (mut left, mut image_bytes) = (MAX_IMAGES, 0);
     for _ in 0..n {
         let role = r.text(MAX_ROLE_BYTES, "role")?;
         let content = r.text(MAX_REQUEST_BYTES, "message")?;
@@ -260,10 +309,26 @@ fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
             1 => Some(r.text(MAX_REQUEST_BYTES, "reasoning text")?),
             tag => return Err(invalid(format!("unknown reasoning text tag {tag}"))),
         };
+        let count = r.count(left, "images")?;
+        left -= count;
+        let mut images = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = r.u32()? as usize;
+            // Before anything of that size is allocated.
+            image_bytes += len;
+            check_image(len, image_bytes)?;
+            images.push(Arc::from(r.take(len)?));
+        }
+        if count > 0 && content.matches(IMAGE_MARK).count() != count {
+            return Err(invalid(format!(
+                "a message of {count} images with another number of marks"
+            )));
+        }
         messages.push(ChatMessage {
             role,
             content,
             reasoning_content,
+            images,
         });
     }
     let max_tokens = match r.u8()? {
@@ -280,6 +345,7 @@ fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
         1 => Some(r.u64()?),
         tag => return Err(invalid(format!("unknown conversation tag {tag}"))),
     };
+    whole(&r)?;
     Ok(ChatRequest {
         model,
         messages,
@@ -319,6 +385,10 @@ fn decode_chunk(buf: Vec<u8>) -> io::Result<ChatChunk> {
         buf.drain(..start);
         String::from_utf8(buf).map_err(|_| invalid("chunk text is not UTF-8".into()))
     };
+    // Errors and notes are one line for people: what a peer puts in them reaches terminals
+    // and logs. The answer's text is left as the model wrote it.
+    let line_from =
+        |buf, start| text_from(buf, start).map(|text| text.replace(char::is_control, " "));
     let mut r = Reader(&buf);
     match r.u8()? {
         0 => Ok(ChatChunk::Text(text_from(buf, 1)?)),
@@ -336,10 +406,10 @@ fn decode_chunk(buf: Vec<u8>) -> io::Result<ChatChunk> {
             let kind = ChatErrorKind::from_code(r.u8()?);
             Ok(ChatChunk::Error {
                 kind,
-                message: text_from(buf, 2)?,
+                message: line_from(buf, 2)?,
             })
         }
-        3 => Ok(ChatChunk::Waiting(text_from(buf, 1)?)),
+        3 => Ok(ChatChunk::Waiting(line_from(buf, 1)?)),
         tag => Err(invalid(format!("unknown chunk tag {tag}"))),
     }
 }
@@ -357,7 +427,7 @@ async fn write_chunk<T: AsyncWrite + Unpin>(io: &mut T, chunk: &ChatChunk) -> io
 }
 
 async fn read_chunk<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<ChatChunk> {
-    decode_chunk(read_frame(io, MAX_CHUNK_BYTES).await?)
+    decode_chunk(read_answer_frame(io, MAX_CHUNK_BYTES).await?)
 }
 
 /// The answer to a question, chunk by chunk as the coordinator writes it.
@@ -453,8 +523,9 @@ impl<T: AsyncRead + Unpin> ChatReply<T> {
 pub(crate) async fn accept(
     mut questions: libp2p_stream::IncomingStreams,
     events: mpsc::UnboundedSender<NetEvent>,
+    own: OwnClients,
 ) {
-    let arriving = Arriving::default();
+    let gate = Gate::default();
     loop {
         let (peer, stream) = tokio::select! {
             question = questions.next() => match question {
@@ -463,13 +534,20 @@ pub(crate) async fn accept(
             },
             _ = events.closed() => return,
         };
-        match arriving.admit(peer) {
-            Some(place) => {
-                tokio::spawn(serve(peer, stream, events.clone(), place));
+        let own = own.contains(&peer);
+        match gate.admit(peer, own) {
+            Admission::Serve(place) => {
+                tokio::spawn(serve(peer, own, stream, events.clone(), place));
             }
-            None => {
+            Admission::Refuse(place) => {
                 tracing::debug!(%peer, "chat question refused: too many arriving");
-                tokio::spawn(refuse(stream));
+                tokio::spawn(async move {
+                    refuse(stream).await;
+                    drop(place);
+                });
+            }
+            Admission::Drop => {
+                tracing::debug!(%peer, "chat question dropped: too many being refused");
             }
         }
     }
@@ -480,11 +558,17 @@ pub(crate) async fn accept(
 struct Arriving(Arc<Mutex<HashMap<PeerId, usize>>>);
 
 impl Arriving {
-    /// A place for one more question from `peer`, while there is one.
-    fn admit(&self, peer: PeerId) -> Option<ArrivingPlace> {
+    /// A place for one more question from `peer`, while there is one. The
+    /// last ones are for this PC's (`own`): strangers never keep its owner out.
+    fn admit(&self, peer: PeerId, own: bool) -> Option<ArrivingPlace> {
         let mut by_peer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let from_peer = by_peer.get(&peer).copied().unwrap_or(0);
-        if from_peer >= MAX_ARRIVING_PER_PEER || by_peer.values().sum::<usize>() >= MAX_ARRIVING {
+        let most = if own {
+            MAX_ARRIVING
+        } else {
+            MAX_ARRIVING - MAX_ARRIVING_PER_PEER
+        };
+        if from_peer >= MAX_ARRIVING_PER_PEER || by_peer.values().sum::<usize>() >= most {
             return None;
         }
         by_peer.insert(peer, from_peer + 1);
@@ -513,6 +597,33 @@ impl Drop for ArrivingPlace {
             if *n == 0 {
                 by_peer.remove(&self.peer);
             }
+        }
+    }
+}
+
+/// The questions being read: those to serve and those to refuse, each capped.
+#[derive(Default)]
+struct Gate {
+    arriving: Arriving,
+    refusing: Arriving,
+}
+
+/// What to do with a question that comes in.
+enum Admission {
+    Serve(ArrivingPlace),
+    Refuse(ArrivingPlace),
+    /// Too many are being refused already: its stream is closed unread.
+    Drop,
+}
+
+impl Gate {
+    fn admit(&self, peer: PeerId, own: bool) -> Admission {
+        if let Some(place) = self.arriving.admit(peer, own) {
+            Admission::Serve(place)
+        } else if let Some(place) = self.refusing.admit(peer, own) {
+            Admission::Refuse(place)
+        } else {
+            Admission::Drop
         }
     }
 }
@@ -546,6 +657,7 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
 /// the consumer's channel, if the client goes away.
 async fn serve(
     peer: PeerId,
+    own: bool,
     stream: Stream,
     events: mpsc::UnboundedSender<NetEvent>,
     arriving: ArrivingPlace,
@@ -568,6 +680,7 @@ async fn serve(
     if events
         .send(NetEvent::ChatRequest {
             peer,
+            own,
             request,
             reply,
         })
@@ -622,11 +735,13 @@ mod tests {
                     role: "system".into(),
                     content: "Be brief.".into(),
                     reasoning_content: Some("Think first.".into()),
+                    images: Vec::new(),
                 },
                 ChatMessage {
                     role: "user".into(),
                     content: "¿Qué hora es? 🕒".into(),
                     reasoning_content: None,
+                    images: Vec::new(),
                 },
             ],
             max_tokens: Some(256),
@@ -652,6 +767,94 @@ mod tests {
         let mut role = request();
         role.messages[0].role = "r".repeat(MAX_ROLE_BYTES + 1);
         assert!(role.check().is_err());
+    }
+
+    fn image(len: usize, fill: u8) -> Arc<[u8]> {
+        vec![fill; len].into()
+    }
+
+    /// [`request`] with `images` in its last message and as many marks.
+    fn seeing(images: Vec<Arc<[u8]>>) -> ChatRequest {
+        let mut req = request();
+        let last = req.messages.last_mut().unwrap();
+        last.content = format!("look {}", IMAGE_MARK.to_string().repeat(images.len()));
+        last.images = images;
+        req
+    }
+
+    #[tokio::test]
+    async fn a_request_with_images_round_trips() {
+        let req = seeing(vec![image(3, 1), image(70_000, 2)]);
+        assert_eq!(roundtrip_request(&req).await, req);
+    }
+
+    #[test]
+    fn a_request_whose_marks_and_images_differ_is_refused() {
+        let mut req = seeing(vec![image(3, 1)]);
+        req.messages[1].content.push(IMAGE_MARK);
+        assert!(decode_request(&encode_request(&req).unwrap()).is_err());
+        req.messages[1].content = "no mark".into();
+        assert!(decode_request(&encode_request(&req).unwrap()).is_err());
+        // Without images a noncharacter is only text.
+        req.messages[1].images.clear();
+        req.messages[1].content = IMAGE_MARK.into();
+        assert!(decode_request(&encode_request(&req).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn too_many_or_too_large_images_are_refused_both_ways() {
+        assert!(seeing(vec![image(1, 0); MAX_IMAGES]).check().is_ok());
+        let many = seeing(vec![image(1, 0); MAX_IMAGES + 1]);
+        assert!(many.check().is_err());
+        assert!(seeing(vec![image(MAX_IMAGE_BYTES + 1, 0)]).check().is_err());
+        assert!(seeing(vec![image(MAX_IMAGE_BYTES, 0); 2]).check().is_err());
+        // Spread over two messages they count together.
+        let mut two = seeing(vec![image(1, 0); MAX_IMAGES]);
+        let mut again = two.messages[1].clone();
+        again.images.truncate(1);
+        again.content = IMAGE_MARK.into();
+        two.messages.push(again);
+        assert!(two.check().is_err());
+        // Read: the images of one message of one byte, then lengths made up.
+        let one = |len: u32| {
+            let mut buf = Vec::new();
+            put_text(&mut buf, "m", 8, "model").unwrap();
+            buf.extend(1u32.to_le_bytes());
+            put_text(&mut buf, "user", 8, "role").unwrap();
+            put_text(&mut buf, &IMAGE_MARK.to_string(), 8, "content").unwrap();
+            buf.push(0);
+            buf.extend(1u32.to_le_bytes());
+            buf.extend(len.to_le_bytes());
+            buf
+        };
+        let e = decode_request(&one(u32::MAX)).unwrap_err().to_string();
+        assert!(e.contains("image"), "{e}");
+        let e = decode_request(&one(MAX_IMAGE_BYTES as u32 + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("image"), "{e}");
+        let mut count = one(1);
+        let at = count.len() - 8;
+        count[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let e = decode_request(&count).unwrap_err().to_string();
+        assert!(e.contains("images"), "{e}");
+    }
+
+    #[test]
+    fn a_request_with_bytes_left_over_is_refused() {
+        let mut bytes = encode_request(&request()).unwrap();
+        assert!(decode_request(&bytes).is_ok());
+        bytes.push(0);
+        assert!(decode_request(&bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_new_error_kinds_round_trip() {
+        assert_eq!(ChatErrorKind::CannotSee.code(), 6);
+        assert_eq!(ChatErrorKind::BadImage.code(), 7);
+        for kind in [ChatErrorKind::CannotSee, ChatErrorKind::BadImage] {
+            assert_eq!(ChatErrorKind::from_code(kind.code()), kind);
+        }
     }
 
     #[tokio::test]
@@ -834,20 +1037,41 @@ mod tests {
         let arriving = Arriving::default();
         let (a, b) = (PeerId::random(), PeerId::random());
         let a_places: Vec<_> = (0..MAX_ARRIVING_PER_PEER)
-            .map(|_| arriving.admit(a).expect("a place for a"))
+            .map(|_| arriving.admit(a, false).expect("a place for a"))
             .collect();
-        assert!(arriving.admit(a).is_none(), "a has its share");
-        let b_place = arriving.admit(b).expect("a filled only its own share");
+        assert!(arriving.admit(a, false).is_none(), "a has its share");
+        let b_place = arriving
+            .admit(b, false)
+            .expect("a filled only its own share");
         drop(a_places);
-        assert!(arriving.admit(a).is_some(), "the places of a came back");
+        assert!(
+            arriving.admit(a, false).is_some(),
+            "the places of a came back"
+        );
         drop(b_place);
         let all: Vec<_> = (0..MAX_ARRIVING)
-            .filter_map(|_| arriving.admit(PeerId::random()))
+            .filter_map(|_| arriving.admit(PeerId::random(), false))
             .collect();
-        assert_eq!(all.len(), MAX_ARRIVING);
-        assert!(arriving.admit(PeerId::random()).is_none(), "no place left");
+        assert_eq!(all.len(), MAX_ARRIVING - MAX_ARRIVING_PER_PEER);
+        assert!(
+            arriving.admit(PeerId::random(), false).is_none(),
+            "no place left"
+        );
         drop(all);
         assert!(arriving.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn strangers_never_take_the_places_of_this_pc() {
+        let arriving = Arriving::default();
+        let strangers: Vec<_> = (0..MAX_ARRIVING)
+            .flat_map(|_| {
+                let peer = PeerId::random();
+                [(); MAX_ARRIVING_PER_PEER].map(|()| arriving.admit(peer, false))
+            })
+            .collect();
+        assert!(arriving.admit(PeerId::random(), true).is_some());
+        drop(strangers);
     }
 
     #[tokio::test]
@@ -950,5 +1174,91 @@ mod tests {
             let err = decode_chunk(frame.to_vec()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{frame:?}");
         }
+    }
+
+    /// The one-line messages of a peer reach terminals and logs: no control characters.
+    #[test]
+    fn a_peers_notes_and_errors_carry_no_control_characters() {
+        for frame in [&b"\x03a\x1b]52;c;eA==\x07\nb"[..], b"\x02\x01a\x1b[2J\rb"] {
+            let text = match decode_chunk(frame.to_vec()).unwrap() {
+                ChatChunk::Waiting(text) => text,
+                ChatChunk::Error { message, .. } => message,
+                other => panic!("{other:?}"),
+            };
+            assert!(!text.contains(char::is_control), "{text:?}");
+            assert!(text.starts_with('a') && text.ends_with('b'), "{text:?}");
+        }
+    }
+
+    /// A request whose bytes start coming after `wait`.
+    struct Slow {
+        wire: futures::io::Cursor<Vec<u8>>,
+        wait: std::pin::Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl AsyncRead for Slow {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::ready!(self.wait.as_mut().poll(cx));
+            std::pin::Pin::new(&mut self.wire).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::pin::Pin::new(&mut self.wire).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.wire).poll_flush(cx)
+        }
+        fn poll_close(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.wire).poll_close(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_waits_for_a_request_as_long_as_serving_it_would() {
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        write_request(&mut wire, &request()).await.unwrap();
+        let sent = wire.get_ref().len();
+        wire.set_position(0);
+        let mut slow = Slow {
+            wire,
+            wait: Box::pin(tokio::time::sleep(REQUEST_TIMEOUT - Duration::from_secs(1))),
+        };
+        refuse(&mut slow).await;
+        assert!(slow.wire.get_ref().len() > sent, "it was told");
+    }
+
+    #[test]
+    fn refusals_in_progress_are_capped_too() {
+        let gate = Gate::default();
+        let peer = PeerId::random();
+        let held: Vec<_> = (0..2 * MAX_ARRIVING_PER_PEER)
+            .map(|_| gate.admit(peer, false))
+            .collect();
+        let served = |a: &&Admission| matches!(a, Admission::Serve(_));
+        let refused = |a: &&Admission| matches!(a, Admission::Refuse(_));
+        assert_eq!(held.iter().filter(served).count(), MAX_ARRIVING_PER_PEER);
+        assert_eq!(held.iter().filter(refused).count(), MAX_ARRIVING_PER_PEER);
+        assert!(
+            matches!(gate.admit(peer, false), Admission::Drop),
+            "its share"
+        );
+        drop(held);
+        assert!(matches!(gate.admit(peer, false), Admission::Serve(_)));
     }
 }

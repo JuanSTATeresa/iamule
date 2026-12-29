@@ -12,21 +12,37 @@ cuda = ["iamule-model/cuda", "candle-core/cuda"]
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8.9"
+base64 = "0.22.1"
 candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures = "0.3.34"
 getrandom = "0.3.4"
+# Draws scanned PDF pages; pure Rust.
+hayro = "0.10.0"
 iamule-control = { path = "../iamule-control" }
 iamule-model = { path = "../iamule-model" }
 libloading = "0.9.1"
+opus-decoder = "0.1.1"
+# H.264 frames of a video; Cisco's decoder built from source (BSD-2-Clause).
+openh264 = "0.9.10"
+# Runs the OCR models of scanned PDF pages; pure Rust.
+rten = "0.28.0"
+rten-tensor = "0.28.0"
 iamule-net = { path = "../iamule-net" }
 iamule-plan = { path = "../iamule-plan" }
 iamule-update = { path = "../iamule-update" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+# Symphonia reads the containers; Opus needs opus-decoder.
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "isomp4", "aac", "alac", "ogg", "vorbis", "id3v1", "id3v2"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# The vocab-only GGUF copy handed to mtmd.
+tempfile = "3.27.0"
 tokio-stream = "0.1.19"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -53,7 +69,6 @@ cliclack = "0.5.8"
 
 [dev-dependencies]
 iamule-model = { path = "../iamule-model", features = ["testing"] }
-tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["io-util", "test-util"] }
 # Only `ServiceExt::oneshot`, to drive the chat router in the origin tests.
 tower = { version = "0.5.3", features = ["util"] }

@@ -1,5 +1,5 @@
 # The Windows firewall rules that let other nodes connect to IAMule, dot-sourced by
-# install.ps1 (-FirewallCommandFile) and uninstall.ps1. They are the only thing that needs an
+# uninstall.ps1; setup.exe builds the same ones in iamule.iss. They are the only thing that needs an
 # administrator: one prompt, for netsh alone.
 
 # Kept in the program folder once the rules exist, so that only then is the prompt asked

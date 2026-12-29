@@ -1,10 +1,11 @@
 //! Which folder the models live in, and why.
 //!
 //! Precedence: the `IAMULE_MODELS_DIR` variable, then the `models-dir.txt` pointer file
-//! in the config directory, then an older `models` folder that already holds IAMule
-//! models (next to the executable or in the working directory), then the platform's
-//! fixed folder. The choice is pure ([`resolve`]); [`current`] feeds it the real
-//! environment once.
+//! in the config directory, then an older `models` folder next to the executable that
+//! already holds IAMule models, then the platform's fixed folder. A `models` folder in
+//! the working directory is never taken on its own: whoever made it could have written
+//! its models and their `.verified` marks. The choice is pure ([`resolve`]); [`current`]
+//! feeds it the real environment once.
 //!
 //! The variable (separated like `PATH`: `;` on Windows, `:` elsewhere, unless the whole
 //! value is a folder that exists) and the pointer file (one per line) can name an
@@ -112,7 +113,7 @@ pub struct Probe<'a> {
     pub var: &'a dyn Fn(&str) -> Option<PathBuf>,
     /// Contents of `models-dir.txt`, if it exists.
     pub pointer: Option<&'a str>,
-    /// Older folders, in order: next to the executable, then the working directory.
+    /// Older folders, in order of preference.
     pub legacy: &'a [PathBuf],
 }
 
@@ -222,18 +223,37 @@ pub fn looks_like_ours(dir: &Path) -> bool {
         })
 }
 
-/// `<exe dir>/models` and `<cwd>/models`, whether or not they exist.
-#[cfg(not(test))]
+/// `<exe dir>/models`, whether or not it exists.
 fn legacy_candidates() -> Vec<PathBuf> {
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("models")));
-    let here = std::env::current_dir().ok().map(|dir| dir.join("models"));
-    beside_exe.into_iter().chain(here).collect()
+    beside_exe.into_iter().collect()
+}
+
+/// Says how to keep using a `models` folder of the working directory that is not in use.
+/// Only with no variable or pointer file: `--adopt` leaves those as they are.
+#[cfg(not(test))]
+fn mention_working_directory(chosen: &ModelsDir) {
+    if matches!(chosen.source, DirSource::Env | DirSource::Config) {
+        return;
+    }
+    let Ok(here) = std::env::current_dir().map(|dir| dir.join("models")) else {
+        return;
+    };
+    let same = |dir: &PathBuf| dir.canonicalize().ok() == here.canonicalize().ok();
+    if looks_like_ours(&here) && !chosen.folders.iter().any(same) {
+        eprintln!(
+            "The models in {} are not used, since they are in the folder IAMule was run \
+             from. If they are yours, run: iamule models --adopt \"{}\"",
+            here.display(),
+            here.display()
+        );
+    }
 }
 
 /// Where an exact copy of a model may already be kept: the folder in use, the platform's
-/// fixed folder and the older `models` folders.
+/// fixed folder and the older `models` folder.
 #[cfg(not(test))]
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = current().folders.clone();
@@ -280,12 +300,14 @@ fn choose() -> ModelsDir {
     let pointer = config_dir()
         .ok()
         .and_then(|dir| std::fs::read_to_string(dir.join(POINTER_FILE)).ok());
-    resolve(&Probe {
+    let chosen = resolve(&Probe {
         os: Os::current(),
         var: &env_var,
         pointer: pointer.as_deref(),
         legacy: &legacy_candidates(),
-    })
+    });
+    mention_working_directory(&chosen);
+    chosen
 }
 
 #[cfg(test)]
@@ -543,5 +565,16 @@ mod tests {
         // With no copy of the right size, the first one by name.
         std::fs::write(second.path().join("m.gguf"), b"bad").unwrap();
         assert_eq!(find_in(&folders, &file), Some(first.path().join("m.gguf")));
+    }
+
+    /// Whoever filled the folder one runs from could have written the models and their
+    /// `.verified` marks: it is never taken on its own.
+    #[test]
+    fn the_working_directory_is_not_a_models_folder_of_its_own() {
+        let candidates = legacy_candidates();
+        let here = std::env::current_dir().unwrap().join("models");
+        assert!(!candidates.contains(&here), "{candidates:?}");
+        let exe = std::env::current_exe().unwrap();
+        assert!(candidates.contains(&exe.parent().unwrap().join("models")));
     }
 }

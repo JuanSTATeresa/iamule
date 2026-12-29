@@ -46,6 +46,8 @@ pub const TYPE_I64: c_int = 27;
 
 /// `GGML_ROPE_TYPE_NEOX`, the rotary layout of Qwen3.
 pub const ROPE_NEOX: c_int = 2;
+/// `GGML_ROPE_TYPE_IMROPE`, the interleaved M-RoPE of Qwen3.5.
+pub const ROPE_IMROPE: c_int = 40;
 
 /// `struct ggml_init_params`; the only ggml structure passed by value.
 #[repr(C)]
@@ -143,6 +145,16 @@ api! {
     add: "ggml_add" in Base = unsafe extern "C" fn(Context, Tensor, Tensor) -> Tensor,
     mul: "ggml_mul" in Base = unsafe extern "C" fn(Context, Tensor, Tensor) -> Tensor,
     silu: "ggml_silu" in Base = unsafe extern "C" fn(Context, Tensor) -> Tensor,
+    sigmoid: "ggml_sigmoid" in Base = unsafe extern "C" fn(Context, Tensor) -> Tensor,
+    softplus: "ggml_softplus" in Base = unsafe extern "C" fn(Context, Tensor) -> Tensor,
+    scale: "ggml_scale" in Base = unsafe extern "C" fn(Context, Tensor, f32) -> Tensor,
+    concat: "ggml_concat" in Base = unsafe extern "C" fn(Context, Tensor, Tensor, c_int) -> Tensor,
+    get_rows: "ggml_get_rows" in Base = unsafe extern "C" fn(Context, Tensor, Tensor) -> Tensor,
+    transpose: "ggml_transpose" in Base = unsafe extern "C" fn(Context, Tensor) -> Tensor,
+    ssm_conv: "ggml_ssm_conv" in Base = unsafe extern "C" fn(Context, Tensor, Tensor) -> Tensor,
+    gated_delta_net_ext: "ggml_gated_delta_net_ext" in Base = unsafe extern "C" fn(
+        Context, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, bool,
+    ) -> Tensor,
     rms_norm: "ggml_rms_norm" in Base = unsafe extern "C" fn(Context, Tensor, f32) -> Tensor,
     mul_mat: "ggml_mul_mat" in Base = unsafe extern "C" fn(Context, Tensor, Tensor) -> Tensor,
     set_rows: "ggml_set_rows" in Base = unsafe extern "C" fn(Context, Tensor, Tensor, Tensor) -> Tensor,
@@ -150,11 +162,18 @@ api! {
     cast: "ggml_cast" in Base = unsafe extern "C" fn(Context, Tensor, c_int) -> Tensor,
     cont: "ggml_cont" in Base = unsafe extern "C" fn(Context, Tensor) -> Tensor,
     reshape_2d: "ggml_reshape_2d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64) -> Tensor,
+    reshape_3d: "ggml_reshape_3d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64, i64) -> Tensor,
+    reshape_4d: "ggml_reshape_4d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64, i64, i64) -> Tensor,
+    view_1d: "ggml_view_1d" in Base = unsafe extern "C" fn(Context, Tensor, i64, usize) -> Tensor,
+    view_2d: "ggml_view_2d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64, usize, usize) -> Tensor,
     view_3d: "ggml_view_3d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64, i64, usize, usize, usize) -> Tensor,
     view_4d: "ggml_view_4d" in Base = unsafe extern "C" fn(Context, Tensor, i64, i64, i64, i64, usize, usize, usize, usize) -> Tensor,
     permute: "ggml_permute" in Base = unsafe extern "C" fn(Context, Tensor, c_int, c_int, c_int, c_int) -> Tensor,
     rope_ext: "ggml_rope_ext" in Base = unsafe extern "C" fn(
         Context, Tensor, Tensor, Tensor, c_int, c_int, c_int, f32, f32, f32, f32, f32, f32,
+    ) -> Tensor,
+    rope_multi: "ggml_rope_multi" in Base = unsafe extern "C" fn(
+        Context, Tensor, Tensor, Tensor, c_int, *mut c_int, c_int, c_int, f32, f32, f32, f32, f32, f32,
     ) -> Tensor,
     flash_attn_ext: "ggml_flash_attn_ext" in Base = unsafe extern "C" fn(
         Context, Tensor, Tensor, Tensor, Tensor, f32, f32, f32,
@@ -170,6 +189,7 @@ api! {
     // Backend buffers, scheduler and data transfers, from `ggml-backend.h`/`ggml-alloc.h`.
     alloc_ctx_tensors: "ggml_backend_alloc_ctx_tensors" in Base = unsafe extern "C" fn(Context, Backend) -> Buffer,
     buffer_free: "ggml_backend_buffer_free" in Base = unsafe extern "C" fn(Buffer),
+    buffer_clear: "ggml_backend_buffer_clear" in Base = unsafe extern "C" fn(Buffer, u8),
     tensor_set: "ggml_backend_tensor_set" in Base = unsafe extern "C" fn(Tensor, *const c_void, usize, usize),
     tensor_get: "ggml_backend_tensor_get" in Base = unsafe extern "C" fn(Tensor, *mut c_void, usize, usize),
     backend_name: "ggml_backend_name" in Base = unsafe extern "C" fn(Backend) -> *const c_char,

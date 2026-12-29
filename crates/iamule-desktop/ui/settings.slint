@@ -373,7 +373,7 @@ export component SettingsPage inherits Rectangle {
                     // Performance and GPU: downloading pieces of the network's models
                     SettingRow {
                         title: @tr("Download model pieces");
-                        hint: @tr("On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself.");
+                        hint: @tr("On: this node may download by itself the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Before moving up to a bigger model, the app asks you. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself.");
                         Toggle {
                             label: @tr("Download model pieces");
                             show-label: false;
@@ -527,7 +527,7 @@ export component SettingsPage inherits Rectangle {
                     // Advanced: what the chat tells the model
                     SettingRow {
                         title: @tr("Tell the model this computer's hardware");
-                        hint: @tr("The chat tells the model the system, CPU, RAM and GPU. Off by default.");
+                        hint: @tr("The chat sends your system, CPU, RAM and GPU to whoever answers. Off by default.");
                         Toggle {
                             label: @tr("Tell the model this computer's hardware");
                             show-label: false;

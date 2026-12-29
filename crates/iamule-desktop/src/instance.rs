@@ -29,6 +29,9 @@ const MAX_LINE: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Show,
+    /// Is an app running? It does nothing: a start with the system must not bring the
+    /// window of the running one to the front.
+    Ping,
     Quit,
 }
 
@@ -38,6 +41,7 @@ impl Command {
     fn line(self, identity: &Path) -> String {
         match self {
             Self::Show => "show".into(),
+            Self::Ping => "ping".into(),
             Self::Quit => format!("quit {}", identity.display()),
         }
     }
@@ -46,7 +50,11 @@ impl Command {
         let line = line.trim();
         match line.strip_prefix("quit ") {
             Some(who) => (Path::new(who) == identity).then_some(Self::Quit),
-            None => (line == "show").then_some(Self::Show),
+            None => match line {
+                "show" => Some(Self::Show),
+                "ping" => Some(Self::Ping),
+                _ => None,
+            },
         }
     }
 }
@@ -129,6 +137,13 @@ mod tests {
         let (addr, rx) = listener();
         assert!(send(&addr, Command::Show, &me()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Show));
+    }
+
+    #[test]
+    fn a_background_start_finds_the_instance_without_asking_it_to_show() {
+        let (addr, rx) = listener();
+        assert!(send(&addr, Command::Ping, &me()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(Command::Ping));
     }
 
     #[test]

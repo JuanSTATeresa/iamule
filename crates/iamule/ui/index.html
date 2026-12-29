@@ -3,7 +3,6 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="iamule-local" content="{{IAMULE_LOCAL_TOKEN}}">
 <title>IAMule · local panel</title>
 <link rel="icon" href="/favicon.ico">
 <style>
@@ -114,6 +113,10 @@
   <span id="status">connecting…</span>
 </header>
 
+<section class="card" id="readOnly" hidden>
+  <p><strong>Read only.</strong> This tab can show the panel but cannot change settings, start, stop, download or delete. To get back in, open IAMule from its shortcut or run <code>iamule ui --open</code>: the link it opens works once.</p>
+</section>
+
 <section class="card">
   <div class="mode">
     <label><input type="radio" name="mode" value="local" checked> Local (LAN only)</label>
@@ -124,6 +127,13 @@
   <p id="notice"></p>
   <p><small id="modelsDir"></small></p>
   <small>Start opens a node and an API with this identity. Stop closes only those two processes.</small>
+</section>
+
+<section class="card">
+  <div class="mode">
+    <span id="duty">reading…</span>
+    <button id="backToAuto" class="secondary" hidden>Back to Auto</button>
+  </div>
 </section>
 
 <h2>Model library</h2>
@@ -174,13 +184,18 @@
 
 <script>
   const $ = (id) => document.getElementById(id);
-  // The installation's local token, which the panel puts in the page: the API and
-  // the panel only take orders that carry it beside this page's Origin.
-  const localToken = document.querySelector('meta[name="iamule-local"]').content;
+  // The installation's local token: the API and the panel only take orders that
+  // carry it beside this page's Origin. `iamule ui --open` gives a link whose code
+  // is traded for it once; it is then kept for this tab only.
+  let localToken = sessionStorage.getItem('iamule-local') || '';
   let current = null;
   let lastJson = null;
   let answerConfirmation = null;
   let apiState = null;
+  const labels = new Map();
+
+  // Without the token the panel takes no orders: their controls stay disabled.
+  const readOnly = () => localToken === '';
 
   function askConfirmation(message) {
     return new Promise((resolve) => {
@@ -379,14 +394,15 @@
     const actions = document.createElement('div');
     actions.className = 'actions';
     const choose = document.createElement('button');
-    choose.textContent = model.role === 'draft' ? 'Use as draft' : model.selected ? 'Chosen' : 'Choose';
-    choose.disabled = model.selected;
+    const pinned = current && current.selected === model.id;
+    choose.textContent = model.role === 'draft' ? 'Use as draft' : pinned ? 'Pinned' : 'Pin this PC';
+    choose.disabled = readOnly() || (model.role === 'draft' ? model.selected : pinned);
     choose.addEventListener('click', () => chooseModel(model));
     const download = document.createElement('button');
     download.className = 'secondary';
     const hasAll = model.status === 'listo' || (model.status === 'en disco' && !(model.lacking || []).length);
     download.textContent = hasAll ? 'Downloaded' : 'Download';
-    download.disabled = hasAll;
+    download.disabled = readOnly() || hasAll;
     download.addEventListener('click', () => downloadModel(model));
     actions.append(choose, download);
     card.appendChild(actions);
@@ -397,17 +413,31 @@
     $('modelsNote').textContent = current && current.running
       ? `Library read from ${data.api} and from this PC's disk.`
       : `API stopped at ${data.api}: showing the pieces and files on disk.`;
+    for (const model of data.models || []) labels.set(model.id, model.label);
     $('models').replaceChildren(...(data.models || []).map(modelCard));
+    if (current) renderDuty(current);
   }
 
   async function chooseModel(model) {
+    // The panel chooses for the whole PC, not for a chat: it is asked first.
+    if (model.role !== 'draft') {
+      const ok = await askConfirmation(`This PC will serve only ${model.label}, whatever the network needs, until you go back to Auto.`);
+      if (!ok) return;
+    }
     try {
-      await post('/ui/model', { id: model.id });
-      lastJson = null;
-      await refreshModels();
+      await applyChoice(model.id);
     } catch (error) {
       alert(error.message);
     }
+  }
+
+  // Pins this PC to a model or takes it back to Auto, and shows what it is now.
+  async function applyChoice(id) {
+    await post('/ui/model', { id });
+    lastJson = null;
+    const response = await fetch('/ui/status');
+    if (response.ok) render(await response.json());
+    await refreshModels();
   }
 
   async function downloadModel(model) {
@@ -436,8 +466,29 @@
     }
   }
 
+  function renderDuty(state) {
+    const name = (id) => labels.get(id) || id;
+    let text = 'This PC is in Auto.';
+    if (state.selected) {
+      text = `This PC is pinned to ${name(state.selected)}.`;
+    } else if (state.loan) {
+      text = `This PC serves ${name(state.loan.id)} for your chat · ${state.loan.minutes} min left.`;
+    }
+    $('duty').textContent = text;
+    $('backToAuto').hidden = !state.selected && !state.loan;
+  }
+
+  $('backToAuto').addEventListener('click', async () => {
+    try {
+      await applyChoice('auto');
+    } catch (error) {
+      alert(error.message);
+    }
+  });
+
   function render(state) {
     current = state;
+    renderDuty(state);
     $('status').textContent = state.running ? 'Node and API running' : 'Stopped';
     $('notice').textContent = state.confirmation_pending
       ? 'The saved mode is Internet: Start will ask for confirmation again.'
@@ -452,8 +503,8 @@
     $('modelsDir').textContent = dir
       ? `Models folder: ${dir.path} (${sources[dir.source] || dir.source})`
       : '';
-    $('start').disabled = state.running;
-    $('stop').disabled = !state.running;
+    $('start').disabled = readOnly() || state.running;
+    $('stop').disabled = readOnly() || !state.running;
 
     const node = state.node || {};
     const facts = [
@@ -764,7 +815,36 @@
     setTimeout(refresh, 1000);
   }
 
-  refresh();
+  async function enter() {
+    const code = location.hash.slice(1);
+    if (code) {
+      history.replaceState(null, '', location.pathname);
+      try {
+        const response = await fetch('/ui/enter', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: code }),
+        });
+        if (response.ok) {
+          localToken = (await response.json()).token;
+          sessionStorage.setItem('iamule-local', localToken);
+        }
+      } catch (error) {
+        // Without the token the page stays read only, and says so.
+      }
+    }
+    $('readOnly').hidden = !readOnly();
+    for (const control of document.querySelectorAll('input[name="mode"], #backToAuto')) {
+      control.disabled = readOnly();
+    }
+    // The buttons drawn from the state are drawn again with the next poll.
+    lastJson = null;
+    rounds = 0;
+  }
+
+  // A link pasted into this tab changes only the fragment: no reload.
+  window.addEventListener('hashchange', enter);
+  enter().then(refresh);
 </script>
 </body>
 </html>

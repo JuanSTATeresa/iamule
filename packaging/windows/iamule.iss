@@ -155,6 +155,10 @@ const
   StepFirewall = 9;
   StepDone = 10;
 
+  // The netsh lines of firewall.ps1: %1 is netsh, %2 the program.
+  FirewallDelete = '%1 advfirewall firewall delete rule name=all program="%2"';
+  FirewallAdd = '%1 advfirewall firewall add rule name="IAMule" dir=in action=allow program="%2" enable=yes profile=domain,private,public';
+
 var
   StepMarks, StepLabels: array[0..StepDone] of TNewStaticText;
   // Which steps this run has, decided before installing changes what it depends on.
@@ -487,20 +491,40 @@ begin
     Result := Result + NewLine + NewLine + CustomMessage('FirewallSummary');
 end;
 
-// Runs the command install.ps1 wrote, elevated from this window so that the prompt shows
-// in front. Refused, IAMule stays installed and the app says if nobody can connect.
-function AddFirewallRules(CommandFile: String): Boolean;
+// The netsh commands of firewall.ps1 (Get-FirewallCommand), built here: what runs as
+// administrator must not come from a file that another program of the user can rewrite.
+// Empty for a folder with a `%`: cmd would expand %NAME% even inside quotes.
+function FirewallCommand(): String;
 var
-  Command: TArrayOfString;
+  Netsh, Folder, Node, Gpu, Removing, Adding: String;
+begin
+  Result := '';
+  Folder := RemoveBackslash(WizardDirValue());
+  if Pos('%', Folder) > 0 then
+    Exit;
+  Netsh := ExpandConstant('{sys}\netsh.exe');
+  Node := Folder + '\iamule.exe';
+  Gpu := Folder + '\iamule-cuda12.exe';
+  Removing := FmtMessage(FirewallDelete, [Netsh, Node]) + ' & ' + FmtMessage(FirewallDelete, [Netsh, Gpu]);
+  Adding := FmtMessage(FirewallAdd, [Netsh, Node]) + ' && ' + FmtMessage(FirewallAdd, [Netsh, Gpu]);
+  Result := Removing + ' & ' + Adding;
+end;
+
+// Elevated from this window so that the prompt shows in front. Refused, IAMule stays
+// installed and the app says if nobody can connect.
+function AddFirewallRules(): Boolean;
+var
+  Command: String;
   Code: Integer;
 begin
-  // No command (a folder firewall.ps1 cannot write one for) is no rule.
+  // Only the ticked box adds rules; no command is no rule.
   Result := False;
-  if not LoadStringsFromFile(CommandFile, Command) or (GetArrayLength(Command) = 0) then
+  if not AddsFirewall() then
     Exit;
-  if Command[0] = '' then
+  Command := FirewallCommand();
+  if Command = '' then
     Exit;
-  Result := ShellExec('runas', ExpandConstant('{sys}\cmd.exe'), '/d /c ' + Command[0],
+  Result := ShellExec('runas', ExpandConstant('{sys}\cmd.exe'), '/d /c ' + Command,
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   if Result then
     SaveStringToFile(AddBackslash(WizardDirValue()) + 'firewall.txt', 'IAMule', False);
@@ -508,7 +532,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Parameters, ResultFile, CommandFile: String;
+  Parameters, ResultFile: String;
   Outcome: TArrayOfString;
   Code: Integer;
 begin
@@ -516,7 +540,6 @@ begin
     Exit;
   WizardForm.StatusLabel.Caption := CustomMessage('Installing');
   ResultFile := ExpandConstant('{tmp}\result.txt');
-  CommandFile := ExpandConstant('{tmp}\firewall.txt');
   Parameters := ' -NoLaunch -InstallDir ' +
     Quoted(WizardDirValue()) + ' -ResultFile ' + Quoted(ResultFile);
   if not Updating() then
@@ -525,8 +548,6 @@ begin
     if CompareText(Trim(ModelsPage.Values[0]), OfferedModels) <> 0 then
       Parameters := Parameters + ' -ModelsDir ' + Quoted(ModelsFolder());
   end;
-  if AddsFirewall() then
-    Parameters := Parameters + ' -FirewallCommandFile ' + Quoted(CommandFile);
   PlanSteps();
   // What install.ps1 checks before its first step is still preparing.
   ShowStep(StepPrepare);
@@ -545,7 +566,7 @@ begin
   else if StepShown[StepFirewall] then
   begin
     ShowStep(StepFirewall);
-    if not AddFirewallRules(CommandFile) then
+    if not AddFirewallRules() then
       FailedStep := StepFirewall;
   end;
 end;

@@ -18,6 +18,7 @@ pub mod layout;
 mod linear_attn;
 mod lookup;
 mod mamba2;
+mod media;
 mod mhc;
 mod mla;
 pub mod moe;
@@ -25,6 +26,7 @@ pub mod mtp;
 mod ngram_ple;
 mod pace;
 mod ple;
+mod positions;
 mod rope;
 pub mod safetensors;
 pub mod source;
@@ -45,10 +47,12 @@ pub use kv::KvCache;
 pub use layout::{ByteRange, Layout, PLE_CHUNK_ROWS, PLE_TABLE, PieceId, TensorSlice, header_len};
 pub use lookup::LOOKUP_MAX;
 pub use mamba2::Mamba2Dims;
+pub use media::{EncodedImage, MediaRows, align_to_media, is_media, media_ids};
 pub use moe::{Expert, ExpertBank, ExpertCompute, NoExperts};
 pub use mtp::{Mtp, MtpDraft, MtpSource};
 pub use pace::Pace;
 pub use ple::{FileRows, RowReader};
+pub use positions::{PositionMap, Positions};
 pub use safetensors::{SafeTensorInfo, SafetensorsHeader};
 pub use source::{
     GgufFile, NO_TENSOR, RowTable, TensorSource, active_device, bind_gpu, computing_on,

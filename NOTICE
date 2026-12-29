@@ -15,9 +15,75 @@ winit back end with a dead-key fix backported from Slint 1.19.1, used under
 GPL-3.0-only) are distributed under their own licenses; see the license files
 inside those directories. vendor/libp2p-upnp (libp2p-upnp 0.7.0 from
 rust-libp2p, MIT, modified: it uses igd-next 0.18 and asks the router to forward
-to the address that reaches it) keeps its license in that directory.
+to the address that reaches it) and vendor/libp2p-swarm (libp2p-swarm 0.48.0 from
+rust-libp2p, MIT, modified: some protocols can be negotiated lazily) keep their
+licenses in those directories.
+vendor/opus-decoder (opus-decoder 0.1.1 from
+https://github.com/TadeuszWolfGang/Rusopus, MIT or Apache-2.0, a port of
+libopus, which is BSD-3-Clause; modified: its debugging code is removed) is used
+here under Apache-2.0, whose text is in that directory.
+
+Speech-to-text also uses `symphonia` (MPL-2.0), unmodified; its source is at
+https://github.com/pdeljanov/Symphonia
+
+PDF text: the desktop app reads attached PDF files with pdf-extract (MIT) over
+lopdf (MIT). It writes PDF files with krilla (MIT OR Apache-2.0), using fontdb
+(MIT) and ttf-parser (MIT OR Apache-2.0) to find and measure the fonts of the
+system; no font is shipped.
+Speech-to-text uses `opus-decoder` (MIT/Apache-2.0) and `symphonia` (MPL-2.0);
+their licenses are available from crates.io and in the Cargo registry cache.
+
+Video frames are decoded with `openh264` (BSD-2-Clause): the Rust bindings and
+Cisco's OpenH264 built from source.
+
+openh264 Rust bindings, Copyright (c) Ralf Biedert.
+
+OpenH264, Copyright (c) 2013, Cisco Systems. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Scanned PDF pages are drawn with `hayro` (MIT/Apache-2.0); its license is
+available from crates.io and in the Cargo registry cache. `hayro-interpret` and
+`hayro-jpeg2000` are vendored under `vendor/`, modified: their ICC color profiles
+are removed and color is converted by formula. It carries the
+following BSD-3-Clause material, under the conditions and disclaimer above and
+with this third condition: neither the name of the copyright holder nor the names
+of its contributors may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+Foxit fonts, Copyright 2014 PDFium Authors; original code copyright 2014 Foxit
+Software Inc.
+
+CMap resources, Copyright 1990-2023 Adobe. All rights reserved.
+
+Brotli decompressor, Copyright (c) 2016 Dropbox, Inc. All rights reserved.
 
 Models: IAMule downloads model weights from their publishers; each keeps its own
 license. Muse Glimmer 1.5 (Meta) is licensed under Apache-2.0 and Meta also
 publishes a usage policy that its use must follow:
 https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md
+
+The text of scanned PDF pages is read with `rten` (MIT OR Apache-2.0, Copyright
+Robert Knight), available from crates.io and in the Cargo registry cache, running
+PaddlePaddle's PP-OCRv6 tiny detection and recognition models (Apache-2.0). The
+models are not shipped: they are downloaded on first use from
+https://huggingface.co/PaddlePaddle or its ModelScope mirror.

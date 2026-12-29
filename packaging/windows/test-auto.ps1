@@ -59,7 +59,7 @@ $question = 'What is the capital of Spain? Answer with one word.'
 $curl = (Get-Command curl.exe -CommandType Application | Select-Object -First 1).Source
 
 function Call([string]$method, [string]$path, [string]$json = '') {
-    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800 }
+    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800; Headers = (Add-PanelHeaders $path @{}) }
     if ($json) { $request.Body = $json; $request.ContentType = 'application/json' }
     try {
         $r = Invoke-WebRequest @request

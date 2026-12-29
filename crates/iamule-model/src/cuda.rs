@@ -65,9 +65,30 @@ pub fn trim_memory_pool() {
     imp::trim_memory_pool();
 }
 
+/// Unused bytes the pool may keep from one chunk of a prompt to the next.
+const POOL_SLACK: u64 = 512 << 20;
+/// Under this much free memory on the GPU, the pool keeps hardly anything.
+const FREE_FLOOR: u64 = 1 << 30;
+
+/// Whether the pool, `reserved` bytes of which `used` are taken, holds too much
+/// unused with `free` bytes left on the GPU.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn pool_is_wasteful(reserved: u64, used: u64, free: u64) -> bool {
+    let unused = reserved.saturating_sub(used);
+    unused > POOL_SLACK || (free < FREE_FLOOR && unused > POOL_SLACK / 8)
+}
+
+/// [`trim_memory_pool`] only if the pool holds too much unused, asked between the
+/// chunks of a prompt: each asks for blocks of other sizes (its caches grow, so
+/// does its attention), and what the last one freed is not enough for them.
+pub fn trim_excess_memory() {
+    #[cfg(feature = "cuda")]
+    imp::trim_excess_memory();
+}
+
 #[cfg(feature = "cuda")]
 mod imp {
-    use super::{Gpu, runs_kernels};
+    use super::{Gpu, pool_is_wasteful, runs_kernels};
     use candle_core::cuda_backend::cudarc::{
         self,
         driver::{DriverError, result, sys::CUdevice_attribute},
@@ -111,15 +132,55 @@ mod imp {
         }
     }
 
-    fn trim_default_pool() -> Result<(), DriverError> {
+    /// [`super::trim_excess_memory`] for the first GPU.
+    pub(super) fn trim_excess_memory() {
+        if !loads(super::DRIVER) {
+            return;
+        }
+        match wasteful() {
+            Ok(true) => trim_memory_pool(),
+            Ok(false) => {}
+            Err(error) => tracing::debug!("could not read the GPU memory pool: {error:?}"),
+        }
+    }
+
+    fn wasteful() -> Result<bool, DriverError> {
+        use cudarc::driver::sys::CUmemPool_attribute as Attribute;
+        let context = cudarc::driver::CudaContext::new(0)?;
+        let pool = default_pool()?;
+        let read = |attribute| {
+            let mut value = 0u64;
+            // SAFETY: `pool` is the device's default pool and both attributes are u64.
+            unsafe {
+                cudarc::driver::sys::cuMemPoolGetAttribute(pool, attribute, (&raw mut value).cast())
+            }
+            .result()?;
+            Ok::<_, DriverError>(value)
+        };
+        Ok(pool_is_wasteful(
+            read(Attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
+            read(Attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+            context.mem_get_info()?.0 as u64,
+        ))
+    }
+
+    fn default_pool() -> Result<cudarc::driver::sys::CUmemoryPool, DriverError> {
         use cudarc::driver::sys;
         result::init()?;
         let device = result::device::get(0)?;
         let mut pool = std::mem::MaybeUninit::uninit();
         // SAFETY: `device` is valid for the initialised driver; `pool` is written on success.
         unsafe { sys::cuDeviceGetDefaultMemPool(pool.as_mut_ptr(), device) }.result()?;
-        // SAFETY: the call succeeded, so `pool` is the device's default pool.
-        unsafe { sys::cuMemPoolTrimTo(pool.assume_init(), 0) }.result()
+        // SAFETY: the call succeeded, so `pool` is written.
+        Ok(unsafe { pool.assume_init() })
+    }
+
+    fn trim_default_pool() -> Result<(), DriverError> {
+        // A block freed after the last wait for the GPU is still the pool's: the
+        // trim would pass it by.
+        cudarc::driver::CudaContext::new(0)?.synchronize()?;
+        // SAFETY: `default_pool` answers the device's default pool.
+        unsafe { cudarc::driver::sys::cuMemPoolTrimTo(default_pool()?, 0) }.result()
     }
 
     /// Whether library `name` loads under one of the file names cudarc tries.
@@ -198,6 +259,18 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pool_is_given_back_when_it_holds_too_much_unused() {
+        const MB: u64 = 1 << 20;
+        let wasteful = |reserved: u64, used: u64, free: u64| {
+            super::pool_is_wasteful(reserved * MB, used * MB, free * MB)
+        };
+        assert!(!wasteful(1500, 1200, 3000));
+        assert!(wasteful(2500, 1200, 3000));
+        assert!(wasteful(1500, 1200, 900));
+        assert!(!wasteful(1230, 1200, 400));
+    }
+
     use super::*;
 
     #[test]

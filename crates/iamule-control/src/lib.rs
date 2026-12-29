@@ -22,6 +22,10 @@ pub use registry::{CHILDREN_FILE, Owner, Pair, ProcRef, Registry};
 pub use startup::{Idle, Startup, read_startup, startup_file, write_startup};
 pub use supervisor::{ControlError, Governance, NOT_FOUND, Spec, Supervisor, child_args};
 
+/// Ends an answer stopped because the model was repeating itself. It travels as
+/// part of the text, so any node and client carry it; the app recognises it.
+pub const LOOPING_NOTE: &str = "\n\n[IAMule stopped here: the model was repeating itself.]";
+
 /// Address of the API the node opens. Loopback only: the API has no authentication.
 pub const API_HTTP: &str = "127.0.0.1:4667";
 /// Environment variable for [`api_addr`].

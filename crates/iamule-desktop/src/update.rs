@@ -141,9 +141,13 @@ pub fn is_safe_page(url: &str) -> bool {
 /// Opens `url` in the default browser (no shell), only if [`is_safe_page`]. A failure to
 /// launch is ignored: the link is a convenience.
 pub fn open_page(url: &str) {
-    if !is_safe_page(url) {
-        return;
+    if is_safe_page(url) {
+        let _ = launch(url.as_ref());
     }
+}
+
+/// Hands `target` (a checked page, or a file of the app's own) to the system to open.
+pub(crate) fn launch(target: &std::ffi::OsStr) -> std::io::Result<()> {
     let program = if cfg!(windows) {
         "explorer.exe"
     } else if cfg!(target_os = "macos") {
@@ -151,7 +155,8 @@ pub fn open_page(url: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(program).arg(url).spawn();
+    std::process::Command::new(program).arg(target).spawn()?;
+    Ok(())
 }
 
 /// The line while an update is prepared.

@@ -25,7 +25,7 @@ $question = 'What is the capital of Spain? Answer with one word.'
 # One call to the API: the status code, the parsed body and its text. A refusal is a
 # result, not an exception.
 function Call([string]$method, [string]$path, [string]$json = '', [hashtable]$headers = @{}, [string]$ua = '') {
-    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800; Headers = $headers }
+    $request = @{ UseBasicParsing = $true; Uri = "$API$path"; Method = $method; TimeoutSec = 1800; Headers = (Add-PanelHeaders $path $headers) }
     if ($json) { $request.Body = $json; $request.ContentType = 'application/json' }
     if ($ua) { $request.UserAgent = $ua }
     try {

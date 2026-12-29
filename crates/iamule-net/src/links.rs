@@ -20,6 +20,70 @@ use libp2p::{Multiaddr, PeerId};
 
 use crate::nat::is_circuit;
 
+/// Dials of [`Unreached`] on their way at once.
+const MAX_UNREACHED_DIALS: usize = 32;
+/// The most redial rounds a node that keeps failing waits between two of them.
+const MAX_REDIAL_ROUNDS: u32 = 4;
+
+/// Using: the nodes seen through the gateway that this one could not reach, and
+/// the dials on their way to find out.
+#[derive(Debug, Default)]
+pub(crate) struct Unreached {
+    failures: HashMap<PeerId, u32>,
+    dials: HashMap<ConnectionId, PeerId>,
+    round: u32,
+}
+
+impl Unreached {
+    pub(crate) fn failed(&mut self, peer: PeerId) {
+        let failures = self.failures.entry(peer).or_default();
+        *failures = failures.saturating_add(1);
+    }
+
+    pub(crate) fn contains(&self, peer: &PeerId) -> bool {
+        self.failures.contains_key(peer)
+    }
+
+    /// `true` if `peer` had failed.
+    pub(crate) fn clear(&mut self, peer: &PeerId) -> bool {
+        self.failures.remove(peer).is_some()
+    }
+
+    pub(crate) fn forget_failures(&mut self) {
+        self.failures.clear();
+    }
+
+    /// Whether `peer` may be dialed now: no dial of it is on its way, and there
+    /// is room for one more.
+    pub(crate) fn may_dial(&self, peer: &PeerId) -> bool {
+        self.dials.len() < MAX_UNREACHED_DIALS && !self.dials.values().any(|p| p == peer)
+    }
+
+    pub(crate) fn dialing(&mut self, id: ConnectionId, peer: PeerId) {
+        self.dials.insert(id, peer);
+    }
+
+    /// The dial `id` ended, connected or not: whom it was for, if it was one of these.
+    pub(crate) fn ended(&mut self, id: ConnectionId) -> Option<PeerId> {
+        self.dials.remove(&id)
+    }
+
+    /// Which of `peers` to dial in this redial round, those that never failed
+    /// first: each failure spaces its retries more, up to a limit.
+    pub(crate) fn retries(&mut self, peers: impl Iterator<Item = PeerId>) -> Vec<PeerId> {
+        self.round = self.round.wrapping_add(1);
+        let mut due: Vec<(u32, PeerId)> = peers
+            .map(|peer| (self.failures.get(&peer).copied().unwrap_or(0), peer))
+            .filter(|(failures, _)| {
+                self.round
+                    .is_multiple_of((*failures).clamp(1, MAX_REDIAL_ROUNDS))
+            })
+            .collect();
+        due.sort_by_key(|(failures, _)| *failures);
+        due.into_iter().map(|(_, peer)| peer).collect()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Links {
     direct: HashMap<PeerId, HashSet<ConnectionId>>,
@@ -281,6 +345,40 @@ impl<B: NetworkBehaviour> NetworkBehaviour for DirectOnly<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_its_own_dials_say_a_node_cannot_be_reached() {
+        let mut unreached = Unreached::default();
+        let (peer, own) = (PeerId::random(), ConnectionId::new_unchecked(1));
+        unreached.dialing(own, peer);
+        assert_eq!(unreached.ended(ConnectionId::new_unchecked(2)), None);
+        assert!(!unreached.may_dial(&peer), "one is on its way");
+        assert_eq!(unreached.ended(own), Some(peer));
+        assert!(unreached.may_dial(&peer));
+    }
+
+    #[test]
+    fn the_dials_on_their_way_are_capped() {
+        let mut unreached = Unreached::default();
+        for id in 0..MAX_UNREACHED_DIALS {
+            assert!(unreached.may_dial(&PeerId::random()));
+            unreached.dialing(ConnectionId::new_unchecked(id), PeerId::random());
+        }
+        assert!(!unreached.may_dial(&PeerId::random()));
+    }
+
+    #[test]
+    fn retries_of_a_node_that_keeps_failing_are_spaced() {
+        let mut unreached = Unreached::default();
+        let (bad, new) = (PeerId::random(), PeerId::random());
+        for _ in 0..10 {
+            unreached.failed(bad);
+        }
+        let rounds: Vec<Vec<PeerId>> = (0..4)
+            .map(|_| unreached.retries([bad, new].into_iter()))
+            .collect();
+        assert_eq!(rounds, [vec![new], vec![new], vec![new], vec![new, bad]]);
+    }
 
     #[test]
     fn a_relayed_connection_is_not_a_direct_one() {

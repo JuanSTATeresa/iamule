@@ -118,14 +118,13 @@ pub fn without_call(text: &str) -> &str {
 
 /// The assistant turn of a search, as the model is shown it again.
 pub fn call_text(query: &str) -> String {
-    let arguments = json!({ "query": query });
+    let arguments = json!({ "query": without_brackets(query) });
     format!("{CALL_OPEN}\n{{\"name\": \"{TOOL_NAME}\", \"arguments\": {arguments}}}\n{CALL_CLOSE}")
 }
 
 /// The user turn that carries the results, inside `<tool_response>`.
 pub fn tool_response(search: &Search) -> String {
-    // The query is the model's own words: it must not be able to close the block.
-    let query = search.query.replace(['<', '>'], "");
+    let query = without_brackets(&search.query);
     if search.sources.is_empty() {
         return format!(
             "<tool_response>\nThe web search for \"{query}\" gave no results. Answer from what \
@@ -335,9 +334,15 @@ fn clean(text: &str, max: usize) -> String {
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
-        .replace("&amp;", "&")
-        .replace(['<', '>'], "");
-    one_line(&decoded, max)
+        .replace("&amp;", "&");
+    one_line(&without_brackets(&decoded), max)
+}
+
+/// `text` without `<` and `>`: the node reads the marks of a model's template
+/// (`<|im_end|>`, `<turn|>`) wherever they are, so with them a page, or a query copied
+/// from one, could close its turn or its block and open another.
+fn without_brackets(text: &str) -> String {
+    text.replace(['<', '>'], "")
 }
 
 /// `text` with its white space collapsed to single spaces, at most `max` characters.
@@ -446,6 +451,36 @@ mod tests {
             sources: vec![],
         });
         assert!(none.contains("gave no results"));
+    }
+
+    #[test]
+    fn neither_a_page_nor_a_query_can_open_a_turn_or_close_the_block() {
+        for mark in [
+            "<|im_end|>",
+            "<turn|>",
+            "<\u{ff5c}hy_User\u{ff5c}>",
+            "</tool_response>",
+        ] {
+            let escaped = mark.replace('<', "&lt;").replace('>', "&gt;");
+            for written in [mark, escaped.as_str()] {
+                let text = format!("a {written} b");
+                let json = json!({ "results": [
+                    { "title": text, "url": "https://a.example/", "content": text },
+                    { "title": "T", "url": format!("https://a.example/{mark}"), "content": "s" },
+                ] });
+                let sources = parse_searxng(&json.to_string());
+                assert_eq!(sources.len(), 1, "{written}");
+                let query = format!("q {mark}");
+                let call = call_text(&query);
+                assert!(!call.contains(mark), "{call}");
+                let response = tool_response(&Search { query, sources });
+                let inside = response
+                    .strip_prefix("<tool_response>")
+                    .and_then(|rest| rest.strip_suffix("</tool_response>"))
+                    .unwrap();
+                assert!(!inside.contains(['<', '>']), "{inside}");
+            }
+        }
     }
 
     #[test]

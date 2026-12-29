@@ -358,6 +358,64 @@ sh "$bin_dir/uninstall.sh" >/dev/null 2>&1
 check uninstalling_the_usual_folder_keeps_the_files_of_others sh -c '[ ! -e "$1/iamule" ] && [ -f "$1/notes.txt" ]' _ "$bin_dir"
 rm -rf "$bin_dir"
 
+# Start on login: turned on once, never put back after the person removes it.
+HOME="$work/auto start ñ"
+mkdir -p "$HOME"
+case "$(uname -s)" in
+    Darwin)
+        auto="$HOME/Library/LaunchAgents/org.iamule.app.plist"
+        auto_bin="$HOME/Library/Application Support/IAMule/bin"
+        ;;
+    *)
+        auto="$HOME/.config/autostart/iamule.desktop"
+        auto_bin="$HOME/.local/share/iamule/bin"
+        ;;
+esac
+marker="$HOME/.config/iamule/autostart-set"
+starts() { # the folder of the app
+    if [ "$(uname -s)" = Darwin ]; then
+        grep -qF "<string>$1/iamule-app</string>" "$auto" && grep -qF '<string>--background</string>' "$auto" &&
+            grep -qF '<key>RunAtLoad</key>' "$auto"
+    else
+        grep -qxF "Exec=\"$1/iamule-app\" --background" "$auto"
+    fi
+}
+not_started() { [ ! -e "$auto" ]; }
+update_it() { sh "$archive/install.sh" --update --no-launch >/dev/null 2>&1; }
+rm -f "$archive/iamule-app"
+sh "$archive/install.sh" >/dev/null 2>&1
+check without_the_app_nothing_starts_on_login sh -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$auto" "$marker"
+printf '#!/bin/sh\nexit 0\n' > "$archive/iamule-app"
+chmod +x "$archive/iamule-app"
+sh "$archive/install.sh" >/dev/null 2>&1
+check the_first_installation_starts_the_app_on_login_in_the_background starts "$auto_bin"
+rm -f "$auto"
+sh "$archive/install.sh" >/dev/null 2>&1
+update_it
+check what_the_person_removed_is_not_put_back not_started
+sh "$auto_bin/uninstall.sh" >/dev/null 2>&1
+check uninstall_forgets_that_it_was_turned_on test ! -e "$marker"
+sh "$archive/install.sh" >/dev/null 2>&1
+check a_new_installation_turns_it_on_again starts "$auto_bin"
+sh "$auto_bin/uninstall.sh" >/dev/null 2>&1
+check uninstall_removes_the_autostart not_started
+# An installation from before this existed: its first update turns it on.
+sh "$archive/install.sh" >/dev/null 2>&1
+rm -f "$auto" "$marker"
+update_it
+check the_first_update_of_an_earlier_installation_turns_it_on starts "$auto_bin"
+rm -f "$auto" "$marker"
+sh "$archive/install.sh" --update --install-dir "$work/unpacked copy" --no-launch >/dev/null 2>&1
+check updating_a_copy_that_is_not_an_installation_leaves_the_start_alone sh -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$auto" "$marker"
+sh "$archive/install.sh" >/dev/null 2>&1
+sh "$archive/install.sh" --install-dir "$HOME/moved" >/dev/null 2>&1
+check the_start_follows_the_program_to_another_folder starts "$HOME/moved"
+sh "$auto_bin/uninstall.sh" >/dev/null 2>&1
+check uninstalling_another_folder_keeps_the_start_of_the_one_in_use starts "$HOME/moved"
+check uninstalling_another_folder_does_not_forget_that_it_was_turned_on test -e "$marker"
+rm -f "$archive/iamule-app"
+HOME="$saved_home"
+
 # Refusals.
 mkdir -p "$work/fake"
 printf '#!/bin/sh\necho MINGW64_NT-10.0\n' > "$work/fake/uname"

@@ -28,6 +28,7 @@ export struct DiskRow {
     size: string,
     note: string,
     can-delete: bool,
+    can-pin: bool,
 }
 
 component Tab inherits Rectangle {
@@ -105,9 +106,11 @@ export component DownloadsPage inherits Rectangle {
     // False while the API does not answer: the rows stay, the buttons do nothing.
     in property <bool> fresh;
     callback delete(string);
+    callback pin(string);
     callback resume(string);
     // The row waiting for the person to confirm its deletion.
     property <string> deleting;
+    property <string> pinning;
     callback pick-models-folder();
     // 0 the downloads, 1 what this node sent.
     property <int> tab: 0;
@@ -297,12 +300,51 @@ export component DownloadsPage inherits Rectangle {
                                 color: Theme.muted;
                                 vertical-alignment: center;
                             }
+                            if row.can-pin && !root.read-only: Action {
+                                text: @tr("Pin");
+                                label: @tr("Pin this PC to {}", row.name);
+                                enabled: root.fresh;
+                                clicked => {
+                                    root.deleting = "";
+                                    root.pinning = row.id;
+                                }
+                            }
                             if row.can-delete && !root.read-only: Action {
                                 text: @tr("Delete");
                                 label: @tr("Delete {}", row.name);
                                 enabled: root.fresh;
                                 clicked => {
+                                    root.pinning = "";
                                     root.deleting = row.id;
+                                }
+                            }
+                        }
+                        if root.pinning == row.id && row.can-pin && !root.read-only: HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: @tr("This PC will serve only {}, whatever the network needs, until you go back to Auto.", row.name);
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                            Action {
+                                text: @tr("Confirm");
+                                label: @tr("Confirm");
+                                primary: true;
+                                enabled: root.fresh;
+                                clicked => {
+                                    root.pinning = "";
+                                    root.pin(row.id);
+                                }
+                            }
+                            Action {
+                                text: @tr("Cancel");
+                                label: @tr("Cancel");
+                                clicked => {
+                                    root.pinning = "";
                                 }
                             }
                         }

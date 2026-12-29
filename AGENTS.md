@@ -25,6 +25,7 @@ Guía común y pública para cualquier agente de IA que trabaje en este reposito
    - `cargo clippy --all-targets --release` (sin avisos)
    - `cargo fmt --check`
 4. **Umbral de rendimiento:** una tarea de velocidad no se da por terminada ni se fusiona hasta igualar o superar, en el mismo equipo y con el mismo modelo, la referencia medida del motor competidor. Para la issue #2: **≥ 121,65 tok/s** en la RTX 3060 Ti con Qwen3-4B-Q4_K_M (lo que mide llama.cpp b12835 aquí), no los ~110 tok/s originales.
+5. **Ronda de seguridad y privacidad antes de dar por válida una versión:** con todo el contenido de la versión ya unido, revisar a fondo lo que un nodo acepta de otros, lo que envía y lo que guarda; corregir lo que salga y repetir los puntos 2 y 3 sobre los arreglos. Sin esta ronda, la versión no se cierra. Los informes con fallos sin corregir no se publican ni se guardan en el repositorio.
 
 ## Git
 

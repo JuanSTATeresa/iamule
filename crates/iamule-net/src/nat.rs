@@ -20,6 +20,8 @@ pub enum UpnpFailure {
     NoRouter,
     /// The router is not on the internet itself (another one, or the provider's, is).
     NotOnInternet,
+    /// The router answered and refused to open the port.
+    Refused,
 }
 
 /// What this node knows of how others can reach it.
@@ -220,7 +222,21 @@ fn is_private(addr: &Multiaddr) -> bool {
     }
 }
 
-fn is_loopback(addr: &Multiaddr) -> bool {
+/// Whether `addr` leads outside the local network: a public address, through
+/// no relay.
+pub(crate) fn is_outside(addr: &Multiaddr) -> bool {
+    matches!(
+        addr.iter().next(),
+        Some(Protocol::Ip4(_) | Protocol::Ip6(_))
+    ) && !(is_loopback(addr)
+        || is_private(addr)
+        || is_link_local(addr)
+        || is_unspecified(addr)
+        || is_circuit(addr))
+}
+
+/// Whether the machine `addr` leads to is this one.
+pub(crate) fn is_loopback(addr: &Multiaddr) -> bool {
     match addr.iter().next() {
         Some(Protocol::Ip4(ip)) => ip.is_loopback(),
         Some(Protocol::Ip6(ip)) => ip.is_loopback(),

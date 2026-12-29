@@ -5,13 +5,16 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use candle_core::Device;
-use iamule_model::{Layout, ModelConfig};
+use iamule_model::{Layout, ModelConfig, PieceId};
 use iamule_net::{Holdings, Tramo};
 
 use super::{Change, Situation, apart, with_disk};
 use crate::choose;
+use crate::ladder::Rung;
 use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
 use crate::node::CacheNeed;
+use iamule_model::kv::MAX_MARKS;
+use tracing::info;
 
 /// The GPU an automatic node may put its first layers on (design 5.3): where they run,
 /// and its memory (`memory::Gpu`; a test's numbers in tests, where `device` is the CPU).
@@ -102,6 +105,11 @@ impl Placement {
             )
         };
         on_gpu(self) != on_gpu(before)
+    }
+
+    /// Whether more of `h` runs on the GPU here than in `before`.
+    pub fn goes_up_from(&self, before: &Placement, layout: &Layout, h: &Holdings) -> bool {
+        self.gpu_bytes(layout, h) > before.gpu_bytes(layout, h)
     }
 
     /// How many layers run on the GPU.
@@ -247,6 +255,63 @@ pub fn decide_gpu_shrink(target: u64, s: &Situation) -> (Change, bool) {
     })
 }
 
+/// What the weights of a model leave free on the GPU, each thing counted byte for
+/// byte.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Beside {
+    /// What coordinating takes there, or will.
+    pub coordinator: u64,
+    /// One reserved conversation: its cache and the state kept to roll back a call.
+    pub conversation: u64,
+    /// What a call works in.
+    pub work: u64,
+}
+
+impl Beside {
+    pub fn total(&self) -> u64 {
+        self.coordinator + self.conversation + self.work
+    }
+}
+
+/// The state copies, of the [`MAX_MARKS`] a short call may keep, left room for on
+/// the GPU: Qwen3.5-9B's measured caches and work peaked well under half of them.
+const MARKS_ROOM: u64 = MAX_MARKS as u64 / 2;
+
+/// [`Beside`] for `model`, with the `coordinator` this node may hold (none on a GPU
+/// that runs no ends, `dense_only`). Nothing for a model that is not built in: its
+/// sizes are unknown. `ggml_state` is the fixed state of its linear blocks when a
+/// ggml trunk runs them.
+pub(super) fn beside_weights(
+    model: &str,
+    coordinator: u64,
+    dense_only: bool,
+    ggml_state: Option<u64>,
+) -> Beside {
+    Rung::builtin_named(model).map_or_else(Beside::default, |rung| {
+        // The reserve counts one copy of candle's state.
+        let cache = rung.cache_reserve / memory::RESERVED_CONVERSATIONS;
+        let state = rung.id.fixed_state_bytes();
+        Beside {
+            coordinator: if dense_only { 0 } else { coordinator },
+            conversation: match ggml_state {
+                // ggml keeps one state, pending inputs included.
+                Some(ggml) => cache - state + ggml,
+                // candle keeps a copy of its state per position of a short call.
+                None => cache + MARKS_ROOM * state,
+            },
+            work: memory::GPU_WORK,
+        }
+    })
+}
+
+/// The coordinator's room to leave on the GPU: the most it has been so far, by the
+/// node's role (`role`) or by what coordinating takes there now (`taken`, which also
+/// counts a model whole in llama.cpp: no more than the coordinator's size, `full`,
+/// and a quarter). A role lost moves no layer up to fall again once it is back.
+pub(super) fn coordinator_room(before: u64, role: u64, taken: u64, full: u64) -> u64 {
+    before.max(role).max(taken.min(full + full / 4))
+}
+
 /// The memory of the GPU a node puts its first layers on (design 5.2): followed apart
 /// from the RAM's, with its own hysteresis (the same waits, and a valve of 500 MB free
 /// on the GPU), and turned into the piece bytes the GPU may take, its `room`. Its
@@ -255,6 +320,8 @@ pub(super) struct GpuMemory {
     pub device: Device,
     meter: Arc<dyn Meter>,
     dense_only: bool,
+    /// What the weights leave free on it ([`beside_weights`]).
+    pub beside: Beside,
     pub hysteresis: Hysteresis,
     /// Its factor turns real bytes of the GPU into piece bytes (`Footprint::room`).
     pub footprint: Footprint,
@@ -276,6 +343,7 @@ impl GpuMemory {
             device: side.device,
             meter: side.meter,
             dense_only: side.dense_only,
+            beside: Beside::default(),
             hysteresis: hysteresis.for_gpu(),
             footprint: Footprint::on_gpu(0),
             unreadable: Unreadable::default(),
@@ -288,15 +356,25 @@ impl GpuMemory {
     /// The room the layers of `layout`'s model have on the GPU: none if they cannot
     /// run there.
     pub fn room_for(&self, layout: &Layout) -> u64 {
-        let runs_there = !self.dense_only
-            || ModelConfig::from_metadata(&layout.metadata).is_ok_and(|c| c.fits_ggml_trunk());
-        if runs_there { self.room } else { 0 }
+        if self.runs(layout) { self.room } else { 0 }
+    }
+
+    /// Whether the layers of `layout`'s model can run there.
+    fn runs(&self, layout: &Layout) -> bool {
+        !self.dense_only
+            || ModelConfig::from_metadata(&layout.metadata).is_ok_and(|c| c.ggml_admits())
     }
 
     /// Where the trunk of `h` runs: its first layers that fit in the room, up to
     /// `layer_cap`. An indivisible trunk capped below itself runs whole on the CPU.
     pub fn placement(&self, layout: &Layout, h: &Holdings) -> Placement {
-        let fits = Placement::of(layout, h, self.room_for(layout));
+        self.placement_in(layout, h, self.room)
+    }
+
+    /// [`GpuMemory::placement`] with a room of `room` piece bytes.
+    fn placement_in(&self, layout: &Layout, h: &Holdings, room: u64) -> Placement {
+        let room = if self.runs(layout) { room } else { 0 };
+        let fits = Placement::of(layout, h, room);
         match self.layer_cap {
             Some(cap) => fits.lending(layout, fits.gpu_layers().saturating_sub(cap)),
             None => fits,
@@ -312,14 +390,35 @@ impl GpuMemory {
         }
     }
 
+    /// Whether a room of `room` piece bytes would be any use to `h`, running at `now`:
+    /// more of it on the GPU, or, when pieces of the model are not held, a layer more
+    /// of room to take some.
+    pub fn gains(&self, layout: &Layout, h: &Holdings, now: &Placement, room: u64) -> bool {
+        let there = self.placement_in(layout, h, room);
+        let every_piece = (layout.pieces.keys())
+            .filter(|piece| matches!(piece, PieceId::Trunk(_) | PieceId::Expert { .. }))
+            .count();
+        let layer = choose::largest_trunk_bytes(layout);
+        there.gpu_bytes(layout, h) > now.gpu_bytes(layout, h)
+            || (choose::pieces(layout, h).len() < every_piece
+                && self.runs(layout)
+                && room >= self.room.saturating_add(layer))
+    }
+
     /// Free memory of the GPU and what the node takes there, `held` piece bytes on it;
     /// or `None` (said once until they come back). What it takes is no less than what
     /// those and its caches take: the GPU may have more free than when the node started
-    /// (a game closed since), and then the meter says less.
+    /// (a game closed since), and then the meter says less. With a reservation beside
+    /// them the weights are counted byte for byte, as they are placed: a factor would
+    /// add memory the GPU does not have, and move layers that were just placed.
     pub fn readings(&mut self, held: u64) -> Option<(u64, u64)> {
         let readings = (self.meter.free_ram()).and_then(|free| Ok((free, self.meter.own_ram()?)));
         let (free, own) = (self.unreadable).check(readings, "the layers on the GPU hold still")?;
-        Some((free, own.max(self.footprint.real(held) + self.caches)))
+        let weights = match self.beside.total() {
+            0 => self.footprint.real(held),
+            _ => held,
+        };
+        Some((free, own.max(weights + self.caches)))
     }
 
     /// The real bytes the node may take on the GPU with `free` and `own` read there.
@@ -327,14 +426,56 @@ impl GpuMemory {
         self.hysteresis.target(free, own)
     }
 
+    /// Sets what the weights leave free for `model`, with the `coordinator` this
+    /// node hosts and the `ggml_state` of [`beside_weights`].
+    pub fn leave_beside(&mut self, model: &str, coordinator: u64, ggml_state: Option<u64>) {
+        self.beside = beside_weights(model, coordinator, self.dense_only, ggml_state);
+    }
+
+    /// Says what the GPU's memory goes to with `weights` piece bytes placed there.
+    pub fn say_placed(&self, weights: u64) {
+        info!(
+            weights_mb = weights >> 20,
+            coordinator_mb = self.beside.coordinator >> 20,
+            conversation_mb = self.beside.conversation >> 20,
+            work_mb = self.beside.work >> 20,
+            free_mb = self.meter.free_ram().unwrap_or(0) >> 20,
+            "GPU memory as placed"
+        );
+    }
+
+    /// Gives back what its meter holds unused.
+    pub fn release(&self) {
+        self.meter.release();
+    }
+
+    /// Whether giving back what its meter holds unused leaves it over the valve.
+    pub fn release_clears_valve(&mut self) -> bool {
+        self.meter.release();
+        (self.meter.free_ram()).is_ok_and(|free| !self.hysteresis.short(free))
+    }
+
     /// The piece bytes the GPU may take with `read` there (free and own memory), `held`
-    /// of them on it now: what is held, and what of the target its weights may take,
-    /// leaving `CACHE_RESERVE` of it to the caches. The caches do not count against
-    /// the weights: what they take over their memory is trimmed, no layer goes for it.
+    /// of them on it now: the one figure that places layers and moves them. With a
+    /// reservation (`beside`) it is the target less that, and less what is there beyond
+    /// the weights and caches past the work memory (another program's): with memory
+    /// still, the same before and after placing. The caches do not count against the
+    /// weights: what they take over their memory is trimmed, no layer goes for it.
+    /// Without one, what is held and what of the target its weights may take, leaving
+    /// `CACHE_RESERVE` of it to the caches.
     pub fn room_of(&self, read: (u64, u64), held: u64) -> u64 {
-        let weights = (self.target(read) as f64 * (1.0 - memory::CACHE_RESERVE)) as u64;
-        let own = read.1.saturating_sub(self.caches);
-        self.footprint.room(weights, own, held)
+        let target = self.target(read);
+        match self.beside.total() {
+            0 => {
+                let weights = (target as f64 * (1.0 - memory::CACHE_RESERVE)) as u64;
+                let own = read.1.saturating_sub(self.caches);
+                self.footprint.room(weights, own, held)
+            }
+            beside => {
+                let outside = read.1.saturating_sub(self.caches + held);
+                target.saturating_sub(beside + outside.saturating_sub(self.beside.work))
+            }
+        }
     }
 }
 
@@ -344,7 +485,7 @@ mod tests {
     use iamule_net::PeerId;
 
     use super::*;
-    use crate::node::{Call, GpuCacheMemory, Sessions};
+    use crate::node::{Call, Costs, GpuCacheMemory, Sessions};
     use std::time::Instant;
 
     fn placed(gpu: Range<u32>, gpu_trunk: Range<u32>, cpu: Range<u32>) -> Placement {
@@ -353,6 +494,17 @@ mod tests {
             gpu_trunk,
             cpu,
         }
+    }
+
+    /// Qwen3.5-9B: candle keeps room for 8 copies of its state beside the reserved
+    /// one; ggml only its own, pending inputs included, 380 MiB less.
+    #[test]
+    fn ggml_keeps_one_state_where_candle_keeps_copies() {
+        // 24 linear blocks of 3_117_056 bytes (`LinearDims::ggml_state_bytes`).
+        let state = 24 * 3_117_056;
+        let beside = |ggml| beside_weights("Qwen3.5-9B-Q4_K_M.gguf", 0, false, ggml);
+        let saved = beside(None).conversation - beside(Some(state)).conversation;
+        assert_eq!(saved >> 20, 380);
     }
 
     #[test]
@@ -417,8 +569,11 @@ mod tests {
             offset: 0,
             rows: 5,
             until: 2_000,
-            per_position: 400,
-            gpu_per_position: 100 * gpu_layers,
+            costs: Costs {
+                per_position: 400,
+                gpu_per_position: 100 * gpu_layers,
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         let now = Instant::now();

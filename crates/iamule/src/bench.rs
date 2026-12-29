@@ -27,7 +27,7 @@ use crate::models::ModelId;
 use crate::models_dir;
 use crate::node::{self, Held, InjectedRtt};
 use crate::peers::PeerTable;
-use crate::remote::{Hop, RemoteTarget};
+use crate::remote::{Hop, RemoteTarget, Timing};
 use crate::{engine, llama};
 use crate::{memory, models};
 
@@ -60,6 +60,11 @@ pub struct BenchArgs {
     /// their experts in RAM (like llama.cpp's --n-cpu-moe). Local stages only.
     #[arg(long, default_value_t = 0)]
     cpu_moe: usize,
+    /// The local stages, one range of layers each, in order and covering the model,
+    /// instead of --stages: "0..28,28..32:cpu". A range runs on the process's engine
+    /// (ggml with IAMULE_ENGINE=ggml), or with ":cpu" in candle on the CPU.
+    #[arg(long, value_delimiter = ',', value_parser = parse_range, conflicts_with_all = ["stages", "cpu_moe", "remote_stages"])]
+    ranges: Vec<LocalStage>,
     /// Use stages started elsewhere with `iamule serve` instead of local ones
     /// (repeatable, in layer order). Their address must end in /p2p/<peer id>.
     #[arg(long = "stage", value_name = "MULTIADDR")]
@@ -87,10 +92,56 @@ pub struct BenchArgs {
     repeat: u32,
 }
 
+/// One local stage of `--ranges`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalStage {
+    layers: Range<usize>,
+    /// Computed by candle on the CPU, even with a ggml device loaded.
+    on_cpu: bool,
+}
+
+fn parse_range(text: &str) -> Result<LocalStage, String> {
+    let (range, on_cpu) = match text.strip_suffix(":cpu") {
+        Some(range) => (range, true),
+        None => (text, false),
+    };
+    range
+        .split_once("..")
+        .and_then(|(from, to)| Some(from.parse().ok()?..to.parse().ok()?))
+        .filter(|layers: &Range<usize>| !layers.is_empty())
+        .map(|layers| LocalStage { layers, on_cpu })
+        .ok_or_else(|| format!("{text:?} is not FROM..TO or FROM..TO:cpu"))
+}
+
+/// The local stages of a run over `layers` layers: `--ranges`, or else `--stages` even
+/// ones, cut again at `cut` for `--cpu-moe`.
+fn local_stages(args: &BenchArgs, layers: usize, cut: usize) -> Result<Vec<LocalStage>> {
+    if args.ranges.is_empty() {
+        ensure!(args.stages >= 1, "--stages must be at least 1");
+        return Ok(split_layers(layers, args.stages)
+            .into_iter()
+            .flat_map(|whole| split_at_cpu_moe(whole, cut))
+            .map(|layers| LocalStage {
+                layers,
+                on_cpu: false,
+            })
+            .collect());
+    }
+    let end = args.ranges.iter().try_fold(0, |at, stage| {
+        (stage.layers.start == at).then_some(stage.layers.end)
+    });
+    ensure!(
+        end == Some(layers),
+        "--ranges must cover layers 0..{layers} in order, without gaps"
+    );
+    Ok(args.ranges.clone())
+}
+
 /// Whether the target runs whole in this process: one local stage, no remote stages, no
 /// latency injected, no experts in RAM. Only then can another engine take the model.
 fn whole_local(args: &BenchArgs) -> bool {
     args.stages == 1
+        && args.ranges.is_empty()
         && args.remote_stages.is_empty()
         && args.cpu_moe == 0
         && args.rtt_ms.iter().all(|&ms| ms == 0)
@@ -158,7 +209,7 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
     }
     // A model the ggml trunk cannot build stays on candle even if ggml is loaded.
     let backend = match iamule_model::ggml::get() {
-        Some(gpu) if config.fits_ggml_trunk() => format!("{} on {}", gpu.kind().name(), gpu.name()),
+        Some(gpu) if config.ggml_admits() => format!("{} on {}", gpu.kind().name(), gpu.name()),
         _ => format!("candle on {stage_device:?}"),
     };
 
@@ -283,49 +334,56 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
 
     let model = file_name(&model_path);
     let (chain, bootstrap, rtts) = if args.remote_stages.is_empty() {
-        ensure!(args.stages >= 1, "--stages must be at least 1");
         let mut chain = Vec::new();
         let mut addrs = Vec::new();
-        for whole in split_layers(config.trunk_len(), args.stages) {
-            for layers in split_at_cpu_moe(whole, cut) {
-                info!(?layers, "loading local stage");
-                let hop_layers = layers.start as u32..layers.end as u32;
-                let experts_in_ram = args.cpu_moe > 0 && layers.end <= cut;
-                let spec = StageSpec {
-                    layers: layers.clone(),
-                    embed: false,
-                    head: false,
-                    experts: if experts_in_ram {
-                        0..0
-                    } else {
-                        0..config.expert_count as u32
-                    },
-                };
-                let model = Stage::load(&mut GgufFile::open(&model_path)?, spec, &stage_device)?;
-                let mut held = Held::trunk(model);
-                if experts_in_ram {
-                    let pieces = config.expert_pieces(layers, 0..config.expert_count as u32);
-                    held.extra =
-                        ExpertBank::load(&mut GgufFile::open(&model_path)?, pieces, &Device::Cpu)?;
-                }
-                let (node, mut events) = iamule_net::spawn(loopback(vec![]))?;
-                let addr = listening_addr(&mut events).await?;
-                tokio::spawn(node::serve(
-                    held,
-                    node.clone(),
-                    file_name(&model_path),
-                    events,
-                    rtt.clone(),
-                    Arc::new(Mutex::new(PeerTable::new())),
-                    Arc::new(memory::Roomy),
-                ));
-                chain.push(Hop {
-                    detached: false,
-                    peer: node.peer_id(),
-                    layers: hop_layers,
-                });
-                addrs.push(addr.with(Protocol::P2p(node.peer_id())));
+        for LocalStage { layers, on_cpu } in local_stages(&args, config.trunk_len(), cut)? {
+            info!(?layers, on_cpu, "loading local stage");
+            let hop_layers = layers.start as u32..layers.end as u32;
+            let experts_in_ram = args.cpu_moe > 0 && layers.end <= cut;
+            let spec = StageSpec {
+                layers: layers.clone(),
+                embed: false,
+                head: false,
+                experts: if experts_in_ram {
+                    0..0
+                } else {
+                    0..config.expert_count as u32
+                },
+            };
+            let mut file = GgufFile::open(&model_path)?;
+            let model = if on_cpu {
+                Stage::load_in_ram(&mut file, spec, None)?
+            } else {
+                Stage::load(&mut file, spec, &stage_device)?
+            };
+            info!(
+                ggml = model.cache_is_whole(),
+                on_gpu = model.on_gpu(),
+                "stage loaded"
+            );
+            let mut held = Held::trunk(model);
+            if experts_in_ram {
+                let pieces = config.expert_pieces(layers, 0..config.expert_count as u32);
+                held.extra =
+                    ExpertBank::load(&mut GgufFile::open(&model_path)?, pieces, &Device::Cpu)?;
             }
+            let (node, mut events) = iamule_net::spawn(loopback(vec![]))?;
+            let addr = listening_addr(&mut events).await?;
+            tokio::spawn(node::serve(
+                held,
+                node.clone(),
+                file_name(&model_path),
+                events,
+                rtt.clone(),
+                Arc::new(Mutex::new(PeerTable::new())),
+                Arc::new(memory::Roomy),
+            ));
+            chain.push(Hop {
+                detached: false,
+                peer: node.peer_id(),
+                layers: hop_layers,
+            });
+            addrs.push(addr.with(Protocol::P2p(node.peer_id())));
         }
         let rtts = args.rtt_ms.iter().map(|&ms| Some(ms)).collect();
         (chain, addrs, rtts)
@@ -396,13 +454,16 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
         model,
         chain,
         asker: PeerId::random(),
+        conversation: None,
         session,
         finder: None,
         turn: Default::default(),
         mtp: None,
         audit: None,
+        audited: false,
         seen: Vec::new(),
         whole: Default::default(),
+        media: Default::default(),
     };
 
     info!("warming up");
@@ -434,7 +495,10 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
         println!("prompt: {prompt:?} ({} tokens)", ids.len());
         // Discarded run: pages the weights in and warms the caches for this prompt.
         rtt.store(0, Ordering::Relaxed);
+        target.timing = Timing::logging(true);
+        let started = std::time::Instant::now();
         let (reference, _) = generate(&mut target, ids, args.tokens, &eos).await?;
+        print_hop_times(&std::mem::take(&mut target.timing), started.elapsed());
         let text = tokenizer
             .decode(&reference, false)
             .map_err(|e| anyhow!("decoding: {e}"))?;
@@ -561,6 +625,39 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
     Ok(())
 }
 
+/// Where the time of the discarded run went: per hop, the mean of its calls
+/// but the first (the prompt), and what this machine did itself.
+fn print_hop_times(timing: &Timing, elapsed: Duration) {
+    let calls = timing.log.as_deref().unwrap_or_default();
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let mut hops: Vec<Range<u32>> = Vec::new();
+    for call in calls {
+        if !hops.contains(&call.layers) {
+            hops.push(call.layers.clone());
+        }
+    }
+    for layers in hops {
+        let of_hop: Vec<_> = calls
+            .iter()
+            .filter(|call| call.layers == layers)
+            .skip(1)
+            .collect();
+        let n = of_hop.len().max(1) as f64;
+        let trip: f64 = of_hop.iter().map(|call| ms(call.round_trip)).sum();
+        let node: f64 = of_hop.iter().filter_map(|c| c.computing.map(ms)).sum();
+        println!(
+            "  hop {}..{}: {:.1} ms per call, computing {:.1} ms, network {:.1} ms",
+            layers.start,
+            layers.end,
+            trip / n,
+            node / n,
+            (trip - node) / n
+        );
+    }
+    let (_, _, here) = timing.per_call_ms(elapsed);
+    println!("  here: {here:.1} ms per call");
+}
+
 /// Splits `n` layers into `parts` contiguous ranges of near-equal size.
 fn split_layers(n: usize, parts: usize) -> Vec<Range<usize>> {
     (0..parts)
@@ -610,6 +707,7 @@ pub(crate) fn loopback(bootstrap: Vec<Multiaddr>) -> NodeConfig {
         gateway: Gateway::Off,
         external: Vec::new(),
         remembered: Vec::new(),
+        lan_only: None,
         amino_budget: None,
         ledger: Ledger::default(),
         piece_ledger: Ledger::default(),
@@ -740,6 +838,19 @@ mod tests {
         ])));
         // The default table (0,20,50,100 ms) measures the network: candle.
         assert!(!whole_local(&args(&["--stages", "1"])));
+    }
+
+    #[test]
+    fn ranges_choose_each_local_stage_and_must_cover_the_model() {
+        let parsed = local_stages(&args(&["--ranges", "0..28,28..32:cpu"]), 32, 0).unwrap();
+        let want =
+            [(0..28, false), (28..32, true)].map(|(layers, on_cpu)| LocalStage { layers, on_cpu });
+        assert_eq!(parsed, want);
+        assert!(!whole_local(&args(&["--ranges", "0..32", "--rtt-ms", "0"])));
+        for bad in ["0..28", "0..28,29..32", "4..32"] {
+            assert!(local_stages(&args(&["--ranges", bad]), 32, 0).is_err());
+        }
+        assert!(parse_range("3..3").is_err() && parse_range("3").is_err());
     }
 
     #[test]

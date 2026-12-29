@@ -23,11 +23,15 @@ update-test = ["iamule-update/update-test"]
 anyhow = "1.0.104"
 iamule-control = { path = "../iamule-control" }
 iamule-update = { path = "../iamule-update" }
-serde = { version = "1.0.229", features = ["derive"] }
+fontdb = "0.23"
+krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
+pdf-extract = "0.12.1"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 slint = { version = "1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "accessibility", "compat-1-2", "system-tray"] }
 sys-locale = "0.3.2"
+ttf-parser = "0.25"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 ureq = "3.5.1"
 
@@ -39,5 +43,6 @@ slint-build = "1.17.1"
 winresource = "0.1.34"
 
 [dev-dependencies]
+flate2 = "1"
 i-slint-backend-testing = "1.17.1"
 tempfile = "3.27.0"

@@ -6,7 +6,7 @@ use std::io::Cursor;
 use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
 use candle_core::{DType, Device, Tensor};
 
-use crate::generate::HiddenDraft;
+use crate::generate::{HiddenDraft, yield_now};
 
 /// Layers of the tiny model.
 pub const TINY_LAYERS: u32 = 2;
@@ -1163,6 +1163,7 @@ pub fn tiny_qwen35_gguf() -> Vec<u8> {
         256,
         false,
         None,
+        None,
     )
 }
 
@@ -1177,6 +1178,7 @@ pub fn tiny_qwen35_gguf_merged() -> Vec<u8> {
         256,
         true,
         None,
+        None,
     )
 }
 
@@ -1190,6 +1192,7 @@ pub fn tiny_qwen35_gguf_without(tensor: &str) -> Vec<u8> {
         256,
         false,
         Some(tensor),
+        None,
     )
 }
 
@@ -1202,7 +1205,14 @@ pub fn tiny_qwen35_gguf_without(tensor: &str) -> Vec<u8> {
 /// heads per key head, convolution of 4), a dense feed-forward of 256 and a
 /// vocabulary of 32. Matrices are Q8_0; norms and the conv filters are F32.
 pub fn tiny_qwen35_dense_gguf() -> Vec<u8> {
-    tiny_qwen35_like("qwen35", 6, None, Some("swish"), 256, false, None)
+    tiny_qwen35_like("qwen35", 6, None, Some("swish"), 256, false, None, None)
+}
+
+/// [`tiny_qwen35_dense_gguf`] with the same weights, declaring M-RoPE sections of
+/// 6, 5 and 5 pairs (t, h, w) over its 32 rotary dimensions.
+pub fn tiny_qwen35_mrope_gguf() -> Vec<u8> {
+    let sections = Some([6, 5, 5, 0]);
+    tiny_qwen35_like("qwen35", 6, None, Some("swish"), 256, false, None, sections)
 }
 
 /// The bytes of a GGUF file holding a wide `qwen35moe` (Qwen3.5-122B-A10B shaped)
@@ -1220,6 +1230,7 @@ pub fn tiny_qwen35_wide_gguf() -> Vec<u8> {
         512,
         false,
         None,
+        None,
     )
 }
 
@@ -1228,7 +1239,7 @@ pub fn tiny_qwen35_wide_gguf() -> Vec<u8> {
 /// 512 experts of 32 (10 used) and a gated shared expert, so a router index can
 /// go past 255.
 pub fn tiny_qwen35_many_experts_gguf() -> Vec<u8> {
-    tiny_qwen35_like("qwen35moe", 8, Some((512, 10)), None, 32, false, None)
+    tiny_qwen35_like("qwen35moe", 8, Some((512, 10)), None, 32, false, None, None)
 }
 
 /// A `sensenova_loop` model (SenseNova-Loop-9B shaped) scaled down: the dense
@@ -1237,7 +1248,7 @@ pub fn tiny_qwen35_many_experts_gguf() -> Vec<u8> {
 /// twice (layers 1..5), and both have mHC of two streams; a full-attention
 /// layer every second one.
 pub fn tiny_sensenova_gguf() -> Vec<u8> {
-    tiny_qwen35_like("sensenova_loop", 6, None, None, 256, false, None)
+    tiny_qwen35_like("sensenova_loop", 6, None, None, 256, false, None, None)
 }
 
 /// The `sensenova_loop.*` keys the loop and the mHC add, in a model of `blocks`
@@ -1319,7 +1330,9 @@ pub fn sensenova_metadata() -> std::collections::HashMap<String, gguf_file::Valu
 /// when `moe` is `None`) of `ff` with a gated shared expert, `moe` being the
 /// experts and the used ones, and the gate of the full attention typed
 /// `gate_type` when given. `merged` fuses the linear block's projections as
-/// Qwen4 does; `omit` leaves out the tensors named `blk.N.{omit}.weight`.
+/// Qwen4 does; `omit` leaves out the tensors named `blk.N.{omit}.weight`;
+/// `sections` declares `rope.dimension_sections`.
+#[allow(clippy::too_many_arguments)] // one knob per shape the tests need
 fn tiny_qwen35_like(
     arch: &str,
     v_heads: usize,
@@ -1328,6 +1341,7 @@ fn tiny_qwen35_like(
     ff: usize,
     merged: bool,
     omit: Option<&str>,
+    sections: Option<[i32; 4]>,
 ) -> Vec<u8> {
     use GgmlDType::{F32, Q8_0};
     let h = TINY_HIDDEN;
@@ -1535,6 +1549,10 @@ fn tiny_qwen35_like(
     if looped {
         entries.extend(tiny_sensenova_entries(layers as usize, interval));
         entries.push(("nextn_predict_layers", Value::U32(1)));
+    }
+    if let Some(sections) = sections {
+        let sections = sections.map(Value::I32).to_vec();
+        entries.push(("rope.dimension_sections", Value::Array(sections)));
     }
     for (key, value) in entries {
         metadata.push((format!("{arch}.{key}"), value));
@@ -2755,8 +2773,9 @@ impl crate::GreedyLm for SumLm {
         let mut out = Vec::with_capacity(tokens.len());
         for &t in tokens {
             self.cache.push(t);
-            let sum: u32 = self.cache.iter().sum();
-            let right = (sum * 7 + self.cache.len() as u32) % 101;
+            // Ids of pictures use the high bit.
+            let sum = self.cache.iter().fold(0u32, |sum, &t| sum.wrapping_add(t));
+            let right = sum.wrapping_mul(7).wrapping_add(self.cache.len() as u32) % 101;
             out.push(if self.sloppy && right.is_multiple_of(5) {
                 0
             } else {
@@ -2879,21 +2898,6 @@ impl HiddenDraft for SumDraft {
         }
         Ok(proposed)
     }
-}
-
-/// Lets other tasks run once, without depending on a runtime.
-async fn yield_now() {
-    let mut yielded = false;
-    std::future::poll_fn(|cx| {
-        if yielded {
-            std::task::Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        }
-    })
-    .await
 }
 
 /// The process's GPU (a build with `cuda`, on a PC with one).

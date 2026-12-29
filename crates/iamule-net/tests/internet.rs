@@ -12,7 +12,7 @@ use common::{
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use iamule_net::{
     Activations, AminoState, GATEWAY_PROTOCOL, Gateway, HOLDINGS_PROTOCOL, Keypair, Multiaddr,
-    NetEvent, NodeConfig, NodeHandle, PeerId, Protocol, spawn,
+    NetEvent, NodeConfig, NodeHandle, PeerId, Protocol, StageRequest, spawn,
 };
 use libp2p::kad::store::RecordStore;
 use libp2p::request_response::{self, ProtocolSupport};
@@ -1172,7 +1172,9 @@ async fn gateway_and_hidden_node(l_listen: Vec<Multiaddr>) -> GatewaySetup {
         }
         l_others.push(addr);
     };
+    // It listens nowhere: only its own dial to L reaches anyone.
     let (r, r_events) = spawn(NodeConfig {
+        listen: Vec::new(),
         dht_server: false,
         holdings: Some(dense(0..4)),
         ..local_config(QUIC, vec![l_loopback.clone()])
@@ -1187,6 +1189,224 @@ async fn gateway_and_hidden_node(l_listen: Vec<Multiaddr>) -> GatewaySetup {
         r,
         serving,
     }
+}
+
+/// A client hears which node it sees through the gateway has no direct way
+/// from it, so it does not ask that one to answer a conversation; one it can
+/// dial, it connects to, and says nothing of.
+#[tokio::test]
+async fn a_client_hears_which_node_it_cannot_reach_itself() {
+    let GatewaySetup {
+        l,
+        l_loopback,
+        r: hidden,
+        serving,
+        ..
+    } = gateway_and_hidden_node(vec![QUIC.parse().unwrap()]).await;
+    let r_addr = free_quic_addr();
+    let (r, _r_events) = spawn(NodeConfig {
+        dht_server: false,
+        holdings: Some(dense(0..4)),
+        ..local_config(&r_addr.to_string(), vec![l_loopback.clone()])
+    })
+    .unwrap();
+    let (reachable, hidden_id) = (r.peer_id(), hidden.peer_id());
+    let (c, mut c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(QUIC, vec![l_loopback])
+    })
+    .unwrap();
+    let mut unreached = Vec::new();
+    let told = async {
+        while !unreached.contains(&hidden_id) {
+            let event = c_events.recv().await.expect("node stopped");
+            if let NetEvent::Link {
+                peer,
+                link: iamule_net::Link::RelayOnly { .. },
+            } = event
+            {
+                unreached.push(peer);
+            }
+        }
+    };
+    timeout(Duration::from_secs(20), told)
+        .await
+        .expect("C never heard it cannot reach the hidden node");
+    timeout(Duration::from_secs(10), async {
+        while c.connections(reachable).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("C did not connect to the node it can reach");
+    assert!(!unreached.contains(&reachable) && !unreached.contains(&l.peer_id()));
+    serving.abort();
+}
+
+/// A node the client connected to, that stops and starts again elsewhere, is
+/// dialed again: the first dial of it is not still on its way.
+#[tokio::test]
+async fn a_client_dials_again_a_node_that_started_again() {
+    let GatewaySetup {
+        l,
+        l_loopback,
+        r: _hidden,
+        serving,
+        ..
+    } = gateway_and_hidden_node(vec![QUIC.parse().unwrap()]).await;
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let start = || {
+        spawn(NodeConfig {
+            dht_server: false,
+            keypair: Some(key.clone()),
+            holdings: Some(dense(0..4)),
+            ..local_config(&free_quic_addr().to_string(), vec![l_loopback.clone()])
+        })
+        .unwrap()
+    };
+    let (c, _c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(QUIC, vec![l_loopback.clone()])
+    })
+    .unwrap();
+    let id = key.public().to_peer_id();
+    let until = |connected: bool| {
+        let (c, l) = (c.clone(), l.clone());
+        async move {
+            // Less than a round of redials, which reaches it by other ways.
+            timeout(Duration::from_secs(15), async {
+                while c.connections(id).await.is_empty() == connected
+                    || l.connections(id).await.is_empty() == connected
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("connected: {connected}, never"));
+        }
+    };
+    let first = start();
+    until(true).await;
+    drop(first);
+    until(false).await;
+    // The gateway is asked every 2 s: the client hears that it left.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let _again = start();
+    until(true).await;
+    serving.abort();
+}
+
+/// The app's client knows the node on its PC only by its address, without its
+/// name. When that node starts again (at a change of model) and finds the client
+/// over the network first, the client dials it on loopback all the same.
+#[tokio::test]
+async fn a_client_goes_back_to_the_node_on_its_pc_known_only_by_its_address() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: this PC has no address other than loopback");
+        return;
+    };
+    let here = free_quic_addr();
+    let port = {
+        let socket = std::net::TcpListener::bind((ip, 0)).unwrap();
+        socket.local_addr().unwrap().port()
+    };
+    let lan: Multiaddr = format!("/ip4/{ip}/tcp/{port}").parse().unwrap();
+    let key = Keypair::generate_ed25519();
+    let id = key.public().to_peer_id();
+    let start = || {
+        spawn(NodeConfig {
+            gateway: Gateway::Serve,
+            listen: vec![here.clone(), lan.clone()],
+            keypair: Some(key.clone()),
+            dht_server: false,
+            ..local_config(QUIC, vec![])
+        })
+    };
+    let first = start().unwrap();
+    let (c, _c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(QUIC, vec![here.clone()])
+    })
+    .unwrap();
+    let until = async |connections: usize| {
+        // Less than a round of redials: this node is not left for the next one.
+        timeout(Duration::from_secs(20), async {
+            while c.connections(id).await.len() != connections {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never {connections} connections"));
+    };
+    until(1).await;
+    drop(first);
+    until(0).await;
+    // The ports are free only once the first one is gone altogether.
+    let _again = timeout(Duration::from_secs(10), async {
+        loop {
+            match start() {
+                Ok(node) => break node,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("the ports were never free");
+    c.dial(lan.clone().with(Protocol::P2p(id)));
+    until(2).await;
+}
+
+/// What a client asks of a node through the gateway carries the gateway's
+/// name, not the client's.
+#[tokio::test]
+async fn the_gateway_does_not_pass_on_who_asked() {
+    let (l, mut l_events) = spawn(NodeConfig {
+        gateway: Gateway::Serve,
+        ..local_config(QUIC, vec![])
+    })
+    .unwrap();
+    let l_loopback = listening(&mut l_events)
+        .await
+        .with(Protocol::P2p(l.peer_id()));
+    let (r, mut r_events) = spawn(NodeConfig {
+        dht_server: false,
+        holdings: Some(dense(0..4)),
+        ..local_config(QUIC, vec![l_loopback.clone()])
+    })
+    .unwrap();
+    let r_id = r.peer_id();
+    let (c, mut c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(QUIC, vec![l_loopback])
+    })
+    .unwrap();
+    wait_for(
+        &mut c_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == r_id),
+    )
+    .await;
+    let asked = tokio::spawn(async move {
+        loop {
+            let event = r_events.recv().await.expect("node stopped");
+            if let NetEvent::StageRequest { request, reply, .. } = event {
+                let _ = reply.send(Ok(request.hidden.clone()));
+                return request.asker;
+            }
+        }
+    });
+    let mine = StageRequest {
+        asker: c.peer_id(),
+        ..request(0)
+    };
+    timeout(Duration::from_secs(10), c.forward(r_id, mine))
+        .await
+        .expect("the stage did not answer")
+        .unwrap();
+    assert_eq!(asked.await.unwrap(), l.peer_id());
 }
 
 #[tokio::test]
@@ -1395,6 +1615,89 @@ fn lan_ip() -> Option<std::net::Ipv4Addr> {
     }
 }
 
+/// A client on this PC whose only direct connection to its node goes over the
+/// network (the node found it first, after restarting) dials it on loopback
+/// too: the node knows its owner only that way.
+#[tokio::test]
+async fn a_client_dials_the_node_on_its_pc_on_loopback_beside_another_connection() {
+    loopback_beside_other_connections(1).await;
+}
+
+/// The same on a PC with several networks: the connections over them are as many
+/// as one peer may have.
+#[tokio::test]
+async fn a_client_dials_the_node_on_its_pc_on_loopback_beside_all_it_may_have() {
+    loopback_beside_other_connections(3).await;
+}
+
+async fn loopback_beside_other_connections(others: usize) {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: this PC has no address other than loopback");
+        return;
+    };
+    // TCP, and nothing listening yet: the first dial is refused at once.
+    let free = |ip: std::net::IpAddr| {
+        let socket = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let addr: Multiaddr = format!("/ip4/{ip}/tcp/{port}").parse().unwrap();
+        (addr, socket)
+    };
+    let (here, _) = free([127, 0, 0, 1].into());
+    // The sockets are held until all are bound, or a port could come twice.
+    let (lan, sockets): (Vec<_>, Vec<_>) = (0..others).map(|_| free(ip.into())).unzip();
+    drop(sockets);
+    let keypair = Keypair::generate_ed25519();
+    let l_id = keypair.public().to_peer_id();
+    let (c, mut c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(
+            "/ip4/127.0.0.1/tcp/0",
+            vec![here.clone().with(Protocol::P2p(l_id))],
+        )
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (l, _l_events) = spawn(NodeConfig {
+        gateway: Gateway::Serve,
+        listen: std::iter::once(&here).chain(&lan).cloned().collect(),
+        keypair: Some(keypair),
+        ..local_config(QUIC, vec![])
+    })
+    .unwrap();
+    let (r, _r_events) = spawn(NodeConfig {
+        dht_server: false,
+        holdings: Some(dense(0..4)),
+        ..local_config(QUIC, vec![])
+    })
+    .unwrap();
+    let r_id = r.peer_id();
+    for (n, lan) in lan.into_iter().enumerate() {
+        c.dial(lan.with(Protocol::P2p(l_id)));
+        timeout(Duration::from_secs(10), async {
+            while c.connections(l_id).await.len() <= n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("C did not connect over the network");
+    }
+    assert_eq!(c.connections(l_id).await.len(), others);
+    r.dial(here.with(Protocol::P2p(l.peer_id())));
+    // The next redial, half a minute after the first, dials loopback.
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let event = c_events.recv().await.expect("node stopped");
+            if matches!(event, NetEvent::PeerInfo { peer, .. } if peer == r_id) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("C never used the node on its PC as its gateway");
+    assert_eq!(c.connections(l_id).await.len(), others + 1);
+}
+
 /// Gateway messages as raw bytes, frame included: whatever any node may send.
 #[derive(Clone, Default)]
 struct RawGateway;
@@ -1461,7 +1764,7 @@ fn raw_stage(peer: PeerId) -> Vec<u8> {
     let mut body = vec![1];
     body.extend_from_slice(&(id.len() as u16).to_le_bytes());
     body.extend_from_slice(&id);
-    // The asking PC travels in the stage request itself (`/iamule/stage/0.4.0`),
+    // The asking PC travels in the stage request itself (`/iamule/stage/0.5.0`),
     // after the gateway's destination peer.
     body.extend_from_slice(&(id.len() as u16).to_le_bytes());
     body.extend_from_slice(&id);
@@ -1476,6 +1779,8 @@ fn raw_stage(peer: PeerId) -> Vec<u8> {
     body.extend_from_slice(&1u32.to_le_bytes()); // 1 x 1
     body.extend_from_slice(&1u32.to_le_bytes());
     body.extend_from_slice(&1.0f32.to_le_bytes());
+    body.push(0); // positions: a run from 0
+    body.extend_from_slice(&0u32.to_le_bytes());
     framed(body)
 }
 

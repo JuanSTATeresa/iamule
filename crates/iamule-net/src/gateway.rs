@@ -21,7 +21,7 @@
 //!               | 0u8 (no rtt) or 1u8 | rtt_micros u64
 //! ```
 //!
-//! The stage request and response are those of `/iamule/stage/0.4.0`.
+//! The stage request and response are those of `/iamule/stage/0.5.0`.
 
 use std::io;
 use std::time::Duration;
@@ -32,8 +32,8 @@ use libp2p::{Multiaddr, PeerId, StreamProtocol};
 
 use crate::Holdings;
 use crate::protocol::{
-    MAX_MESSAGE_BYTES, Reader, StageRequest, StageResponse, invalid, put_stage_request,
-    put_stage_response, read_frame, write_frame,
+    MAX_MESSAGE_BYTES, Reader, Share, StageRequest, StageResponse, invalid, put_stage_request,
+    put_stage_response, read_answer_frame, read_request_frame, whole, write_frame,
 };
 
 pub const GATEWAY_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/gateway/0.1.0");
@@ -69,7 +69,7 @@ pub struct GatewayPeer {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct GatewayCodec;
+pub(crate) struct GatewayCodec(Share);
 
 impl request_response::Codec for GatewayCodec {
     type Protocol = StreamProtocol;
@@ -84,7 +84,7 @@ impl request_response::Codec for GatewayCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_request_frame(&self.0, io, MAX_MESSAGE_BYTES).await?;
         let mut r = Reader(&buf);
         let request = match r.u8()? {
             0 => GatewayRequest::Peers,
@@ -106,7 +106,7 @@ impl request_response::Codec for GatewayCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_answer_frame(io, MAX_MESSAGE_BYTES).await?;
         let mut r = Reader(&buf);
         let response = match r.u8()? {
             0 => {
@@ -171,20 +171,6 @@ impl request_response::Codec for GatewayCodec {
             }
         }
         write_frame(io, &buf).await
-    }
-}
-
-/// A message is read to its last byte: anything left over means it was not
-/// what the reader took it for. A stage response cut short included, which
-/// alone would pass for one of an older node.
-fn whole(r: &Reader) -> io::Result<()> {
-    if r.0.is_empty() {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "{} bytes left over in a gateway message",
-            r.0.len()
-        )))
     }
 }
 
@@ -280,7 +266,7 @@ fn read_gateway_peer(r: &mut Reader) -> io::Result<GatewayPeer> {
 mod tests {
     use super::*;
     use crate::Tramo;
-    use crate::protocol::{Activations, CACHE_LOST};
+    use crate::protocol::{Activations, CACHE_LOST, StagePositions};
     use libp2p::PeerId;
     use libp2p::request_response::Codec;
 
@@ -299,6 +285,7 @@ mod tests {
                 data: vec![0.5, -1.0],
                 compute_micros: 0,
             },
+            positions: StagePositions::Run(3),
         }
     }
 
@@ -353,7 +340,7 @@ mod tests {
 
     async fn written_request(req: GatewayRequest) -> Vec<u8> {
         let mut wire = futures::io::Cursor::new(Vec::new());
-        GatewayCodec
+        GatewayCodec::default()
             .write_request(&GATEWAY_PROTOCOL, &mut wire, req)
             .await
             .unwrap();
@@ -362,7 +349,7 @@ mod tests {
 
     async fn written_response(res: GatewayResponse) -> Vec<u8> {
         let mut wire = futures::io::Cursor::new(Vec::new());
-        GatewayCodec
+        GatewayCodec::default()
             .write_response(&GATEWAY_PROTOCOL, &mut wire, res)
             .await
             .unwrap();
@@ -383,12 +370,12 @@ mod tests {
     async fn requests_and_responses_roundtrip() {
         for req in requests() {
             let written = written_request(req.clone()).await;
-            let back = GatewayCodec
+            let back = GatewayCodec::default()
                 .read_request(&GATEWAY_PROTOCOL, &mut futures::io::Cursor::new(&written))
                 .await
                 .unwrap();
             assert_eq!(back, req);
-            let err = GatewayCodec
+            let err = GatewayCodec::default()
                 .read_request(&GATEWAY_PROTOCOL, &mut truncated(&written).await)
                 .await
                 .unwrap_err();
@@ -396,12 +383,12 @@ mod tests {
         }
         for res in responses() {
             let written = written_response(res.clone()).await;
-            let back = GatewayCodec
+            let back = GatewayCodec::default()
                 .read_response(&GATEWAY_PROTOCOL, &mut futures::io::Cursor::new(&written))
                 .await
                 .unwrap();
             assert_eq!(back, res);
-            let err = GatewayCodec
+            let err = GatewayCodec::default()
                 .read_response(&GATEWAY_PROTOCOL, &mut truncated(&written).await)
                 .await
                 .unwrap_err();
@@ -421,12 +408,14 @@ mod tests {
                 rtt: None,
             }]);
             let mut wire = futures::io::Cursor::new(Vec::new());
-            GatewayCodec
+            GatewayCodec::default()
                 .write_response(&protocol, &mut wire, sent)
                 .await
                 .unwrap();
             wire.set_position(0);
-            let back = GatewayCodec.read_response(&protocol, &mut wire).await;
+            let back = GatewayCodec::default()
+                .read_response(&protocol, &mut wire)
+                .await;
             let GatewayResponse::Peers(peers) = back.unwrap() else {
                 panic!("not peers");
             };
@@ -436,7 +425,7 @@ mod tests {
         let written = written_request(requests().pop().unwrap()).await;
         let cut = &written[..written.len() - 1];
         assert!(
-            GatewayCodec
+            GatewayCodec::default()
                 .read_request(&GATEWAY_PROTOCOL, &mut futures::io::Cursor::new(cut))
                 .await
                 .is_err()

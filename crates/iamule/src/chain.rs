@@ -17,6 +17,7 @@ use crate::manifest::Manifest;
 use crate::models::ModelId;
 use crate::node::lock;
 use crate::peers::{PeerEntry, PeerTable, show_runs};
+use crate::preference::Tier;
 
 /// How long a client waits for the network to cover the model before failing,
 /// unless what the nodes announce of it keeps changing.
@@ -48,7 +49,7 @@ pub enum LeftOut {
 /// Nodes that failed as coordinators and are left out of questions and chains
 /// for a while. The asker and the reserve that answers when no node can share
 /// it: a node that just fell must not be picked to run the layers either.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Cooling(Arc<Mutex<HashMap<PeerId, Instant>>>);
 
 impl Cooling {
@@ -69,6 +70,14 @@ impl Cooling {
     /// Whether `peer` is still left out.
     pub fn contains(&self, peer: &PeerId) -> bool {
         lock(&self.0).get(peer).is_some_and(Self::cold)
+    }
+
+    /// The nodes still left out, the last one cooled first.
+    fn latest_first(&self) -> Vec<PeerId> {
+        let left_out = lock(&self.0);
+        let mut cold: Vec<_> = (left_out.iter().filter(|(_, at)| Self::cold(at))).collect();
+        cold.sort_by_key(|(_, at)| std::cmp::Reverse(**at));
+        cold.into_iter().map(|(peer, _)| *peer).collect()
     }
 
     /// The nodes left out of a chain, as [`ChainFinder::wait_without`] takes them.
@@ -737,6 +746,13 @@ impl ChainFinder {
         self.find(&HashSet::new()).is_ok()
     }
 
+    /// Whether the chain it would take now runs no layer from disk.
+    pub(crate) fn covered_in_memory(&self) -> bool {
+        self.find(&HashSet::new()).is_ok_and(|chain| {
+            disk_layers(&chain, lock(&self.peers).chain_peers(), &self.model) == 0
+        })
+    }
+
     /// What to tell the user when `chain` runs layers from disk: answers will be
     /// slow. `None` when it runs every layer in memory.
     pub fn slow_notice(&self, chain: &Chain) -> Option<String> {
@@ -792,6 +808,20 @@ impl ChainFinder {
         lock(&self.peers).chain_peers().any(|(_, entry)| {
             matches!(&entry.holdings, Some(Some(h)) if h.model == self.model && fills(h))
         })
+    }
+
+    /// `full`, and of the nodes of `cooling` as many as the model can do without,
+    /// the last cooled first: leaving one out is a preference, and a node that
+    /// alone holds a layer is still used.
+    pub fn sparing(&self, full: &HashSet<LeftOut>, cooling: &Cooling) -> HashSet<LeftOut> {
+        let mut without = full.clone();
+        for peer in cooling.latest_first() {
+            let left_out = LeftOut::Node(peer);
+            if without.insert(left_out) && self.find(&without).is_err() {
+                without.remove(&left_out);
+            }
+        }
+        without
     }
 
     /// As [`ChainFinder::wait`], for a chain through none of the nodes `without`
@@ -904,7 +934,10 @@ impl ChainFinder {
     /// Among the last two groups, the nodes with the RAM a coordinator needs
     /// go before the rest, and the host first of them: it is the one that left
     /// the room for it. Ties go to the nearest.
-    pub fn coordinators(&self) -> Vec<PeerId> {
+    ///
+    /// Each comes with its [`Tier`]: where it stands whatever it says of its
+    /// speed.
+    pub(crate) fn coordinators_by_tier(&self) -> Vec<(PeerId, Tier)> {
         let (holders, host) = {
             let table = lock(&self.peers);
             let holders: Vec<Holder> = (table.chain_peers())
@@ -947,7 +980,16 @@ impl ChainFinder {
             })
             .collect();
         ranked.sort();
-        ranked.into_iter().map(|(.., peer)| peer).collect()
+        (ranked.into_iter())
+            .map(|((group, unable, not_host, ..), _, peer)| (peer, (group, unable, not_host)))
+            .collect()
+    }
+
+    /// [`ChainFinder::coordinators_by_tier`], without the tiers.
+    #[cfg(test)]
+    pub fn coordinators(&self) -> Vec<PeerId> {
+        let ranked = self.coordinators_by_tier();
+        ranked.into_iter().map(|(peer, _)| peer).collect()
     }
 
     /// Whether `holdings` has a trunk of every layer of the model, with every expert.
@@ -1399,6 +1441,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_model_that_needs_disk_is_not_covered_in_memory() {
+        let whole = peers(vec![entry("m.gguf", 0..4, 1)]);
+        assert!(finder_of(&whole, 4).covered_in_memory());
+        let partly = peers(vec![on_disk(entry("m.gguf", 0..2, 1), 2..4, 1000)]);
+        let finder = finder_of(&partly, 4);
+        assert!(finder.covered() && !finder.covered_in_memory());
+    }
+
     fn finder_of(peers: &[(PeerId, PeerEntry)], layers: u32) -> ChainFinder {
         let mut table = PeerTable::new();
         for (peer, entry) in peers {
@@ -1723,6 +1774,30 @@ mod tests {
         };
         assert_eq!(chain(1_900_000), vec![(0, 0..10), (1, 10..20)]);
         assert_eq!(chain(2_100_000), vec![(0, 0..20)]);
+    }
+
+    /// Nodes that failed are left out only as far as the model can do without
+    /// them, the last to fail first.
+    #[tokio::test(start_paused = true)]
+    async fn cooled_nodes_are_spared_while_others_cover_the_model() {
+        let [a, b, c] = [(); 3].map(|_| PeerId::random());
+        let nodes = |finder: &ChainFinder, cooling: &Cooling| {
+            let chain = finder.find(&finder.sparing(&HashSet::new(), cooling));
+            (chain.unwrap().into_iter())
+                .map(|(peer, _)| peer)
+                .collect::<Vec<_>>()
+        };
+        let cooling = Cooling::default();
+        cooling.cool(a);
+        let two = ChainFinder::over(36, &[(a, 0..36, 1), (b, 0..36, 9)]);
+        assert_eq!(nodes(&two, &cooling), [b]);
+        let alone = ChainFinder::over(36, &[(a, 0..36, 1)]);
+        assert_eq!(nodes(&alone, &cooling), [a]);
+        // B fails after A: B is left out, and A, the only one below, stays.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cooling.cool(b);
+        let split = ChainFinder::over(36, &[(a, 0..18, 1), (b, 18..36, 1), (c, 18..36, 9)]);
+        assert_eq!(nodes(&split, &cooling), [a, c]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
-use iamule_net::{Activations, Ledger, PeerId, StageRequest};
+use iamule_net::{Activations, Ledger, PeerId, StageFailed, StageRequest};
 use tracing::warn;
 
 use crate::chain::{Cooling, LeftOut, UNKNOWN_RTT};
@@ -17,6 +17,10 @@ const RELATIVE_GAP: f32 = 0.12;
 
 /// How much slower than the hop a verifier may be.
 const VERIFIER_SLACK: Duration = Duration::from_millis(20);
+
+/// How long, in all a conversation, the calls wait for the verifier once the hop
+/// answered. Not measured in the hop's time: the hop decides that.
+const VERIFIER_PATIENCE: Duration = Duration::from_secs(30);
 
 /// The sample check of one hop of a conversation: each call to it is also
 /// sent to a verifier, in a session of its own, and the answers compared.
@@ -33,6 +37,8 @@ pub struct Audit {
     on: bool,
     /// Whether a mismatch was already reported and the hop cooled.
     caught: bool,
+    /// What is left of [`VERIFIER_PATIENCE`].
+    patience: Duration,
 }
 
 impl Audit {
@@ -59,6 +65,7 @@ impl Audit {
             ledger,
             on: true,
             caught: false,
+            patience: VERIFIER_PATIENCE,
         })
     }
 
@@ -71,16 +78,28 @@ impl Audit {
         self.on
     }
 
+    /// The verifier, and the session it computes in.
+    pub fn verifier(&self) -> (PeerId, u64) {
+        (self.verifier, self.session)
+    }
+
     /// Makes the audited hop's `request` through `send`, and the same one to
     /// the verifier. If the answers differ, the hop is cooled, the
     /// verifier's answer is used and, once, both lose credit alike
-    /// ([`Ledger::forfeit`]). A verifier that fails or answers nonsense
-    /// turns the audit off, without blame.
-    pub async fn check<F, Fut>(&mut self, request: StageRequest, mut send: F) -> Result<Activations>
+    /// ([`Ledger::forfeit`]). A verifier that fails, takes too long or answers
+    /// nonsense turns the audit off, without blame; a hop caught before fails
+    /// then. `width` is that of the rows the hop answers.
+    pub async fn check<F, Fut>(
+        &mut self,
+        request: StageRequest,
+        width: usize,
+        mut send: F,
+    ) -> Result<Activations>
     where
         F: FnMut(PeerId, StageRequest) -> Fut,
         Fut: std::future::Future<Output = Result<Activations>>,
     {
+        let rows = request.hidden.rows;
         let mut verifier_req = request.clone();
         verifier_req.session = self.session;
         // The verifier holds these layers as its trunk, whatever the hop's visit.
@@ -90,22 +109,28 @@ impl Audit {
         // A failed hop is told at once, without waiting for the verifier.
         let (answer, verified) = tokio::select! {
             biased;
-            main_done = &mut main => (main_done?, other.await),
-            other_done = &mut other => (main.await?, other_done),
+            main_done = &mut main => {
+                let answer = main_done?;
+                let since = tokio::time::Instant::now();
+                let verified = tokio::time::timeout(self.patience, other).await;
+                self.patience = self.patience.saturating_sub(since.elapsed());
+                (answer, verified.ok())
+            }
+            other_done = &mut other => (main.await?, Some(other_done)),
         };
         let (hop, verifier) = (self.hop, self.verifier);
         let verified = match verified {
-            Ok(a) => a,
-            Err(e) => {
-                warn!(%hop, %verifier, "audit disabled for this conversation: verifier failed: {e:#}");
-                self.on = false;
-                return Ok(answer);
-            }
+            Some(Ok(a)) => a,
+            Some(Err(e)) => return self.unchecked(answer, &format!("verifier failed: {e:#}")),
+            None => return self.unchecked(answer, "the verifier is too slow"),
         };
+        // Only what has the shape sent for can accuse the hop.
         if let Err(reason) = malformed(&verified) {
-            warn!(%hop, %verifier, "audit disabled for this conversation: verifier answer malformed: {reason}");
-            self.on = false;
-            return Ok(answer);
+            return self.unchecked(answer, &format!("verifier answer malformed: {reason}"));
+        }
+        if verified.rows != rows || verified.cols as usize != width {
+            let shape = format!("verifier answered {}x{}", verified.rows, verified.cols);
+            return self.unchecked(answer, &shape);
         }
         match compare(&answer, &verified) {
             Ok(()) => Ok(answer),
@@ -119,6 +144,19 @@ impl Audit {
                 Ok(verified)
             }
         }
+    }
+
+    /// The audit is over without a verdict on this call: the hop's answer
+    /// stands, unless it was caught lying before.
+    fn unchecked(&mut self, answer: Activations, why: &str) -> Result<Activations> {
+        let (hop, verifier) = (self.hop, self.verifier);
+        warn!(%hop, %verifier, "audit disabled for this conversation: {why}");
+        self.on = false;
+        if self.caught {
+            let said = "the audit caught it and can no longer check it".into();
+            return Err(StageFailed { peer: hop, said }.into());
+        }
+        Ok(answer)
     }
 }
 
@@ -238,7 +276,7 @@ mod tests {
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
 
-    use iamule_net::{Holdings, NetEvent, Tramo};
+    use iamule_net::{Holdings, NetEvent, StagePositions, Tramo};
 
     fn act(data: &[f32]) -> Activations {
         Activations {
@@ -259,6 +297,7 @@ mod tests {
             offset: 0,
             until: 8,
             hidden: act(&[1.0, 2.0, 3.0, 4.0]),
+            positions: StagePositions::Run(0),
         }
     }
 
@@ -305,6 +344,7 @@ mod tests {
             ledger: Ledger::default(),
             on: true,
             caught: false,
+            patience: VERIFIER_PATIENCE,
         }
     }
 
@@ -317,7 +357,7 @@ mod tests {
     ) -> Activations {
         let (hop, ok) = (audit.hop, hop_says);
         audit
-            .check(req(), move |peer, _| {
+            .check(req(), 4, move |peer, _| {
                 let says = if peer == hop {
                     ok.clone()
                 } else {
@@ -415,7 +455,7 @@ mod tests {
         let calls2 = calls.clone();
         let answer = act(&[1.0, 2.0, 3.0, 4.0]);
         let got = audit
-            .check(req(), move |peer, r| {
+            .check(req(), 4, move |peer, r| {
                 let calls = calls2.clone();
                 let a = answer.clone();
                 async move {
@@ -608,12 +648,84 @@ mod tests {
         }
     }
 
+    /// An answer of another shape than what was sent is nonsense of the verifier,
+    /// however consistent with itself: nobody is blamed for it.
+    #[tokio::test]
+    async fn a_verifier_answer_of_the_wrong_shape_blames_nobody() {
+        let square = Activations {
+            rows: 2,
+            cols: 2,
+            data: vec![1.0; 4],
+            compute_micros: 0,
+        };
+        for bad in [Activations::default(), square] {
+            let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+            let ledger = credited([hop_id, verifier]);
+            let cooling = Cooling::default();
+            let mut audit = audit(hop_id, verifier, cooling.clone());
+            audit.ledger = ledger.clone();
+            let got = check_with(&mut audit, Ok(act(&[1.0, 2.0, 3.0, 4.0])), Ok(bad)).await;
+            assert_eq!(got.data, vec![1.0, 2.0, 3.0, 4.0]);
+            assert!(!cooling.contains(&hop_id));
+            assert!(!audit.is_on());
+        }
+    }
+
+    /// Once a hop was caught, losing the verifier does not give it the answer back.
+    #[tokio::test]
+    async fn a_caught_hop_is_not_believed_when_the_verifier_fails() {
+        let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+        let mut audit = audit(hop_id, verifier, Cooling::default());
+        let lie = act(&[1.0, 2.0, 3.0, 9.0]);
+        check_with(&mut audit, Ok(lie.clone()), Ok(act(&[1.0, 2.0, 3.0, 4.0]))).await;
+        let after = audit
+            .check(req(), 4, |peer, _| {
+                let answer = if peer == hop_id {
+                    Ok(lie.clone())
+                } else {
+                    Err(anyhow::anyhow!("connection closed"))
+                };
+                async move { answer }
+            })
+            .await;
+        assert!(after.is_err(), "{after:?}");
+    }
+
+    /// The verifier may hold the calls up only so long in a conversation.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_verifier_is_waited_for_only_so_long() {
+        let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+        let cooling = Cooling::default();
+        let mut audit = audit(hop_id, verifier, cooling.clone());
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        while audit.is_on() && calls < 100 {
+            let got = audit
+                .check(req(), 4, |peer, _| async move {
+                    if peer == verifier {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Ok(act(&[1.0, 2.0, 3.0, 4.0]))
+                })
+                .await
+                .unwrap();
+            assert_eq!(got.data, vec![1.0, 2.0, 3.0, 4.0]);
+            calls += 1;
+        }
+        assert!(!audit.is_on());
+        assert!(
+            start.elapsed() <= Duration::from_secs(31),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!cooling.contains(&hop_id));
+    }
     #[tokio::test]
     async fn a_failed_hop_fails_without_waiting_for_the_verifier() {
         let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
         let mut audit = audit(hop_id, verifier, Cooling::default());
         let failed = audit
-            .check(req(), move |peer, _| async move {
+            .check(req(), 4, move |peer, _| async move {
                 if peer == hop_id {
                     Err(anyhow::anyhow!("connection closed"))
                 } else {

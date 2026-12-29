@@ -38,6 +38,8 @@
 //! than the `a` ones. It goes only over [`HOLDINGS_WOULD_PROTOCOL`]: a 0.12.x node
 //! takes a part it does not know for garbage and drops the whole announcement.
 //!
+//! A `v1` says the node reads images, for the model it serves.
+//!
 //! A capital letter marks a tramo the node is still downloading or loading. It
 //! serves none of it yet; saying so lets nodes that choose at the same time
 //! pick different pieces.
@@ -60,6 +62,11 @@ const SEQ_BYTES: usize = 8;
 /// Disk tramos a node runs at most: one right before its trunk, one right after, and
 /// one detached from it.
 pub const MAX_DISK_TRAMOS: usize = 3;
+/// Served and taken tramos a node announces at most: a reader expands each one into
+/// its layers and experts.
+const MAX_TRAMOS: usize = 256;
+/// Bytes a model name heard from a node has at most.
+const MAX_NAME_BYTES: usize = 200;
 /// The unit of [`Holdings::offer`]: 100 MB of piece bytes (what the pieces take on
 /// disk, whatever factor they take once loaded in RAM or on a GPU).
 pub const OFFER_UNIT: u64 = 100 << 20;
@@ -114,6 +121,8 @@ pub struct Holdings {
     /// Rungs it would serve once its owner said yes, if more than `accepts`; 0 = no
     /// more, or it does not say (a 0.12.x node).
     pub would: u8,
+    /// Whether it reads images, for the model it serves (`v1`).
+    pub vision: bool,
 }
 
 impl Holdings {
@@ -134,6 +143,7 @@ impl Holdings {
             ram: self.ram,
             accepts: self.accepts,
             would: self.would,
+            vision: self.vision,
         }
     }
 
@@ -165,8 +175,18 @@ impl Holdings {
     pub(crate) fn text(&self, would: bool) -> String {
         let served = self.tramos.iter().map(|t| (t, false));
         let taking = self.taking.iter().map(|t| (t, true));
-        let mut tramos: Vec<String> = served
-            .chain(taking)
+        let mut fit: Vec<(&Tramo, bool)> = served.chain(taking).collect();
+        // Over the limit the last helper tramos are left out, never a trunk:
+        // a node that says less is still heard.
+        let mut over = fit.len().saturating_sub(MAX_TRAMOS);
+        for i in (0..fit.len()).rev() {
+            if over > 0 && !fit[i].0.trunk {
+                fit.remove(i);
+                over -= 1;
+            }
+        }
+        let mut tramos: Vec<String> = fit
+            .into_iter()
             .map(|(t, taking)| {
                 let kind = if t.trunk { 't' } else { 'h' };
                 format!(
@@ -207,6 +227,9 @@ impl Holdings {
         if would && self.would > 0 {
             tramos.push(format!("w{}", self.would));
         }
+        if self.vision {
+            tramos.push("v1".into());
+        }
         format!("{}:{}", self.model, tramos.join(";"))
     }
 
@@ -214,6 +237,11 @@ impl Holdings {
     pub fn decode(s: &str) -> Option<Self> {
         // The model name may hold ':'; the tramos never do.
         let (model, tramos) = s.rsplit_once(':')?;
+        // The name is shown as the peer wrote it; no real one is this long or has these.
+        let reorders = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if model.len() > MAX_NAME_BYTES || model.contains(|c: char| c.is_control() || reorders(c)) {
+            return None;
+        }
         let mut holdings = Self {
             model: model.to_string(),
             tramos: Vec::new(),
@@ -226,6 +254,7 @@ impl Holdings {
             ram: 0,
             accepts: 0,
             would: 0,
+            vision: false,
         };
         if !tramos.is_empty() {
             for part in tramos.split(';') {
@@ -253,6 +282,13 @@ impl Holdings {
                     holdings.would = mask.parse().ok().filter(|m| *m > 0)?;
                     continue;
                 }
+                if let Some(version) = part.strip_prefix('v') {
+                    if version != "1" {
+                        return None;
+                    }
+                    holdings.vision = true;
+                    continue;
+                }
                 if let Some(layers) = part.strip_prefix('d') {
                     holdings.disk.push(decode_disk(layers)?);
                     continue;
@@ -276,8 +312,12 @@ impl Holdings {
                 && holdings.taking.is_empty()
                 && holdings.disk.is_empty()
                 && holdings.disk_taking.is_empty());
-        (unnamed_fits && disk_tramos_fit(&holdings.disk) && disk_tramos_fit(&holdings.disk_taking))
-            .then_some(holdings)
+        let tramos_fit = holdings.tramos.len() + holdings.taking.len() <= MAX_TRAMOS;
+        (unnamed_fits
+            && tramos_fit
+            && disk_tramos_fit(&holdings.disk)
+            && disk_tramos_fit(&holdings.disk_taking))
+        .then_some(holdings)
     }
 }
 
@@ -436,6 +476,25 @@ mod tests {
             layers,
             trunk,
             experts,
+        }
+    }
+
+    #[test]
+    fn a_node_says_it_reads_images() {
+        let mut h = Holdings {
+            model: "m".into(),
+            tramos: vec![tramo(0..36, true, 0..0)],
+            accepts: 3,
+            ..Default::default()
+        };
+        let plain = "m:t0..36x0..0;a3";
+        assert_eq!(h.encode(), plain);
+        h.vision = true;
+        assert_eq!(h.encode(), format!("{plain};v1"));
+        assert_eq!(h.text(true), format!("{plain};v1"));
+        assert_eq!(Holdings::decode(&h.encode()), Some(h));
+        for bad in ["v0", "v2", "v", "v11"] {
+            assert_eq!(Holdings::decode(&format!("{plain};{bad}")), None, "{bad}");
         }
     }
 
@@ -674,6 +733,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_too_long_or_that_reorders_text_is_rejected() {
+        let marks = ('\u{200e}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}');
+        for mark in marks {
+            assert_eq!(
+                Holdings::decode(&format!("a{mark}b:t0..1x0..0")),
+                None,
+                "{mark:?}"
+            );
+        }
+        let long = "x".repeat(201);
+        assert_eq!(Holdings::decode(&format!("{long}:t0..1x0..0")), None);
+        for name in [
+            "Qwen3-30B-A3B-Q4_K_M.gguf",
+            "Mi modelo (v2) ñ 模型 Q4:K_M",
+            &"x".repeat(200),
+        ] {
+            assert!(
+                Holdings::decode(&format!("{name}:t0..1x0..0")).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bad_disk_tramo_is_rejected() {
         for s in ["M:d5..5", "M:d7..3", "M:dx", "M:z0"] {
             assert_eq!(Holdings::decode(s), None, "{s:?}");
@@ -847,5 +932,41 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn an_announcement_of_more_tramos_than_a_node_has_is_refused() {
+        let of = |n: usize| format!("M:{}", vec!["t0..40x0..256"; n].join(";"));
+        assert!(Holdings::decode(&of(MAX_TRAMOS)).is_some());
+        assert!(Holdings::decode(&of(MAX_TRAMOS + 1)).is_none());
+        let taking = format!("{};T0..1x0..0", of(MAX_TRAMOS));
+        assert!(Holdings::decode(&taking).is_none());
+    }
+
+    #[test]
+    fn a_node_of_very_fragmented_experts_is_still_heard_with_its_trunk() {
+        let helper = |n: u32| Tramo {
+            layers: n..n + 1,
+            trunk: false,
+            experts: 0..1,
+        };
+        let trunk = Tramo {
+            layers: 0..4,
+            trunk: true,
+            experts: 0..8,
+        };
+        let mut holdings = Holdings::decode("M:o1").unwrap();
+        holdings.tramos = (0..300).map(helper).chain([trunk.clone()]).collect();
+        holdings.taking = (300..400).map(helper).collect();
+        let heard = Holdings::decode(&holdings.encode()).expect("heard");
+        assert_eq!(heard.tramos.len() + heard.taking.len(), MAX_TRAMOS);
+        assert!(heard.tramos.contains(&trunk));
+    }
+
+    #[test]
+    fn a_model_name_with_control_characters_is_refused() {
+        assert!(Holdings::decode("a\n\u{1b}[2Jb:t0..1x0..0").is_none());
+        let named = Holdings::decode("Modelo ñ: v2:t0..1x0..0").unwrap();
+        assert_eq!(named.model, "Modelo ñ: v2");
     }
 }

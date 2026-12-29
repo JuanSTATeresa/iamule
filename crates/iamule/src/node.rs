@@ -10,15 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use candle_core::{Device, Tensor};
+use iamule_control::CHANGING_MODELS;
 use iamule_model::{
-    CHUNK, DiskLayers, ExpertBank, ExpertCompute, KvCache, ModelConfig, ROWWISE_MAX, Stage,
-    TensorSource, kv,
+    CHUNK, DiskLayers, ExpertBank, ExpertCompute, KvCache, ModelConfig, Positions, ROWWISE_MAX,
+    Stage, TensorSource, kv,
 };
 use iamule_net::{
-    Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, Ledger, NetEvent, NodeHandle,
-    PeerId, StageRequest, StageResponse, is_cache_lost,
+    Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, Ledger, MAX_GRID_ROWS,
+    NO_ROOM_MEMORY, NetEvent, NodeHandle, PeerId, StagePositions, StageRequest, StageResponse,
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -29,10 +30,12 @@ use crate::backlog::{Backlog, Fair, Ticket};
 use crate::chain::Cooling;
 use crate::client::Downloads;
 use crate::coordinate::{Coordinator, Loads, Source};
+use crate::drain::Drain;
 use crate::engine;
 use crate::memory::{self, Meter, Unreadable};
+use crate::outward::{Plain, outward};
 use crate::peers::{HEARTBEAT, PeerTable};
-use crate::pieces::PieceLane;
+use crate::pieces::{PieceLane, short_peer};
 use crate::remote::Stages;
 use crate::ui_status::Counters;
 
@@ -84,6 +87,9 @@ struct Session {
     use_: u64,
     /// The room kept for its turn in progress, if it announced one.
     commitment: Option<Commitment>,
+    /// The last room it announced, kept once over or lapsed: the calls it covers
+    /// are still those of an announced turn.
+    granted: Option<Commitment>,
 }
 
 /// Its caches on a GPU (if any) are freed in the GPU's context, as `Held`'s weights.
@@ -115,6 +121,16 @@ impl Session {
         self.caches().map(KvCache::bytes).sum()
     }
 
+    /// Bytes of fixed state of its recurrent layers: in all, and of that on a GPU.
+    fn state_bytes(&self, on_gpu: &[bool]) -> (u64, u64) {
+        let all = self.caches().map(KvCache::state_bytes).sum();
+        let gpu = (self.trunk.iter().zip(on_gpu))
+            .filter(|(_, gpu)| **gpu)
+            .map(|(cache, _)| cache.state_bytes())
+            .sum();
+        (all, gpu)
+    }
+
     /// Bytes its caches take on a GPU: those of the parts of the trunk that `on_gpu`
     /// says run there.
     fn gpu_bytes(&self, on_gpu: &[bool]) -> u64 {
@@ -143,6 +159,36 @@ pub struct Commitment {
     /// counts right after.
     bytes: u64,
     gpu: u64,
+    /// The layers it was made for, as what they take.
+    costs: Costs,
+}
+
+impl Commitment {
+    /// Whether its room is for `call`, which reaches `end`: no further, and through
+    /// no more layers than it was made for.
+    fn covers(&self, call: &Call, end: usize) -> bool {
+        end <= self.until
+            && call.costs.per_position <= self.costs.per_position
+            && call.costs.gpu_per_position <= self.costs.gpu_per_position
+            && call.costs.fixed <= self.costs.fixed
+            && call.costs.gpu_fixed <= self.costs.gpu_fixed
+    }
+}
+
+/// What the layers a call runs take of memory for a conversation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Costs {
+    /// Bytes of cache one position takes.
+    pub per_position: u64,
+    /// Of those, the bytes in the layers run on a GPU.
+    pub gpu_per_position: u64,
+    /// Bytes of fixed state the recurrent layers keep, however long the
+    /// conversation, and of those, the bytes on a GPU.
+    pub fixed: u64,
+    pub gpu_fixed: u64,
+    /// Of `fixed` and `gpu_fixed`, the bytes of layers that keep no marks: held once.
+    pub unmarked: u64,
+    pub gpu_unmarked: u64,
 }
 
 /// A stage call as the admission sees it.
@@ -152,10 +198,8 @@ pub struct Call {
     pub rows: usize,
     /// Where the turn will end, if the call announces it (0: no announcement).
     pub until: usize,
-    /// Bytes of cache one position takes in the layers the call runs.
-    pub per_position: u64,
-    /// Of those, the bytes in the layers it runs on a GPU.
-    pub gpu_per_position: u64,
+    /// What the layers it runs take.
+    pub costs: Costs,
     /// Positions the model takes: the cache never reserves more.
     pub max_positions: usize,
 }
@@ -212,13 +256,25 @@ pub struct CacheStatus {
     /// The same on the GPU.
     pub gpu_held: u64,
     pub gpu_droppable: u64,
+    /// Bytes of `gpu_held` that the node's coordinator takes.
+    pub gpu_coordinating: u64,
     /// `None` until measured: everything fits.
     pub cache_memory: Option<u64>,
     pub conversations: usize,
+    /// When the latest used of them was; `None` without any.
+    pub last_used: Option<Instant>,
     /// Of those, the ones with a turn in progress.
     pub in_turn: usize,
     /// PCs above their share: their caches go first.
     pub over_share: usize,
+}
+
+/// What `copies` of the `fixed` state of the recurrent layers take, the `unmarked`
+/// bytes of it being held only once.
+fn state_copies(fixed: u64, unmarked: u64, copies: u64) -> u64 {
+    (fixed - unmarked)
+        .saturating_mul(copies)
+        .saturating_add(unmarked)
 }
 
 /// The conversations one PC may hold on a node before its cache memory is
@@ -246,12 +302,18 @@ pub struct Sessions {
     coordinating: Arc<Loads>,
     /// The node's ledger: what each PC weighs here (`weight_of`).
     ledger: Ledger,
+    /// The peers whose refusal was logged lately, when, and how many more came since.
+    refused: HashMap<PeerId, (Instant, u64)>,
     /// Tests run their GPU layers on the CPU, so no turn is ever short there: each
     /// of the next announced calls is refused as if it needed one of these
     /// (`Job::PretendShort`).
     #[cfg(test)]
     pretend_short: Vec<CacheNeed>,
 }
+
+/// How often the refusals of one peer get a line in the log, and of how many peers.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
+const REFUSALS_LOGGED: usize = 64;
 
 /// What a trim dropped: sessions, and the bytes they freed in the memory trimmed (a
 /// visit with no cache there frees none, but goes with its conversation).
@@ -349,13 +411,43 @@ impl Sessions {
         limit.saturating_sub(self.coordinating.make_room(memory, taken, limit))
     }
 
+    /// Whether to log a refusal of `peer` at `now`, and if so how many of its own
+    /// went unlogged since its last line. Anyone can send requests to be refused:
+    /// they must not fill the log.
+    fn refusal_to_log(&mut self, peer: PeerId, now: Instant) -> Option<u64> {
+        let recent = |at: Instant| now.saturating_duration_since(at) < REFUSAL_LOG_EVERY;
+        if let Some((at, unlogged)) = self.refused.get_mut(&peer)
+            && recent(*at)
+        {
+            *unlogged += 1;
+            return None;
+        }
+        if self.refused.len() >= REFUSALS_LOGGED && !self.refused.contains_key(&peer) {
+            self.refused.retain(|_, (at, _)| recent(*at));
+            if self.refused.len() >= REFUSALS_LOGGED {
+                return None;
+            }
+        }
+        let before = self.refused.insert(peer, (now, 0));
+        Some(before.map_or(0, |(_, unlogged)| unlogged))
+    }
+
     /// Whether session `key` can go on at `offset`. A request that starts beyond
     /// what the cache holds (including any request of an unknown session that
     /// does not start at 0) cannot be served: the positions in between are gone.
-    fn check(&self, key: Key, offset: usize) -> Result<(), String> {
+    fn check(&mut self, key: Key, offset: usize) -> Result<(), String> {
         let known = self.map.get(&key).map_or(0, Session::len);
         if offset > known {
             let (peer, session, _) = key;
+            if let Some(unlogged) = self.refusal_to_log(peer, Instant::now()) {
+                info!(
+                    asker = %short_peer(&peer),
+                    holds = known,
+                    asked = offset,
+                    unlogged,
+                    "conversation memory not held: its client has to start over"
+                );
+            }
             return Err(format!(
                 "{CACHE_LOST}: session {session} of {peer} holds {known} positions, asked for {offset}"
             ));
@@ -381,6 +473,7 @@ impl Sessions {
             used: now,
             use_: 0,
             commitment: None,
+            granted: None,
         });
         session.used = now;
         session.use_ = self.uses;
@@ -433,7 +526,7 @@ impl Sessions {
     /// the call, another conversation with a turn in progress, or a turn that fits.
     pub(crate) fn gpu_need(&self, call: &Call, layers: Range<u32>) -> Option<CacheNeed> {
         let limit = self.gpu_memory?;
-        if call.until == 0 || call.gpu_per_position == 0 {
+        if call.until == 0 || (call.costs.gpu_per_position == 0 && call.costs.gpu_fixed == 0) {
             return None;
         }
         let busy = self.map.iter().any(|((peer, session, _), s)| {
@@ -447,7 +540,10 @@ impl Sessions {
         let coordinating = self.kept_by_coordinating(Memory::Gpu);
         let room = limit.saturating_sub(coordinating);
         let (memory, caches) = self.gpu_read;
-        (positions.saturating_mul(call.gpu_per_position) > room).then_some(CacheNeed {
+        let needed = (positions.saturating_mul(call.costs.gpu_per_position)).saturating_add(
+            state_copies(call.costs.gpu_fixed, call.costs.gpu_unmarked, 2),
+        );
+        (needed > room).then_some(CacheNeed {
             ask: 0,
             asker: call.key.0,
             layers,
@@ -455,7 +551,7 @@ impl Sessions {
             memory,
             caches,
             coordinating,
-            ram_per_position: call.per_position - call.gpu_per_position,
+            ram_per_position: call.costs.per_position - call.costs.gpu_per_position,
             in_turn: 0,
         })
     }
@@ -492,7 +588,7 @@ impl Sessions {
         let announced = call.until > 0;
         let within_commitment = session
             .and_then(|s| s.commitment)
-            .is_some_and(|c| end <= c.until);
+            .is_some_and(|c| c.covers(call, end));
         if !announced && within_commitment {
             return Ok(None); // its room is kept
         }
@@ -503,61 +599,102 @@ impl Sessions {
             Some(s) if call.offset > 0 => (s.bytes(), s.gpu_bytes(&self.on_gpu)),
             _ => (0, 0),
         };
-        let commitment = Commitment {
-            until: target,
-            bytes: kept + call.per_position * grown,
-            gpu: kept_gpu + call.gpu_per_position * grown,
+        // The recurrent layers keep their state and, to roll back inside a short
+        // call, a copy of it per position and one more; a turn announced makes such
+        // calls of one position. What the session holds of it is in its bytes.
+        let marks = if call.rows <= kv::MAX_MARKS {
+            call.rows as u64 + 1
+        } else {
+            1
         };
-        let then = |memory| self.split(commitment.bytes, commitment.gpu, memory);
+        let copies = if announced { marks.max(2) } else { marks };
+        let (state, gpu_state) = match session {
+            Some(s) if call.offset > 0 => s.state_bytes(&self.on_gpu),
+            _ => (0, 0),
+        };
+        let commitment_of = |copies| Commitment {
+            until: target,
+            bytes: kept
+                + call.costs.per_position * grown
+                + state_copies(call.costs.fixed, call.costs.unmarked, copies).saturating_sub(state),
+            gpu: kept_gpu
+                + call.costs.gpu_per_position * grown
+                + state_copies(call.costs.gpu_fixed, call.costs.gpu_unmarked, copies)
+                    .saturating_sub(gpu_state),
+            costs: call.costs,
+        };
+        // A session that never announced a turn that covers this call answers for
+        // its share like one that announces it.
+        let counts_as_announced = announced
+            || !session
+                .and_then(|s| s.granted)
+                .is_some_and(|c| c.covers(call, end));
         let weight = self.weight_of(&call.key.0);
-        let mut go = Vec::new();
-        for (memory, limit) in [(Memory::Ram, cache_memory), (Memory::Gpu, self.gpu_memory)] {
-            let ask = Ask {
-                key: call.key,
-                extra: then(memory).saturating_sub(session.map_or(0, |s| self.bytes_in(s, memory))),
-                announced,
-                weight,
-            };
-            // Most calls need nothing more (a decoding step inside the room its
-            // cache reserved): no need to describe every session to the policy.
-            let Some(limit) = limit.filter(|_| ask.extra > 0) else {
-                continue;
-            };
-            let cached = self.cached(memory);
-            // What coordinating holds and no question uses counts as room: a
-            // call refused even with it leaves it there. Its ends and draft are
-            // loaded before the turn is admitted, though, and may be larger than
-            // the cache memory the room_of reserve left: that mandatory memory
-            // still has to have its turn's cache beside it (the node's share left
-            // 30% of the memory free for just such a load).
-            let in_use = self.kept_by_coordinating(memory);
-            // Only when the mandatory load itself is over the published memory:
-            // a turn still needs its cache beside it. With no such overrun the
-            // limit stays the policy's and oversized turns are refused as before.
-            let limit = if in_use > limit {
-                in_use.saturating_add(ask.extra)
-            } else {
-                limit
-            };
-            admission::make_room(&cached, &ask, limit.saturating_sub(in_use)).inspect_err(
-                |refused| {
-                    debug!(
-                        ?memory,
-                        limit_mb = limit >> 20,
-                        coordinating_mb = in_use >> 20,
-                        extra_mb = ask.extra >> 20,
-                        "turn refused: {refused}"
-                    );
-                },
-            )?;
-            // It goes first, as far as needed; then the sessions, as far as still
-            // needed (a question may have taken some of it meanwhile).
-            let taken = admission::taken(&cached) + ask.extra;
-            let room = self.room_for_sessions(memory, taken, limit);
-            go.extend(admission::make_room(&cached, &ask, room)?);
-        }
+        // The sessions to drop for `commitment` to fit.
+        let room_for = |commitment: &Commitment| {
+            let then = |memory| self.split(commitment.bytes, commitment.gpu, memory);
+            let mut go = Vec::new();
+            for (memory, limit) in [(Memory::Ram, cache_memory), (Memory::Gpu, self.gpu_memory)] {
+                let ask = Ask {
+                    key: call.key,
+                    extra: then(memory)
+                        .saturating_sub(session.map_or(0, |s| self.bytes_in(s, memory))),
+                    announced: counts_as_announced,
+                    weight,
+                };
+                // Most calls need nothing more (a decoding step inside the room its
+                // cache reserved): no need to describe every session to the policy.
+                let Some(limit) = limit.filter(|_| ask.extra > 0) else {
+                    continue;
+                };
+                let cached = self.cached(memory);
+                // What coordinating holds and no question uses counts as room: a
+                // call refused even with it leaves it there. Its ends and draft are
+                // loaded before the turn is admitted, though, and may be larger than
+                // the cache memory the room_of reserve left: that mandatory memory
+                // still has to have its turn's cache beside it (the node's share left
+                // 30% of the memory free for just such a load).
+                let in_use = self.kept_by_coordinating(memory);
+                // Only when the mandatory load itself is over the published memory:
+                // a turn still needs its cache beside it. With no such overrun the
+                // limit stays the policy's and oversized turns are refused as before.
+                let limit = if in_use > limit {
+                    in_use.saturating_add(ask.extra)
+                } else {
+                    limit
+                };
+                admission::make_room(&cached, &ask, limit.saturating_sub(in_use)).inspect_err(
+                    |refused| {
+                        debug!(
+                            ?memory,
+                            limit_mb = limit >> 20,
+                            coordinating_mb = in_use >> 20,
+                            extra_mb = ask.extra >> 20,
+                            "turn refused: {refused}"
+                        );
+                    },
+                )?;
+                // It goes first, as far as needed; then the sessions, as far as still
+                // needed (a question may have taken some of it meanwhile).
+                let taken = admission::taken(&cached) + ask.extra;
+                let room = self.room_for_sessions(memory, taken, limit);
+                go.extend(admission::make_room(&cached, &ask, room)?);
+            }
+            Ok(go)
+        };
+        let mut commitment = commitment_of(copies);
+        let go = match room_for(&commitment) {
+            // The marks of a short first call do not refuse a turn that fits with one
+            // copy of the state. The later calls of an announced turn make marks
+            // unchecked anyway, so this lets a peer hold no more than that does.
+            Err(_) if announced && copies > 2 => {
+                commitment = commitment_of(2);
+                room_for(&commitment)?
+            }
+            go => go?,
+        };
         for key in go {
-            self.forget(key);
+            self.forget(key, "its memory is needed for another turn");
         }
         Ok(announced.then_some(commitment))
     }
@@ -565,8 +702,14 @@ impl Sessions {
     /// Keeps `commitment` for session `key`, unless it already reached its end.
     pub fn commit(&mut self, key: Key, commitment: Commitment) {
         if let Some(session) = self.map.get_mut(&key) {
+            session.granted = Some(commitment);
             session.commitment = (session.len() < commitment.until).then_some(commitment);
         }
+    }
+
+    /// Whether session `key` has a turn in progress.
+    fn in_turn(&self, key: Key) -> bool {
+        self.map.get(&key).is_some_and(|s| s.commitment.is_some())
     }
 
     /// Lets go of the commitments that are over as of `now`: the session
@@ -580,6 +723,21 @@ impl Sessions {
             {
                 session.commitment = None;
             }
+        }
+    }
+
+    /// Forgets the sessions with no turn in progress that were unused for `idle` as
+    /// of `now`; the cache memory they count against stays.
+    fn drop_idle(&mut self, idle: Duration, now: Instant) {
+        self.release(now);
+        let before = self.map.len();
+        self.map
+            .retain(|_, s| s.commitment.is_some() || now.saturating_duration_since(s.used) < idle);
+        if before > self.map.len() {
+            info!(
+                sessions = before - self.map.len(),
+                "the GPU is short of memory: idle conversations' caches dropped"
+            );
         }
     }
 
@@ -682,8 +840,10 @@ impl Sessions {
             droppable: droppable(Memory::Ram) + coordinating.ram.droppable,
             gpu_held: self.held_in(Memory::Gpu) + coordinating.gpu.held,
             gpu_droppable: droppable(Memory::Gpu) + coordinating.gpu.droppable,
+            gpu_coordinating: coordinating.gpu.held,
             cache_memory,
             conversations: self.len(),
+            last_used: self.map.values().map(|s| s.used).max(),
             in_turn: (self.map.iter())
                 .filter(|(_, s)| s.commitment.is_some())
                 .map(|((peer, session, _), _)| (*peer, *session))
@@ -699,9 +859,15 @@ impl Sessions {
         self.map.clear();
     }
 
-    /// Forgets session `key`: its client has to start it over.
-    pub fn forget(&mut self, key: Key) {
-        self.map.remove(&key);
+    /// Forgets session `key`, saying `why`: its client has to start it over.
+    pub fn forget(&mut self, key: Key, why: &str) {
+        if let Some(session) = self.map.remove(&key) {
+            info!(
+                asker = %short_peer(&key.0),
+                positions = session.len(),
+                "conversation memory dropped: {why}"
+            );
+        }
     }
 
     /// Ends the turn of session `key`, as its client announced. When `kept` the
@@ -721,8 +887,16 @@ impl Sessions {
 
     /// Forgets the sessions unused for more than `ttl` as of `now`.
     pub fn expire(&mut self, now: Instant, ttl: Duration) {
+        let before = self.map.len();
         self.map
             .retain(|_, s| now.saturating_duration_since(s.used) <= ttl);
+        if before > self.map.len() {
+            info!(
+                sessions = before - self.map.len(),
+                "conversation memory dropped: unused for {} minutes",
+                ttl.as_secs() / 60
+            );
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -917,6 +1091,7 @@ impl DiskTramo {
         &self,
         hidden: &Tensor,
         offset: usize,
+        positions: &Positions,
         cache: &mut KvCache,
         layers: Range<usize>,
     ) -> Result<Tensor> {
@@ -925,9 +1100,14 @@ impl DiskTramo {
         self.runs.run(|| {
             let started = Instant::now();
             let mut source = self.reads.source()?;
-            let out = self
-                .layers
-                .forward(&mut *source, &hidden, offset, cache, layers.clone())?;
+            let out = self.layers.forward_at(
+                &mut *source,
+                &hidden,
+                offset,
+                positions,
+                cache,
+                layers.clone(),
+            )?;
             drop(source);
             self.runs.record(started.elapsed(), layers.len(), rows);
             Ok(out)
@@ -1047,12 +1227,13 @@ impl Held {
         Some(parts)
     }
 
-    /// Runs `hidden` through `parts` in order, at `offset` of `session`; `remote`
-    /// computes the experts the trunk lacks.
+    /// Runs `hidden` through `parts` in order, at `offset` of `session`, its rows at
+    /// `positions`; `remote` computes the experts the trunk lacks.
     fn forward(
         &self,
         hidden: Tensor,
         offset: usize,
+        positions: &Positions,
         session: &mut Session,
         remote: &dyn ExpertCompute,
         parts: &[Part],
@@ -1064,13 +1245,50 @@ impl Held {
                 // The activations move to where the part runs: a row per position.
                 let h = h.to_device(stage.device())?;
                 let cache = &mut session.trunk[i];
-                stage.forward_layers(&h, offset, cache, remote, part.layers.clone())
+                let layers = part.layers.clone();
+                stage.forward_layers_at(&h, offset, positions, cache, remote, layers)
             }
             Place::Disk(i) => {
                 let tramo = &self.disk[i];
                 let cache = session.disk[i].get_or_insert_with(|| tramo.layers.new_cache());
-                tramo.forward(&h, offset, cache, part.layers.clone())
+                tramo.forward(&h, offset, positions, cache, part.layers.clone())
             }
+        })
+    }
+
+    /// The layers of the trunk part `i` that take cache when `local` of them run: a
+    /// ggml trunk allocates it for all of them at once.
+    fn cached(&self, i: usize, local: &Range<usize>) -> Range<usize> {
+        match self.trunk[i].cache_is_whole() {
+            true => 0..self.trunk[i].spec().layers.len(),
+            false => local.clone(),
+        }
+    }
+
+    /// Bytes of fixed state the recurrent layers of `parts` keep for a conversation,
+    /// and of those, the bytes of layers that keep no marks: each in all, and on a
+    /// GPU.
+    fn fixed_state_bytes(&self, parts: &[Part]) -> [(u64, u64); 2] {
+        parts.iter().fold([(0, 0); 2], |sums, part| {
+            let layers = part.layers.clone();
+            let (bytes, on_gpu) = match part.place {
+                Place::Trunk(i) => {
+                    let stage = &self.trunk[i];
+                    (stage.state_costs(layers), stage.on_gpu())
+                }
+                Place::Disk(i) => {
+                    let config = self.disk[i].layers.config();
+                    let bytes = [
+                        config.fixed_state_bytes(layers.clone()),
+                        config.unmarked_state_bytes(layers),
+                    ];
+                    (bytes, false)
+                }
+            };
+            std::array::from_fn(|k| {
+                let (all, gpu) = sums[k];
+                (all + bytes[k], gpu + if on_gpu { bytes[k] } else { 0 })
+            })
         })
     }
 
@@ -1078,7 +1296,9 @@ impl Held {
     fn cache_bytes_per_position(&self, parts: &[Part]) -> u64 {
         (parts.iter())
             .map(|part| match part.place {
-                Place::Trunk(i) => self.trunk[i].cache_bytes_per_position(part.local.clone()),
+                Place::Trunk(i) => {
+                    self.trunk[i].cache_bytes_per_position(self.cached(i, &part.local))
+                }
                 Place::Disk(i) => self.disk[i]
                     .layers
                     .cache_bytes_per_position(part.layers.clone()),
@@ -1105,7 +1325,7 @@ impl Held {
         (parts.iter())
             .filter_map(|part| match part.place {
                 Place::Trunk(i) if self.trunk[i].on_gpu() => {
-                    Some(self.trunk[i].cache_bytes_per_position(part.local.clone()))
+                    Some(self.trunk[i].cache_bytes_per_position(self.cached(i, &part.local)))
                 }
                 _ => None,
             })
@@ -1416,8 +1636,7 @@ fn answer_experts(held: &Held, request: ExpertRequest) -> Result<Vec<(u32, Activ
     let model: &str = &held.model;
     ensure!(
         request.model == model,
-        "this node holds {model}, not {}",
-        request.model
+        Plain(format!("this node holds {model}, not {}", request.model))
     );
     let hidden_size = held.hidden_size;
     let layer = request.layer;
@@ -1429,7 +1648,9 @@ fn answer_experts(held: &Held, request: ExpertRequest) -> Result<Vec<(u32, Activ
         .collect();
     ensure!(
         missing.is_empty(),
-        "experts {missing:?} of layer {layer} are not held here"
+        Plain(format!(
+            "experts {missing:?} of layer {layer} are not held here"
+        ))
     );
     request
         .work
@@ -1437,8 +1658,10 @@ fn answer_experts(held: &Held, request: ExpertRequest) -> Result<Vec<(u32, Activ
         .map(|(expert, rows)| {
             ensure!(
                 rows.cols as usize == hidden_size,
-                "expert {expert}: rows of {} values, the model's are {hidden_size}",
-                rows.cols
+                Plain(format!(
+                    "expert {expert}: rows of {} values, the model's are {hidden_size}",
+                    rows.cols
+                ))
             );
             let started = Instant::now();
             let (bank, device) = held.bank_of(layer, expert).expect("checked above");
@@ -1474,15 +1697,18 @@ struct ExpertLane {
     rtt: InjectedRtt,
     /// What each peer has waiting here: capped, and served one peer at a time.
     backlog: Backlog,
+    /// Hears that the node is helping with experts.
+    drain: Arc<Drain>,
 }
 
 impl ExpertLane {
-    fn new(held: Shared, rtt: InjectedRtt) -> Self {
+    fn new(held: Shared, rtt: InjectedRtt, drain: Arc<Drain>) -> Self {
         Self {
             held,
             permits: Arc::new(Semaphore::new(EXPERT_LANES)),
             rtt,
             backlog: Backlog::default(),
+            drain,
         }
     }
 
@@ -1490,6 +1716,7 @@ impl ExpertLane {
     /// or refuses it at once if its peer, or the node, has too much waiting. A
     /// peer queues for the lanes one call at a time, so peers take turns.
     fn answer(&self, peer: PeerId, request: ExpertRequest, reply: oneshot::Sender<ExpertResponse>) {
+        self.drain.experts_asked();
         let bytes = (request.work.iter())
             .map(|(_, states)| activation_bytes(states))
             .sum();
@@ -1516,8 +1743,8 @@ impl ExpertLane {
             let layer = request.layer;
             let result = tokio::task::spawn_blocking(move || answer_experts(&held, request)).await;
             let result = match result {
-                Ok(result) => result.map_err(|e| format!("{e:#}")),
-                Err(e) => Err(format!("the computation failed: {e}")),
+                Ok(result) => result.map_err(|e| outward(&e)),
+                Err(e) => Err(outward(&anyhow!("the computation failed: {e}"))),
             };
             debug!(%peer, layer, ok = result.is_ok(), "experts request");
             reply_later(&lane.rtt, reply, result);
@@ -1540,6 +1767,8 @@ pub(crate) enum Job {
     Stage {
         request: StageRequest,
         reply: oneshot::Sender<StageResponse>,
+        /// From this node's own coordinator: part of a question already let in.
+        own: bool,
     },
     Expire,
     /// Serve `held` from now on. Sessions of another run of layers are forgotten:
@@ -1558,6 +1787,11 @@ pub(crate) enum Job {
     SetGpuCacheMemory(GpuCacheMemory),
     /// How the caches stand now.
     Caches(oneshot::Sender<CacheStatus>),
+    /// Drops the caches of the conversations with no turn in progress, idle this long.
+    DropIdle(Duration),
+    /// Gives the GPU's memory held unused back to the driver, between two calls:
+    /// answered once done.
+    Release(oneshot::Sender<()>),
     /// The planner of an automatic node listens here for turns the GPU has no room
     /// for (issue #196): such a call waits for its answer (`Relieved`).
     Relief(mpsc::UnboundedSender<CacheNeed>),
@@ -1585,6 +1819,14 @@ struct Parked {
     /// The refusal it gets if no room is made.
     refused: String,
     since: Instant,
+}
+
+impl Parked {
+    /// The session of the call waiting.
+    fn key(&self) -> Key {
+        let request = &self.request;
+        (request.asker, request.session, request.visit)
+    }
 }
 
 /// The cache memory of a mixed node's GPU, as its memory was read: what its target
@@ -1694,9 +1936,9 @@ pub(crate) async fn watch_memory(
 }
 
 /// Aborts its task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop<T = ()>(pub(crate) tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -1760,7 +2002,7 @@ pub(crate) async fn run_node_with_jobs(
             })
         })
     };
-    let experts = ExpertLane::new(shared.clone(), rtt.clone());
+    let experts = ExpertLane::new(shared.clone(), rtt.clone(), lock(&peers).drain());
     // What each peer has waiting of the stage work: the work loop serves it
     // one peer at a time (`Fair`).
     let stage_backlog = Backlog::default();
@@ -1844,7 +2086,7 @@ pub(crate) async fn run_node_with_jobs(
                 peer,
                 request,
                 reply,
-            } => match stage_backlog.enter(peer, activation_bytes(&request.hidden)) {
+            } => match stage_backlog.enter(peer, request_bytes(&request)) {
                 Ok(ticket) => stage_job(peer, request, holding(ticket, reply)),
                 Err(why) => {
                     let _ = reply.send(Err(why));
@@ -1869,10 +2111,11 @@ pub(crate) async fn run_node_with_jobs(
             }
             NetEvent::ChatRequest {
                 peer,
+                own,
                 request,
                 reply,
             } => {
-                coordinator.ask(peer, request, reply);
+                coordinator.ask(peer, own, request, reply);
                 continue;
             }
             _ => continue,
@@ -1896,6 +2139,19 @@ type RemoteFor = Box<dyn Fn(Arc<str>) -> Arc<dyn ExpertCompute + Send + Sync> + 
 fn activation_bytes(states: &Activations) -> u64 {
     (states.data.len() * size_of::<f32>()) as u64
 }
+
+/// The bytes a stage call takes as it waits: its hidden states and, after a
+/// picture, a position of three axes per row.
+fn request_bytes(request: &StageRequest) -> u64 {
+    let grid = match &request.positions {
+        StagePositions::Run(_) => 0,
+        StagePositions::Grid(grid) => size_of_val(grid.as_slice()) as u64,
+    };
+    activation_bytes(&request.hidden) + grid
+}
+
+// A grid longer than a chunk would be refused on the wire.
+const _: () = assert!(CHUNK <= MAX_GRID_ROWS);
 
 /// A sender that passes its answer on to `reply` and holds `ticket` until the
 /// call is answered, dropped, or its caller stops waiting (then the work loop
@@ -1927,7 +2183,11 @@ fn stage_job(
     reply: oneshot::Sender<StageResponse>,
 ) -> Job {
     request.asker = peer;
-    Job::Stage { request, reply }
+    Job::Stage {
+        request,
+        reply,
+        own: false,
+    }
 }
 
 /// The node's work loop: runs the stage calls one at a time, and keeps the caches
@@ -1951,6 +2211,7 @@ async fn work(
     let mut status_due = Instant::now();
     sessions.set_on_gpu(held.gpu_parts());
     let mut remote = remote_for(held.model.clone());
+    let drain = lock(&peers).drain();
     // Stage calls waiting, served one peer at a time; other jobs keep their place.
     let mut waiting = Fair::default();
     // Where to ask for room on the GPU, and the one call that waits for it.
@@ -1978,6 +2239,8 @@ async fn work(
                 let done =
                     parked.take_if(|p| p.reply.is_closed() || p.since.elapsed() >= ROOM_WAIT);
                 if let Some(p) = done {
+                    let key = p.key();
+                    drain.after(key, sessions.in_turn(key));
                     reply_later(&rtt, p.reply, Err(p.refused));
                 }
             }
@@ -1993,9 +2256,18 @@ async fn work(
                 if other_layers && !sessions.is_empty() {
                     info!(
                         sessions = sessions.len(),
-                        "other layers from now on: the sessions' caches are dropped"
+                        "{}: the sessions' caches are dropped",
+                        why_other_layers(
+                            new.model != held.model,
+                            new.trunk_parts() != held.trunk_parts()
+                        )
                     );
                     sessions.forget_all();
+                    // Closed, the turns stay known: their clients announce them again,
+                    // and a forgotten one would be refused as new.
+                    if !drain.closed() {
+                        drain.forget_turns();
+                    }
                 } else if new.disk_layers() != held.disk_layers() {
                     let forgotten = sessions.leave_disk(&held.disk_layers(), &new.disk_layers());
                     if forgotten > 0 {
@@ -2061,6 +2333,11 @@ async fn work(
                     status_due = publish_caches(&sessions, cache_memory, &peers);
                 }
             }
+            Job::DropIdle(idle) => sessions.drop_idle(idle, Instant::now()),
+            Job::Release(done) => {
+                sessions.trim_gpu_pool();
+                let _ = done.send(());
+            }
             Job::Caches(reply) => {
                 // Turns that are over keep no room: their caches may go.
                 sessions.release(Instant::now());
@@ -2070,8 +2347,9 @@ async fn work(
             Job::Stage { reply, .. } if reply.is_closed() => {}
             // No rows: the client announces its turn is over (see `protocol.rs`).
             // Nothing to compute, so it neither takes a thread nor the GPU.
-            Job::Stage { request, reply } if request.hidden.rows == 0 => {
+            Job::Stage { request, reply, .. } if request.hidden.rows == 0 => {
                 let key = (request.asker, request.session, request.visit);
+                drain.after(key, false);
                 if let Some(freed) = sessions.end_turn(key, request.offset > 0) {
                     info!(
                         asker = %key.0,
@@ -2085,10 +2363,23 @@ async fn work(
                 reply_later(&rtt, reply, Ok(Activations::default()));
                 status_due = publish_caches(&sessions, cache_memory, &peers);
             }
-            Job::Stage { request, reply } => {
+            Job::Stage {
+                request,
+                reply,
+                own,
+            } => {
+                let key = (request.asker, request.session, request.visit);
+                // Its own coordinator's calls are of a question let in before closing.
+                if !own && !drain.stage(key, request.until > 0) {
+                    // Said as a node with no room: the client tries the others.
+                    let refused = format!("{NO_ROOM_MEMORY}: {CHANGING_MODELS}");
+                    reply_later(&rtt, reply, Err(refused));
+                    continue;
+                }
                 match compute(&held, &remote, &mut sessions, request, cache_memory).await {
                     Ran::Done(result) => {
-                        reply_later(&rtt, reply, result.map_err(|e| format!("{e:#}")));
+                        drain.after(key, sessions.in_turn(key));
+                        reply_later(&rtt, reply, result.map_err(|e| outward(&e)));
                     }
                     Ran::Short(request, mut need, refused) => match &relief {
                         Some(planner)
@@ -2107,7 +2398,10 @@ async fn work(
                                 since: Instant::now(),
                             });
                         }
-                        _ => reply_later(&rtt, reply, Err(refused)),
+                        _ => {
+                            drain.after(key, sessions.in_turn(key));
+                            reply_later(&rtt, reply, Err(refused));
+                        }
                     },
                 }
                 // After the reply, and not on every call: the status is for
@@ -2118,17 +2412,23 @@ async fn work(
             }
             Job::Relieved(ask, made) => {
                 let waited = parked.take_if(|p| p.ask == ask);
-                let Some(p) = waited.filter(|p| !p.reply.is_closed()) else {
+                let Some(p) = waited else {
                     continue;
                 };
+                let key = p.key();
+                if p.reply.is_closed() {
+                    drain.after(key, sessions.in_turn(key));
+                    continue;
+                }
                 let result = if made {
                     let request = *p.request;
                     let ran = compute(&held, &remote, &mut sessions, request, cache_memory).await;
                     // Still short, it is refused: a call waits only once.
-                    ran.result().map_err(|e| format!("{e:#}"))
+                    ran.result().map_err(|e| outward(&e))
                 } else {
                     Err(p.refused)
                 };
+                drain.after(key, sessions.in_turn(key));
                 reply_later(&rtt, p.reply, result);
                 status_due = publish_caches(&sessions, cache_memory, &peers);
             }
@@ -2152,15 +2452,21 @@ async fn compute(
             .trunk
             .first()
             .map_or(Device::Cpu, |s| s.device().clone());
+        // Only the chunks of a prompt: a token of an answer waits for nothing.
+        let prompt = request.hidden.rows as usize > kv::MAX_MARKS;
         let out = iamule_model::computing_on(&device, || {
-            run(
+            let out = run(
                 &held,
                 &held.model,
                 &mut lent,
                 request,
                 &*remote,
                 cache_memory,
-            )
+            );
+            if prompt && device.is_cuda() {
+                iamule_model::cuda::trim_excess_memory();
+            }
+            out
         });
         (out, lent)
     })
@@ -2226,17 +2532,31 @@ fn run(
     held: &Held,
     model: &str,
     sessions: &mut Sessions,
-    request: StageRequest,
+    mut request: StageRequest,
     remote: &dyn ExpertCompute,
     cache_memory: Option<u64>,
 ) -> Ran {
     let started = Instant::now();
-    let admitted = admit_call(held, model, sessions, &request, cache_memory, started);
+    // Taken out to be checked and computed; put back if the call has to wait.
+    let positions = std::mem::replace(&mut request.positions, StagePositions::Run(0));
+    let positions = to_positions(positions);
+    let admitted = admit_call(
+        held,
+        model,
+        sessions,
+        &request,
+        &positions,
+        cache_memory,
+        started,
+    );
     match admitted {
         Ok(Admitted::Yes(parts, commitment)) => Ran::Done(compute_call(
-            held, sessions, request, remote, parts, commitment, started,
+            held, sessions, request, positions, remote, parts, commitment, started,
         )),
-        Ok(Admitted::Short(need, refused)) => Ran::Short(Box::new(request), need, refused),
+        Ok(Admitted::Short(need, refused)) => {
+            request.positions = to_stage_positions(positions);
+            Ran::Short(Box::new(request), need, refused)
+        }
         Err(e) => Ran::Done(Err(e)),
     }
 }
@@ -2256,69 +2576,98 @@ fn admit_call(
     model: &str,
     sessions: &mut Sessions,
     request: &StageRequest,
+    positions: &Positions,
     cache_memory: Option<u64>,
     started: Instant,
 ) -> Result<Admitted> {
     // A client that expects other layers (or another model) heard of what this
     // node held before: its answer would be hidden states of the wrong layers.
     if held.trunk.is_empty() && held.disk.is_empty() {
-        return Err(anyhow!(
+        return Err(anyhow!(Plain(format!(
             "{CACHE_LOST}: this node holds no layers of {model} now, asked for {:?} of {}",
-            request.layers,
-            request.model
-        ));
+            request.layers, request.model
+        ))));
     }
     let asked = request.layers.start as usize..request.layers.end as usize;
     // The layers asked for in the trunk and in each disk tramo, in order.
     let parts = held.parts(&asked).filter(|_| request.model == model);
     let Some(parts) = parts else {
-        return Err(anyhow!(
+        return Err(anyhow!(Plain(format!(
             "{CACHE_LOST}: this node serves layers {} of {model}, asked for {:?} of {}",
             held.describe_layers(),
             request.layers,
             request.model
-        ));
+        ))));
     };
     // Charge the cache to the PC that asked, not to the coordinator that
     // happened to make the call on its behalf.
     let key = (request.asker, request.session, request.visit);
     let offset = request.offset as usize;
-    sessions.check(key, offset).map_err(|e| anyhow!(e))?;
+    sessions.check(key, offset).map_err(Plain)?;
     // A conversation comes through the same layers from start to end. One that starts
     // over leaves nothing behind in layers it no longer uses, and one that goes on
     // through layers that do not hold it is refused, never answered from what they
     // hold of something else.
     if offset > 0 && !sessions.reaches(key, &parts, offset) {
-        sessions.forget(key);
-        return Err(anyhow!(
+        sessions.forget(key, "these layers do not hold what it has read");
+        return Err(anyhow!(Plain(format!(
             "{CACHE_LOST}: layers {asked:?} do not hold {offset} positions of this session"
-        ));
+        ))));
     }
     // Our clients send a prefill in chunks of `CHUNK` positions, as wide as
     // the model: anything else is refused before it takes room.
     let rows = request.hidden.rows as usize;
     ensure!(
         rows <= CHUNK,
-        "{rows} positions in one call, at most {CHUNK} are taken"
+        Plain(format!(
+            "{rows} positions in one call, at most {CHUNK} are taken"
+        ))
     );
     let cols = request.hidden.cols as usize;
     if let Some(stage) = held.trunk.first() {
         let width = stage.config().width_entering(asked.start);
         ensure!(
             cols == width,
-            "hidden states of {cols} values, layer {} takes {width}",
-            asked.start
+            Plain(format!(
+                "hidden states of {cols} values, layer {} takes {width}",
+                asked.start
+            ))
         );
     }
+    // No conversation goes past the positions of the model, and no turn keeps room
+    // for more.
+    let max_positions = held.max_positions();
+    ensure!(
+        offset + rows <= max_positions,
+        Plain(format!(
+            "{} positions, the model takes {max_positions}",
+            offset + rows
+        ))
+    );
     check_activations(&request.hidden)?;
+    // The blocks check them too, but by then the call has taken room, perhaps
+    // other caches', and a failure forgets the session.
+    let config = (held.trunk.first().map(Stage::config))
+        .or_else(|| held.disk.first().map(|tramo| tramo.layers.config()))
+        .context("no layers to run")?;
+    config
+        .check_positions(positions, offset, rows)
+        .map_err(|err| anyhow!(Plain(format!("bad positions: {err:#}"))))?;
+    let [(fixed, gpu_fixed), (unmarked, gpu_unmarked)] = held.fixed_state_bytes(&parts);
     let call = Call {
         key,
         offset,
         rows,
-        until: request.until as usize,
-        per_position: held.cache_bytes_per_position(&parts),
-        gpu_per_position: held.gpu_cache_bytes_per_position(&parts),
-        max_positions: held.max_positions(),
+        until: (request.until as usize).min(max_positions),
+        costs: Costs {
+            per_position: held.cache_bytes_per_position(&parts),
+            gpu_per_position: held.gpu_cache_bytes_per_position(&parts),
+            fixed,
+            gpu_fixed,
+            unmarked,
+            gpu_unmarked,
+        },
+        max_positions,
     };
     #[cfg(test)]
     if call.until > 0
@@ -2332,18 +2681,20 @@ fn admit_call(
         Err(refused @ Refused::Memory { .. }) => {
             match sessions.gpu_need(&call, request.layers.clone()) {
                 Some(need) => Ok(Admitted::Short(need, refused.to_string())),
-                None => Err(anyhow!("{refused}")),
+                None => Err(anyhow!(Plain(refused.to_string()))),
             }
         }
-        Err(refused) => Err(anyhow!("{refused}")),
+        Err(refused) => Err(anyhow!(Plain(refused.to_string()))),
     }
 }
 
 /// Runs an admitted call through `parts`.
+#[allow(clippy::too_many_arguments)] // what `admit_call` settled, and what it computes with
 fn compute_call(
     held: &Held,
     sessions: &mut Sessions,
     request: StageRequest,
+    positions: Positions,
     remote: &dyn ExpertCompute,
     parts: Vec<Part>,
     commitment: Option<Commitment>,
@@ -2368,21 +2719,23 @@ fn compute_call(
         session.start_over()?;
     }
     let forwarded = panic::catch_unwind(AssertUnwindSafe(|| {
-        held.forward(hidden, offset, session, remote, &parts)
+        held.forward(hidden, offset, &positions, session, remote, &parts)
     }))
     .unwrap_or_else(|panicked| {
-        Err(anyhow!(
-            "the computation panicked: {}",
-            panic_message(&*panicked)
-        ))
+        // The panic's own words may name files of this PC.
+        warn!("the computation panicked: {}", panic_message(&*panicked));
+        Err(anyhow!(Plain(
+            "the computation panicked (details in that node's log)".into()
+        )))
     });
     let out = match forwarded {
         Ok(out) => out,
         Err(e) => {
             // The layers before the failure took the new positions and the
-            // rest did not: the cache no longer holds one conversation.
-            sessions.forget(key);
-            return Err(lost_if_a_helper_was(e));
+            // rest did not: the cache no longer holds one conversation. If a
+            // lost helper did it, `outward` says `CACHE_LOST` first.
+            sessions.forget(key, "a call failed half way through");
+            return Err(e);
         }
     };
     if let Some(commitment) = commitment {
@@ -2393,23 +2746,28 @@ fn compute_call(
     Ok(out)
 }
 
-/// A failure caused by a lost helper, whatever context it gathered on the
-/// way up, says `CACHE_LOST` first, so the client knows to rebuild.
-fn lost_if_a_helper_was(e: anyhow::Error) -> anyhow::Error {
-    let message = format!("{e:#}");
-    if !is_cache_lost(&message) && e.chain().any(|cause| is_cache_lost(&cause.to_string())) {
-        anyhow!("{CACHE_LOST}: {message}")
-    } else {
-        e
-    }
-}
-
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message")
+}
+
+/// The positions of a call as the model takes them.
+pub fn to_positions(positions: StagePositions) -> Positions {
+    match positions {
+        StagePositions::Run(base) => Positions::Run(base),
+        StagePositions::Grid(grid) => Positions::Grid(grid),
+    }
+}
+
+/// The positions of a call as they travel.
+pub fn to_stage_positions(positions: Positions) -> StagePositions {
+    match positions {
+        Positions::Run(base) => StagePositions::Run(base),
+        Positions::Grid(grid) => StagePositions::Grid(grid),
+    }
 }
 
 /// (1, rows, cols) tensor → wire activations.
@@ -2428,18 +2786,20 @@ pub fn to_activations(t: &Tensor) -> Result<Activations> {
 /// send them: no rows, fewer or more values than `rows × cols`, or values that
 /// are not finite.
 pub(crate) fn check_activations(a: &Activations) -> Result<()> {
-    ensure!(a.rows > 0, "bad activations: no rows");
+    ensure!(a.rows > 0, Plain("bad activations: no rows".into()));
     let values = a.rows as usize * a.cols as usize;
     ensure!(
         a.data.len() == values,
-        "bad activations: {} values for {}x{}",
-        a.data.len(),
-        a.rows,
-        a.cols
+        Plain(format!(
+            "bad activations: {} values for {}x{}",
+            a.data.len(),
+            a.rows,
+            a.cols
+        ))
     );
     ensure!(
         a.data.iter().all(|x| x.is_finite()),
-        "bad activations: values that are not finite"
+        Plain("bad activations: values that are not finite".into())
     );
     Ok(())
 }
@@ -2467,6 +2827,15 @@ fn rows_to_tensor(a: Activations, device: &Device) -> Result<Tensor> {
     Tensor::from_vec(a.data, shape, device).map_err(|e| anyhow!("bad activations: {e}"))
 }
 
+/// Why the layers that are not the same count as other layers.
+fn why_other_layers(model: bool, layers: bool) -> &'static str {
+    match (model, layers) {
+        (true, _) => "another model from now on",
+        (false, true) => "other layers from now on",
+        (false, false) => "layers moved between the GPU and the CPU",
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::ops::Range;
@@ -2475,11 +2844,14 @@ pub(crate) mod tests {
 
     use iamule_model::testing::{
         TINY_EXPERTS, TINY_HIDDEN, TINY_LAYERS, TINY_VOCAB, rows, tiny_dense_gguf_of,
-        tiny_mla_gguf, tiny_moe_gguf, tiny_moe_gguf_of,
+        tiny_mla_gguf, tiny_moe_gguf, tiny_moe_gguf_of, tiny_qwen35_mrope_gguf,
     };
-    use iamule_model::{GgufFile, GreedyLm, ModelConfig, NoExperts, SharedLm, StageSpec, generate};
+    use iamule_model::{
+        GgufFile, GreedyLm, ModelConfig, NoExperts, PositionMap, SharedLm, StageSpec, generate,
+    };
     use iamule_net::{
-        Holdings, Multiaddr, Protocol, Tramo, is_cache_lost, is_no_room_memory, node_said,
+        Holdings, Multiaddr, NO_ROOM_QUOTA, Protocol, Tramo, is_cache_lost, is_no_room_memory,
+        node_said,
     };
     use tokio::time::timeout;
 
@@ -2557,8 +2929,11 @@ pub(crate) mod tests {
             offset: 0,
             rows: 5,
             until: 0,
-            per_position: per_position(&parts[0]) + per_position(&parts[1]),
-            gpu_per_position: per_position(&parts[0]),
+            costs: Costs {
+                per_position: per_position(&parts[0]) + per_position(&parts[1]),
+                gpu_per_position: per_position(&parts[0]),
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         sessions.admit(&call, None, now).unwrap();
@@ -2606,8 +2981,11 @@ pub(crate) mod tests {
             offset: 5,
             rows: 1,
             until: 400,
-            per_position: per_position(&parts[0]) + per_position(&parts[1]),
-            gpu_per_position: per_position(&parts[0]),
+            costs: Costs {
+                per_position: per_position(&parts[0]) + per_position(&parts[1]),
+                gpu_per_position: per_position(&parts[0]),
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         let now = Instant::now();
@@ -2638,8 +3016,11 @@ pub(crate) mod tests {
             offset: 0,
             rows: 0,
             until: 0,
-            per_position: 1,
-            gpu_per_position: 1,
+            costs: Costs {
+                per_position: 1,
+                gpu_per_position: 1,
+                ..Default::default()
+            },
             max_positions: 40960,
         };
         let granule = kv::GRANULE;
@@ -2663,8 +3044,10 @@ pub(crate) mod tests {
             offset,
             rows,
             until,
-            per_position,
-            gpu_per_position: 0,
+            costs: Costs {
+                per_position,
+                ..Default::default()
+            },
             max_positions: 40960,
         };
         let mut sessions = Sessions::default();
@@ -2715,8 +3098,11 @@ pub(crate) mod tests {
             offset: 0,
             rows: 5,
             until: 2_000,
-            per_position,
-            gpu_per_position: per_position,
+            costs: Costs {
+                per_position,
+                gpu_per_position: per_position,
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         let needs = per_position * kv::capacity_to(0, 2_000, 4096) as u64;
@@ -2777,8 +3163,11 @@ pub(crate) mod tests {
             offset: 0,
             rows: 5,
             until,
-            per_position,
-            gpu_per_position: per_position,
+            costs: Costs {
+                per_position,
+                gpu_per_position: per_position,
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         let positions = kv::capacity_to(0, 2_000, 4096) as u64;
@@ -2829,7 +3218,15 @@ pub(crate) mod tests {
         let mut request = request_for(0..1, session, 0, hidden(2, session));
         request.until = 64;
         let (reply, answer) = oneshot::channel();
-        worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        let own = false;
+        worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own,
+            })
+            .unwrap();
         answer
     }
 
@@ -2845,6 +3242,16 @@ pub(crate) mod tests {
             ram_per_position: 0,
             in_turn: 0,
         }
+    }
+
+    /// The valve waits for this answer before it reads the GPU's memory again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_says_when_it_gave_its_memory_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = one_layer_worker(&dir);
+        let (done, released) = oneshot::channel();
+        worker.jobs.send(Job::Release(done)).unwrap();
+        released.await.unwrap();
     }
 
     fn one_layer_worker(dir: &tempfile::TempDir) -> Worker {
@@ -2890,6 +3297,64 @@ pub(crate) mod tests {
         worker.jobs.send(Job::Relieved(ask, true)).unwrap();
         assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
         assert!(asked.try_recv().is_err(), "no second ask");
+    }
+
+    /// A turn refused for memory is not under way: a change of models does not wait
+    /// for it, however it was refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_refused_for_memory_is_not_under_way() {
+        for way in ["no planner", "no room made", "client gone", "too late"] {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = one_layer_worker(&dir);
+            let (planner, mut asked) = mpsc::unbounded_channel();
+            if way != "no planner" {
+                worker.jobs.send(Job::Relief(planner)).unwrap();
+            }
+            let answer = short_turn(&worker, 1);
+            let ask = match way {
+                "no planner" => 0,
+                _ => asked.recv().await.unwrap().ask,
+            };
+            match way {
+                "no room made" => worker.jobs.send(Job::Relieved(ask, false)).unwrap(),
+                "client gone" => {
+                    drop(answer);
+                    worker.jobs.send(Job::Relieved(ask, true)).unwrap();
+                }
+                "too late" => {
+                    drop(answer);
+                    worker.jobs.send(Job::Expire).unwrap();
+                }
+                _ => {
+                    answer.await.unwrap().unwrap_err();
+                }
+            }
+            // Served after what was sent before it.
+            worker.caches().await;
+            assert!(!lock(&worker.peers).drain().busy(), "{way}");
+        }
+    }
+
+    /// While the node is closed, layers that move under a turn do not end it: the
+    /// client announces it again along the new chain.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_trunk_while_closed_keeps_the_turns_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let all = 0..TINY_LAYERS as usize;
+        let worker = Worker::spawn(Held::trunk(stage(&path, all, 0..TINY_EXPERTS, false)));
+        let pc = PeerId::random();
+        let turn = |layers: Range<u32>| {
+            let mut request = request_for(layers, 1, 0, hidden(3, 1));
+            request.until = 12;
+            worker.stage(pc, request)
+        };
+        turn(0..TINY_LAYERS).await.unwrap();
+        lock(&worker.peers).drain().close();
+        worker
+            .swap(Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false)))
+            .await;
+        turn(0..1).await.expect("the turn goes on");
     }
 
     /// Issue #196: without a planner (fixed layers) the turn is refused at once.
@@ -2961,8 +3426,10 @@ pub(crate) mod tests {
             offset: 0,
             rows: 1,
             until: 0,
-            per_position: 1,
-            gpu_per_position: 0,
+            costs: Costs {
+                per_position: 1,
+                ..Default::default()
+            },
             max_positions: 8,
         };
         for session in 0..UNMEASURED_SESSIONS as u64 {
@@ -3002,11 +3469,11 @@ pub(crate) mod tests {
         for key in [a, b, c] {
             sessions.get(key, cache);
         }
-        sessions.forget(a);
+        sessions.forget(a, "test");
         assert_eq!(sessions.map.len(), 2);
         sessions.get(b, || panic!("b was kept"));
         sessions.get(c, || panic!("c was kept"));
-        sessions.forget(b);
+        sessions.forget(b, "test");
         assert_eq!(sessions.map.len(), 1);
         assert!(sessions.map.contains_key(&c));
     }
@@ -3078,7 +3545,14 @@ pub(crate) mod tests {
         pub(crate) async fn stage(&self, peer: PeerId, mut request: StageRequest) -> StageResponse {
             request.asker = peer;
             let (reply, answer) = oneshot::channel();
-            self.jobs.send(Job::Stage { request, reply }).unwrap();
+            let own = false;
+            self.jobs
+                .send(Job::Stage {
+                    request,
+                    reply,
+                    own,
+                })
+                .unwrap();
             answer.await.unwrap()
         }
 
@@ -3121,6 +3595,37 @@ pub(crate) mod tests {
             self.jobs.send(Job::Caches(reply)).unwrap();
             status.await.unwrap()
         }
+    }
+
+    /// Before the node starts over, the turns under way go on and new ones are
+    /// refused in words that send the client to another node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_about_to_change_models_takes_no_new_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let whole = stage(&path, 0..TINY_LAYERS as usize, 0..TINY_EXPERTS, false);
+        let worker = Worker::spawn(Held::trunk(whole));
+        let pc = PeerId::random();
+        let turn = |session, offset, until| {
+            let mut request = request(session, offset, hidden(3, session));
+            request.until = until;
+            worker.stage(pc, request)
+        };
+        turn(1, 0, 12).await.unwrap();
+        let drain = lock(&worker.peers).drain();
+        drain.close();
+        let refused = turn(2, 0, 12).await.unwrap_err();
+        assert!(iamule_net::is_no_room_memory(&refused), "{refused}");
+        assert!(refused.contains(CHANGING_MODELS), "{refused}");
+        assert!(drain.busy(), "the first turn");
+        turn(1, 3, 0).await.expect("the turn under way goes on");
+        // Its client says the turn is over.
+        let mut over = request(1, 6, Activations::default());
+        over.until = 0;
+        worker.stage(pc, over).await.unwrap();
+        assert!(!drain.busy());
+        drain.open();
+        turn(2, 0, 12).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3215,7 +3720,15 @@ pub(crate) mod tests {
             let mut request = request_for(0..1, session, 0, hidden(2, session));
             request.asker = who;
             let (reply, answer) = oneshot::channel();
-            worker.jobs.send(Job::Stage { request, reply }).unwrap();
+            let own = false;
+            worker
+                .jobs
+                .send(Job::Stage {
+                    request,
+                    reply,
+                    own,
+                })
+                .unwrap();
             answers.push((session, answer));
         }
         let order = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -3249,7 +3762,15 @@ pub(crate) mod tests {
         request.asker = PeerId::from_bytes(&[0, 2, 1, 1]).unwrap();
         let (reply, answer) = oneshot::channel();
         drop(answer);
-        worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        let own = false;
+        worker
+            .jobs
+            .send(Job::Stage {
+                request,
+                reply,
+                own,
+            })
+            .unwrap();
         assert_eq!(worker.caches().await.conversations, 0);
     }
 
@@ -3350,6 +3871,10 @@ pub(crate) mod tests {
             let mut request = request(session, offset, hidden(rows, session + offset as u64));
             request.asker = pc;
             request.until = until;
+            self.send(request)
+        }
+
+        fn send(&mut self, request: StageRequest) -> Result<(), String> {
             run(
                 &self.held,
                 TINY,
@@ -3361,6 +3886,23 @@ pub(crate) mod tests {
             .result()
             .map(drop)
             .map_err(|e| format!("{e:#}"))
+        }
+
+        /// `call` through `layers` only.
+        fn call_layers(
+            &mut self,
+            layers: Range<u32>,
+            pc: PeerId,
+            session: u64,
+            offset: u32,
+            rows: usize,
+            until: u32,
+        ) -> Result<(), String> {
+            let rows = hidden(rows, session + offset as u64);
+            let mut request = request_for(layers, session, offset, rows);
+            request.asker = pc;
+            request.until = until;
+            self.send(request)
         }
 
         fn holds(&self, pc: PeerId, session: u64) -> bool {
@@ -3455,6 +3997,28 @@ pub(crate) mod tests {
         node.call(pc, 1, 0, 3, 0).unwrap();
         assert!(node.holds(pc, 1));
         assert_eq!(loads.usage().ram.held, node.memory * 2);
+    }
+
+    /// Short of GPU memory, a conversation used lately, perhaps mid-answer, keeps its
+    /// cache while the older ones can go; the memory the caches may take stays.
+    #[test]
+    fn idle_caches_go_before_those_used_lately() {
+        let mut sessions = Sessions {
+            gpu_memory: Some(1 << 30),
+            ..Sessions::default()
+        };
+        let pc = PeerId::random();
+        let (old, recent) = ((pc, 1, 0), (pc, 2, 0));
+        sessions.session(old, Vec::new);
+        sessions.session(recent, Vec::new);
+        let now = Instant::now();
+        sessions.map.get_mut(&old).unwrap().used = now;
+        sessions.map.get_mut(&recent).unwrap().used = now + Duration::from_secs(20);
+        sessions.drop_idle(memory::RECENT_CACHE, now + Duration::from_secs(40));
+        assert!(!sessions.map.contains_key(&old));
+        assert!(sessions.map.contains_key(&recent));
+        sessions.drop_idle(Duration::ZERO, now + Duration::from_secs(40));
+        assert_eq!((sessions.len(), sessions.gpu_memory), (0, Some(1 << 30)));
     }
 
     /// When every layer goes back to the CPU the caches go with them: no GPU
@@ -3568,8 +4132,10 @@ pub(crate) mod tests {
             offset: 0,
             rows: 5,
             until: 0,
-            per_position: 1,
-            gpu_per_position: 0,
+            costs: Costs {
+                per_position: 1,
+                ..Default::default()
+            },
             max_positions: 4096,
         };
         sessions
@@ -3577,6 +4143,206 @@ pub(crate) mod tests {
             .unwrap();
         assert!(sessions.map.contains_key(&known));
         assert!(!sessions.map.contains_key(&other));
+    }
+
+    /// The room a turn announced is for the layers it runs: a call that runs more
+    /// of them is not covered by it.
+    #[test]
+    fn a_commitment_does_not_cover_more_layers_than_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 1);
+        let pc = PeerId::random();
+        let granule = kv::GRANULE as u32;
+        let one = |node: &mut Admitting, offset, rows, until| {
+            node.call_layers(0..1, pc, 1, offset, rows, until)
+        };
+        // Room for one granule of every layer: two of one layer fit in it.
+        one(&mut node, 0, 1, TINY_LAYERS * granule).unwrap();
+        // Up to the announced position, the same layers go on...
+        one(&mut node, 1, 1, 0).unwrap();
+        // ...and all of them, started over, are asked for room again.
+        let err = node.call(pc, 1, 0, kv::GRANULE + 1, 0).unwrap_err();
+        assert!(is_no_room_memory(&err), "{err}");
+    }
+
+    /// A turn that says it ends past the context reserves no more than the context.
+    #[test]
+    fn a_turn_announced_past_the_context_reserves_the_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let mut node = Admitting::new(&path, 1);
+        let max = node.held.max_positions();
+        node.memory = granules(&node.held, max.div_ceil(kv::GRANULE) as u64);
+        let pc = PeerId::random();
+        node.call(pc, 1, 0, 3, u32::MAX).unwrap();
+        let per_position = node.memory / max as u64;
+        assert_eq!(node.sessions.taken(), max as u64 * per_position);
+    }
+
+    /// No call takes a conversation past the positions of the model.
+    #[test]
+    fn a_call_past_the_context_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 1);
+        node.memory = u64::MAX;
+        let pc = PeerId::random();
+        let max = node.held.max_positions();
+        for offset in (0..max).step_by(CHUNK) {
+            let rows = CHUNK.min(max - offset);
+            node.call(pc, 1, offset as u32, rows, 0).unwrap();
+        }
+        let held = node.sessions.bytes();
+        let err = node.call(pc, 1, max as u32, 1, 0).unwrap_err();
+        assert!(err.contains("positions"), "{err}");
+        assert_eq!(node.sessions.bytes(), held);
+        assert!(node.holds(pc, 1));
+    }
+
+    /// A PC that never announces a turn answers for its share like the others.
+    #[test]
+    fn a_session_that_never_announced_is_held_to_its_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 4);
+        let (a, b) = (PeerId::random(), PeerId::random());
+        node.call(b, 1, 0, 3, 0).unwrap();
+        let granule = kv::GRANULE;
+        let refused = (0..8).find_map(|i| node.call(a, 1, (i * granule) as u32, granule, 0).err());
+        let err = refused.expect("A takes B's cache");
+        assert!(err.contains(NO_ROOM_QUOTA), "{err}");
+        assert!(node.holds(b, 1));
+    }
+
+    /// A turn that announced keeps being treated as announced once its
+    /// reservation lapsed (a slow chain).
+    #[test]
+    fn a_turn_whose_reservation_lapsed_is_not_refused_for_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 4);
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let granule = kv::GRANULE as u32;
+        node.call(a, 1, 0, 3, 3 * granule).unwrap();
+        node.sessions
+            .release(Instant::now() + admission::COMMIT_IDLE + Duration::from_secs(1));
+        node.call(b, 1, 0, 3, 0).unwrap();
+        node.call(b, 2, 0, 3, 0).unwrap();
+        for offset in [3, granule, 2 * granule] {
+            let rows = (granule - offset % granule) as usize;
+            node.call(a, 1, offset, rows, 0).unwrap();
+        }
+    }
+
+    /// The fixed state of linear layers takes memory too: it is charged, for the
+    /// calls of a turn that announces nothing and for one that does.
+    #[test]
+    fn the_fixed_state_of_linear_layers_is_charged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TINY);
+        std::fs::write(&path, iamule_model::testing::tiny_qwen35_dense_gguf()).unwrap();
+        let held = Held::trunk(stage(&path, 0..4, 0..0, false));
+        let fixed = held.trunk[0].config().fixed_state_bytes(0..3);
+        assert!(fixed > 0);
+        let memory = 6 * fixed;
+        let mut sessions = Sessions::default();
+        let pc = PeerId::random();
+        let call = |sessions: &mut Sessions, session, rows, until| {
+            let mut request = request_for(0..3, session, 0, hidden(rows, session));
+            request.asker = pc;
+            request.until = until;
+            run(&held, TINY, sessions, request, &NoExperts, Some(memory)).result()
+        };
+        call(&mut sessions, 100, 1, 1000).unwrap();
+        assert!(sessions.map[&(pc, 100, 0)].commitment.unwrap().bytes >= fixed);
+        for session in 0..8 {
+            let _ = call(&mut sessions, session, 16, 0);
+            assert!(
+                sessions.bytes() <= memory,
+                "{} held of {memory} after session {session}",
+                sessions.bytes()
+            );
+        }
+    }
+
+    /// A short call that opens a turn asks for a copy of the recurrent state per row:
+    /// a turn that fits with one copy is still taken.
+    #[test]
+    fn a_turn_that_fits_is_not_refused_for_the_marks_of_its_first_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TINY);
+        std::fs::write(&path, iamule_model::testing::tiny_qwen35_dense_gguf()).unwrap();
+        let held = Held::trunk(stage(&path, 0..4, 0..0, false));
+        let fixed = held.trunk[0].config().fixed_state_bytes(0..3);
+        let pc = PeerId::random();
+        let turn = |rows, memory| {
+            let mut sessions = Sessions::default();
+            let mut request = request_for(0..3, 1, 0, hidden(rows, 1));
+            request.asker = pc;
+            request.until = 16;
+            let done = run(
+                &held,
+                TINY,
+                &mut sessions,
+                request,
+                &NoExperts,
+                Some(memory),
+            )
+            .result()
+            .map_err(|e| format!("{e:#}"));
+            done.map(|_| sessions.map[&(pc, 1, 0)].granted.unwrap().bytes)
+        };
+        let one_row = turn(1, u64::MAX).unwrap();
+        turn(16, one_row + fixed).unwrap();
+        let err = turn(16, one_row - 1).unwrap_err();
+        assert!(is_no_room_memory(&err), "{err}");
+    }
+
+    /// A recurrent layer cannot go back before its last call: the node says it lost
+    /// the cache, and the conversation starts over.
+    #[test]
+    fn rolling_back_too_far_says_the_cache_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TINY);
+        std::fs::write(&path, iamule_model::testing::tiny_qwen35_dense_gguf()).unwrap();
+        let held = Held::trunk(stage(&path, 0..4, 0..0, false));
+        let mut sessions = Sessions::default();
+        let pc = PeerId::random();
+        let mut call = |offset, rows| {
+            let mut request = request_for(0..3, 1, offset, hidden(rows, 1));
+            request.asker = pc;
+            run(&held, TINY, &mut sessions, request, &NoExperts, None).result()
+        };
+        call(0, 20).unwrap();
+        let said = outward(&call(10, 1).unwrap_err());
+        assert!(is_cache_lost(&said), "{said}");
+        call(0, 11).unwrap();
+    }
+
+    /// A Mamba2 layer keeps no marks: its state is charged once.
+    #[test]
+    fn the_state_of_mamba2_layers_is_charged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TINY);
+        std::fs::write(&path, iamule_model::testing::tiny_nemotron_h_gguf()).unwrap();
+        let held = Held::trunk(stage(&path, 0..4, 0..TINY_EXPERTS, false));
+        let fixed = held.trunk[0].config().fixed_state_bytes(0..4);
+        assert!(fixed > 0);
+        let per_position = held.cache_bytes_per_position(&held.parts(&(0..4)).unwrap());
+        let reserved = kv::capacity_to(0, 16, held.max_positions()) as u64;
+        let mut sessions = Sessions::default();
+        let mut request = request_for(0..4, 1, 0, hidden(1, 1));
+        request.until = 16;
+        let asker = request.asker;
+        run(
+            &held,
+            TINY,
+            &mut sessions,
+            request,
+            &NoExperts,
+            Some(u64::MAX),
+        )
+        .result()
+        .unwrap();
+        let granted = sessions.map[&(asker, 1, 0)].granted.unwrap();
+        assert_eq!(granted.bytes, per_position * reserved + fixed);
     }
 
     #[test]
@@ -3951,6 +4717,136 @@ pub(crate) mod tests {
         .expect("in time");
     }
 
+    /// The tiny dense Qwen3.5 with M-RoPE sections, in a directory of its own as `TINY`.
+    fn mrope_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TINY);
+        std::fs::write(&path, tiny_qwen35_mrope_gguf()).unwrap();
+        (dir, path)
+    }
+
+    /// Text with a 2x2 picture from row 2: 4 rows, 2 positions.
+    fn small_picture() -> PositionMap {
+        let mut map = PositionMap::default();
+        let grid = vec![[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]];
+        map.push(2, grid, 2).unwrap();
+        map
+    }
+
+    /// The call of `rows` of session 1, at the positions `map` gives them.
+    fn media_call(rows: Range<usize>, map: &PositionMap) -> StageRequest {
+        let offset = rows.start as u32;
+        StageRequest {
+            positions: to_stage_positions(map.of(rows.clone())),
+            ..call(0..4, 1, offset, rows.len())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stage_call_takes_its_media_positions() {
+        let (_dir, path) = mrope_file();
+        let node = Worker::spawn(in_memory(&path, 0..4));
+        let (peer, map) = (PeerId::random(), small_picture());
+        let request = media_call(0..8, &map);
+        assert!(matches!(request.positions, StagePositions::Grid(_)));
+
+        let memory = stage(&path, 0..4, 0..0, false);
+        let input = to_tensor(request.hidden.clone(), &Device::Cpu).unwrap();
+        let out = memory
+            .forward_layers_at(
+                &input,
+                0,
+                &map.of(0..8),
+                &mut memory.new_cache(),
+                &NoExperts,
+                0..4,
+            )
+            .unwrap();
+        let want = to_activations(&out).unwrap();
+
+        let got = answer(&node, peer, request).await.unwrap();
+        assert_eq!(got.data, want.data);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_media_positions_are_refused_and_leave_the_session_alone() {
+        let (_dir, path) = mrope_file();
+        let node = Worker::spawn(in_memory(&path, 0..4));
+        let peer = PeerId::random();
+        let max = ModelConfig::read(&path).unwrap().max_positions() as u32;
+        answer(&node, peer, call(0..4, 1, 0, 5)).await.unwrap();
+        for grid in [vec![[0; 3]; 3], vec![[0; 3], [0, max, 0]]] {
+            let request = StageRequest {
+                positions: StagePositions::Grid(grid),
+                ..call(0..4, 1, 5, 2)
+            };
+            let err = answer(&node, peer, request).await.unwrap_err();
+            assert!(err.contains("bad positions"), "{err}");
+        }
+        answer(&node, peer, call(0..4, 1, 5, 2)).await.unwrap();
+    }
+
+    /// A model without M-RoPE refuses a grid before anything is touched: the
+    /// session goes on. In memory and from disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_positions_a_model_cannot_take_are_refused_at_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let all = 0..TINY_LAYERS as usize;
+        for held in [in_memory(&path, all.clone()), disk_only(&path, all)] {
+            let node = Worker::spawn(held);
+            let peer = PeerId::random();
+            answer(&node, peer, call(0..TINY_LAYERS, 1, 0, 5))
+                .await
+                .unwrap();
+            let request = StageRequest {
+                positions: StagePositions::Grid(vec![[0; 3]; 2]),
+                ..call(0..TINY_LAYERS, 1, 5, 2)
+            };
+            let err = answer(&node, peer, request).await.unwrap_err();
+            assert!(err.contains("bad positions"), "{err}");
+            answer(&node, peer, call(0..TINY_LAYERS, 1, 5, 2))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn media_positions_count_as_bytes_waiting() {
+        let text = call(0..TINY_LAYERS, 1, 0, 2);
+        let states = activation_bytes(&text.hidden);
+        assert_eq!(request_bytes(&text), states);
+        let media = StageRequest {
+            positions: StagePositions::Grid(vec![[0; 3]; 2]),
+            ..text
+        };
+        assert_eq!(request_bytes(&media), states + 24);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_positions_cross_a_trunk_in_two_parts_and_a_disk_tramo() {
+        let (_dir, path) = mrope_file();
+        let two = Held::in_parts(vec![
+            stage(&path, 0..2, 0..0, false),
+            stage(&path, 2..4, 0..0, false),
+        ])
+        .unwrap();
+        let runs = Arc::new(DiskRuns::default());
+        let disk = and_disk(in_memory(&path, 0..2), &path, 2..4, runs);
+        let memory = Worker::spawn(in_memory(&path, 0..4));
+        let others = [Worker::spawn(two), Worker::spawn(disk)];
+        let (peer, map) = (PeerId::random(), small_picture());
+        // The second call starts inside the picture.
+        for rows in [0..4, 4..8, 8..9] {
+            let want = answer(&memory, peer, media_call(rows.clone(), &map)).await;
+            let want = want.unwrap();
+            for node in &others {
+                let got = answer(node, peer, media_call(rows.clone(), &map)).await;
+                assert_eq!(got.unwrap().data, want.data, "rows {rows:?}");
+            }
+        }
+    }
+
     /// How far logits on a GPU may be from those on the CPU, as a share of the largest
     /// one: candle's CUDA kernels round differently (Qwen3-4B, measured: 5 % with half
     /// its layers on the GPU, 10 % with all of them).
@@ -4039,7 +4935,14 @@ pub(crate) mod tests {
             let session =
                 sessions.session(key, || mixed.trunk.iter().map(Stage::new_cache).collect());
             let got = mixed
-                .forward(hidden, offset, session, remote, &parts)
+                .forward(
+                    hidden,
+                    offset,
+                    &Positions::Run(offset as u32),
+                    session,
+                    remote,
+                    &parts,
+                )
                 .unwrap();
             let got = ends.logits(&got.to_device(&Device::Cpu).unwrap()).unwrap();
             worst = worst.max(largest(&(&want - &got).unwrap()));
@@ -4887,6 +5790,8 @@ pub(crate) mod tests {
         /// Free disk; 0 is more than any test fills.
         pub disk: AtomicU64,
         pub total: u64,
+        /// Reserved and unused: free once released.
+        pub reserved: AtomicU64,
         /// Readings fail, as on a system that does not report them.
         pub broken: AtomicBool,
     }
@@ -4922,6 +5827,10 @@ pub(crate) mod tests {
         }
         fn total_ram(&self) -> Result<u64> {
             Ok(self.total)
+        }
+        fn release(&self) {
+            let reserved = self.reserved.swap(0, Ordering::Relaxed);
+            self.free.fetch_add(reserved, Ordering::Relaxed);
         }
     }
 
@@ -5209,6 +6118,7 @@ pub(crate) mod tests {
             offset,
             until: 0,
             hidden,
+            positions: StagePositions::Run(offset),
         }
     }
 
@@ -5281,9 +6191,7 @@ pub(crate) mod tests {
         let mut call = |session, offset: u32, n, seed| {
             let mut request = request(session, offset, hidden(n, seed));
             request.asker = peer;
-            run(&trunk, TINY, &mut sessions, request, &remote, None)
-                .result()
-                .map_err(|e| format!("{e:#}"))
+            run(&trunk, TINY, &mut sessions, request, &remote, None).result()
         };
         call(1, 0, 3, 1).unwrap();
         call(7, 0, 3, 2).unwrap();
@@ -5293,10 +6201,10 @@ pub(crate) mod tests {
         // A helper goes away at the last layer, after the first one took
         // position 4: the call fails as a lost cache...
         remote.trouble_at(TINY_LAYERS - 1, Trouble::HelperLost);
-        let err = call(1, 4, 1, 4).unwrap_err();
+        let err = outward(&call(1, 4, 1, 4).unwrap_err());
         assert!(is_cache_lost(&err), "{err}");
         // ...and so does any try to go on, though the helper is back.
-        let err = call(1, 4, 1, 4).unwrap_err();
+        let err = outward(&call(1, 4, 1, 4).unwrap_err());
         assert!(is_cache_lost(&err), "{err}");
         // The other session is untouched; the lost one starts over.
         call(7, 3, 1, 5).unwrap();
@@ -5305,11 +6213,12 @@ pub(crate) mod tests {
         // Any other failure also forgets the session, and says what it was.
         remote.trouble_at(0, Trouble::Broken);
         let err = call(7, 4, 1, 7).unwrap_err();
+        let why = format!("{err:#}");
         assert!(
-            !is_cache_lost(&err) && err.contains("something broke"),
-            "{err}"
+            !is_cache_lost(&outward(&err)) && why.contains("something broke"),
+            "{why}"
         );
-        assert!(is_cache_lost(&call(7, 4, 1, 7).unwrap_err()));
+        assert!(is_cache_lost(&outward(&call(7, 4, 1, 7).unwrap_err())));
         call(1, 5, 1, 8).unwrap();
     }
 
@@ -5319,7 +6228,9 @@ pub(crate) mod tests {
         let (trunk, remote) = split_tiny(&tiny_file(&dir));
         let remote = Arc::new(remote);
         let worker = Worker::with_remote(trunk, remote.clone());
-        let experts = ExpertLane::new(worker.shared.clone(), Arc::new(AtomicU64::new(0)));
+        let drain: Arc<Drain> = Arc::default();
+        let rtt = Arc::new(AtomicU64::new(0));
+        let experts = ExpertLane::new(worker.shared.clone(), rtt, drain.clone());
         let peer = PeerId::random();
         let stage = |session, offset, n, seed| {
             worker.stage(peer, request(session, offset, hidden(n, seed)))
@@ -5478,14 +6389,17 @@ pub(crate) mod tests {
                 layers: trunk.layers.clone(),
             }],
             asker: PeerId::random(),
+            conversation: None,
             session,
             timing: Default::default(),
             finder: None,
             turn: Default::default(),
             mtp: None,
             audit: None,
+            audited: false,
             seen: Vec::new(),
             whole: Default::default(),
+            media: Default::default(),
         }
     }
 
@@ -6480,14 +7394,17 @@ pub(crate) mod tests {
                 layers: on.layers.clone(),
             }],
             asker: PeerId::random(),
+            conversation: None,
             session: crate::client::new_session(),
             timing: Default::default(),
             finder,
             turn: Default::default(),
             mtp: None,
             audit: None,
+            audited: false,
             seen: Vec::new(),
             whole: Default::default(),
+            media: Default::default(),
         };
         let draft = SharedLm::new(Arc::new(stage(path, 0..layers, 0..TINY_EXPERTS, true)));
         Conversation::new(target, draft)
@@ -6530,6 +7447,75 @@ pub(crate) mod tests {
         assert_eq!(second.tokens, say(&mut fresh, &prompt2).await.tokens);
     }
 
+    /// What `work` logs.
+    fn logged(work: impl FnOnce()) -> String {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        struct Into(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Into {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                lock(&self.0).extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let into = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Into(into.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, work);
+        String::from_utf8(lock(&written).clone()).unwrap()
+    }
+
+    #[test]
+    fn dropping_a_conversation_is_logged_with_why_and_no_whole_id() {
+        let pc = PeerId::random();
+        let key = (pc, 77_000_111, 0);
+        let mut sessions = Sessions::default();
+        let log = logged(|| {
+            sessions.session(key, Vec::new);
+            sessions.forget(key, "a call failed half way through");
+            // Nothing held: nothing to say.
+            sessions.forget(key, "twice");
+            sessions.check(key, 5632).unwrap_err();
+            sessions.session(key, Vec::new);
+            sessions.expire(Instant::now() + 2 * SESSION_TTL, SESSION_TTL);
+        });
+        assert!(
+            log.contains("conversation memory dropped: a call failed half way through"),
+            "{log}"
+        );
+        assert!(!log.contains("twice"), "{log}");
+        assert!(log.contains("conversation memory not held"), "{log}");
+        assert!(log.contains("unused for 30 minutes"), "{log}");
+        assert!(log.contains(&short_peer(&pc)), "{log}");
+        assert!(!log.contains(&pc.to_string()), "{log}");
+        assert!(!log.contains("77000111"), "{log}");
+        assert_eq!(
+            why_other_layers(false, false),
+            "layers moved between the GPU and the CPU"
+        );
+    }
+
+    #[test]
+    fn refusals_do_not_fill_the_log() {
+        let mut sessions = Sessions::default();
+        let (pc, start) = (PeerId::random(), Instant::now());
+        assert_eq!(sessions.refusal_to_log(pc, start), Some(0));
+        assert_eq!(sessions.refusal_to_log(pc, start), None);
+        assert_eq!(sessions.refusal_to_log(pc, start), None);
+        let later = start + REFUSAL_LOG_EVERY;
+        assert_eq!(sessions.refusal_to_log(pc, later), Some(2));
+        let logged = (0..1000)
+            .filter(|_| sessions.refusal_to_log(PeerId::random(), later).is_some())
+            .count();
+        assert_eq!(logged, REFUSALS_LOGGED - 1);
+        let after = later + REFUSAL_LOG_EVERY;
+        assert_eq!(sessions.refusal_to_log(PeerId::random(), after), Some(0));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_that_lost_the_conversation_recomputes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -6562,8 +7548,14 @@ pub(crate) mod tests {
             layers: b.layers.clone(),
         }];
         let prompt2 = then(&prompt1, &first.tokens, &[4, 4, 9]);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let notes = heard.clone();
+        let restarts = crate::remote::Restarts::new(move |note| lock(&notes).push(note));
+        c.target.inner.turn.tell_restarts(Some(restarts));
         let second = say(&mut c, &prompt2).await;
         assert_eq!(second.rebuilds, 1);
+        let note = format!("{} (1 of 3)", iamule_control::STARTING_OVER);
+        assert_eq!(*lock(&heard), [note]);
         // Computed again from the start: nothing came from a cache.
         assert_eq!(second.reused, 0);
         let mut fresh = tiny_conversation(&path, &a, &[&a], None).await;
@@ -6636,6 +7628,7 @@ pub(crate) mod tests {
                 role: "user".into(),
                 content: "t1 t2 t3 t4".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             }];
             let prepared = (client.prepare(Arc::new(move |_| question.clone()), Some(4), None))
                 .await
@@ -6669,7 +7662,7 @@ pub(crate) mod tests {
         use crate::ladder::{Ladder, offer_units};
         use crate::models::ModelId;
         use crate::peers::peer_key;
-        use crate::router::{Weight, pick};
+        use crate::router::pick;
         use iamule_net::OFFER_UNIT;
 
         let dir = tempfile::tempdir().unwrap();
@@ -6686,7 +7679,7 @@ pub(crate) mod tests {
         let capable = PeerId::random();
         let capable2 = PeerId::random();
         let fast = PeerId::random();
-        let peers = [(capable, 2, 80), (capable2, 2, 50), (fast, 4, 38)];
+        let peers = [(capable, 2, 80), (capable2, 2, 50), (fast, 4, 50)];
         {
             let mut table = lock(asker.peers().as_ref());
             for &(peer, rung, offer) in &peers {
@@ -6730,11 +7723,11 @@ pub(crate) mod tests {
         let ready = asker.ready(&[ModelId::Qwen3_14b, ModelId::Qwen3_4b]);
         assert_eq!(ready, [ModelId::Qwen3_14b, ModelId::Qwen3_4b]);
 
-        let light = pick(Weight::Light, &ready, |_| false).unwrap();
-        assert_eq!(light.model, ModelId::Qwen3_4b);
+        let best = pick(&ready, |_| false).unwrap();
+        assert_eq!(best.model, ModelId::Qwen3_14b);
 
-        let heavy = pick(Weight::Heavy, &ready, |_| false).unwrap();
-        assert_eq!(heavy.model, ModelId::Qwen3_14b);
+        let relief = pick(&ready, |model| model == ModelId::Qwen3_14b).unwrap();
+        assert_eq!(relief.model, ModelId::Qwen3_4b);
     }
 
     /// A node that just failed as a coordinator is left out of the chains of
@@ -6778,6 +7771,7 @@ pub(crate) mod tests {
                 role: "user".into(),
                 content: "t1 t2 t3 t4".into(),
                 reasoning_content: None,
+                images: Vec::new(),
             }];
             let prepared = (client.prepare(Arc::new(move |_| question.clone()), Some(4), None))
                 .await
@@ -6883,5 +7877,29 @@ pub(crate) mod tests {
         assert_eq!(second.rebuilds, 1);
         let mut fresh = tiny_conversation(&path, &a, &[&a], None).await;
         assert_eq!(second.tokens, say(&mut fresh, &prompt2).await.tokens);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expert_call_counts_as_an_answer_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = stage(
+            &tiny_file(&dir),
+            0..TINY_LAYERS as usize,
+            0..TINY_EXPERTS,
+            false,
+        );
+        let worker = Worker::spawn(Held::trunk(whole));
+        let drain: Arc<Drain> = Arc::default();
+        let rtt = Arc::new(AtomicU64::new(0));
+        let experts = ExpertLane::new(worker.shared.clone(), rtt, drain.clone());
+        assert!(!drain.busy());
+        let (reply, _answer) = oneshot::channel();
+        let request = ExpertRequest {
+            model: TINY.into(),
+            layer: 0,
+            work: Vec::new(),
+        };
+        experts.answer(PeerId::random(), request, reply);
+        assert!(drain.busy());
     }
 }

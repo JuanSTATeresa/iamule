@@ -32,6 +32,17 @@ function Get-LocalToken {
     if (Test-Path -LiteralPath $file) { (Get-Content -Raw -LiteralPath $file).Trim() } else { '' }
 }
 
+# The agents routes only answer the panel and the app: its Origin and the local token.
+# A call that sets its own Origin is left as it is.
+function Add-PanelHeaders([string]$path, [hashtable]$headers) {
+    if ($path -like '/api/agents*' -and -not $headers.ContainsKey('Origin')) {
+        $headers = $headers.Clone()
+        $headers['Origin'] = 'http://127.0.0.1:4666'
+        $headers['x-iamule-local'] = Get-LocalToken
+    }
+    $headers
+}
+
 function Get-FreePort {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()

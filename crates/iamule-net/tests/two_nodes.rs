@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -306,6 +306,7 @@ fn question(model: &str) -> ChatRequest {
             role: "user".into(),
             content: "Hola".into(),
             reasoning_content: None,
+            images: Vec::new(),
         }],
         max_tokens: Some(16),
         stop: vec![],
@@ -350,11 +351,14 @@ async fn assert_chat_streams_in_order(listen: &str) {
         while let Some(event) = a_events.recv().await {
             if let NetEvent::ChatRequest {
                 peer,
+                own,
                 request,
                 reply,
             } = event
             {
                 assert_eq!(peer, b_id);
+                // It dialed loopback: a client of this PC.
+                assert!(own);
                 assert_eq!(request, question("model.gguf"));
                 for chunk in sent.clone() {
                     reply.send(chunk).await.unwrap();
@@ -680,4 +684,105 @@ async fn a_receipt_to_a_peer_that_is_not_there_fails_without_losing_the_work() {
         a.ledger().account(&b.peer_id()).confirmed == 4
     })
     .await;
+}
+
+/// What a node holds in memory to answer is bounded, whoever does not read it.
+#[tokio::test]
+async fn piece_requests_unanswered_beyond_the_limit_are_refused_at_once() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    let mut asking = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let (b, a) = (b.clone(), a.peer_id());
+        asking.spawn(async move { b.piece(a, piece_request(10)).await });
+    }
+    let refused = timeout(Duration::from_secs(5), asking.join_next())
+        .await
+        .expect("one is refused without waiting")
+        .unwrap()
+        .unwrap();
+    let said = refused.unwrap_err().to_string();
+    assert!(said.contains("pieces-busy"), "{said}");
+
+    // Answering those in hand gives their places back.
+    let mut in_hand = 0;
+    while in_hand < 4 {
+        let event = timeout(Duration::from_secs(5), a_events.recv()).await;
+        if let Some(NetEvent::PieceRequest { reply, .. }) = event.unwrap() {
+            reply.send(Ok(vec![0; 10])).unwrap();
+            in_hand += 1;
+        }
+    }
+    while let Some(answer) = asking.join_next().await {
+        answer.unwrap().unwrap();
+    }
+    serve_pieces(a_events, b.peer_id());
+    b.piece(a.peer_id(), piece_request(10)).await.unwrap();
+}
+
+/// Relays UDP to `to`, each packet 100 ms late each way.
+fn slow_line(to: std::net::SocketAddr) -> u16 {
+    use std::net::UdpSocket;
+    const DELAY: Duration = Duration::from_millis(100);
+
+    let near = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let far = UdpSocket::bind("127.0.0.1:0").unwrap();
+    near.set_nonblocking(true).unwrap();
+    far.set_nonblocking(true).unwrap();
+    let port = near.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut client = None;
+        let mut on_the_way = std::collections::VecDeque::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            while let Ok((n, from)) = near.recv_from(&mut buf) {
+                client = Some(from);
+                on_the_way.push_back((Instant::now(), true, buf[..n].to_vec()));
+            }
+            while let Ok((n, _)) = far.recv_from(&mut buf) {
+                on_the_way.push_back((Instant::now(), false, buf[..n].to_vec()));
+            }
+            while on_the_way
+                .front()
+                .is_some_and(|(at, ..)| at.elapsed() >= DELAY)
+            {
+                let (_, out, packet) = on_the_way.pop_front().unwrap();
+                let _ = match client {
+                    _ if out => far.send_to(&packet, to),
+                    Some(client) => near.send_to(&packet, client),
+                    None => continue,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    port
+}
+
+/// The request goes along with the protocol it proposes, instead of waiting
+/// for the peer to accept it first.
+#[tokio::test]
+async fn a_stage_call_costs_one_round_trip() {
+    const LISTEN: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
+    let (a, mut a_events) = spawn(local_config(LISTEN, vec![])).unwrap();
+    let addr = listening(&mut a_events).await.to_string();
+    let port: u16 = addr.split('/').nth(4).unwrap().parse().unwrap();
+    let port = slow_line(([127, 0, 0, 1], port).into());
+    let slow = format!("/ip4/127.0.0.1/udp/{port}/quic-v1");
+    let (b, mut b_events) = spawn(local_config(LISTEN, vec![slow.parse().unwrap()])).unwrap();
+    wait_for(
+        &mut b_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == a.peer_id()),
+    )
+    .await;
+    serve_doubling_stage(a_events, b.peer_id());
+
+    let mut fastest = Duration::MAX;
+    for offset in 0..5 {
+        let sent = Instant::now();
+        b.forward(a.peer_id(), request(offset)).await.unwrap();
+        fastest = fastest.min(sent.elapsed());
+    }
+    // One round trip is 200 ms, two are 400.
+    assert!(fastest >= Duration::from_millis(200), "{fastest:?}");
+    assert!(fastest < Duration::from_millis(320), "{fastest:?}");
 }
