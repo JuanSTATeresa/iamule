@@ -40,6 +40,8 @@ mod memory;
 mod models;
 mod models_dir;
 mod node;
+#[allow(dead_code)] // Wired by the PDF task.
+mod pdf_images;
 mod peers;
 mod pieces;
 mod plan;

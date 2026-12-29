@@ -18,6 +18,8 @@ candle-transformers = "0.11.1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures = "0.3.34"
 getrandom = "0.3.4"
+# Draws scanned PDF pages; pure Rust.
+hayro = "0.10.0"
 iamule-control = { path = "../iamule-control" }
 iamule-model = { path = "../iamule-model" }
 libloading = "0.9.1"
