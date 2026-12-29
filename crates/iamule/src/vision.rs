@@ -838,4 +838,83 @@ mod tests {
             elapsed_s.as_secs_f32()
         );
     }
+
+    /// Prints the `clip.*` and naming metadata of a vision file, the width of its
+    /// text model and the result of the width and deepstack check (not of `Vision::open`).
+    fn print_header(mmproj: &Path, text_gguf: &Path) {
+        let content = match read_gguf(mmproj) {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("unreadable: {err:#}");
+                return;
+            }
+        };
+        let mut keys: Vec<_> = content
+            .metadata
+            .keys()
+            .filter(|k| {
+                k.starts_with("clip.")
+                    || ["general.architecture", "general.name", "general.license"]
+                        .contains(&k.as_str())
+            })
+            .collect();
+        keys.sort();
+        for key in keys {
+            let value = &content.metadata[key];
+            match value {
+                Value::Array(items) if key == "clip.vision.is_deepstack_layers" => eprintln!(
+                    "any deepstack = {}",
+                    items.iter().any(|v| v.to_bool().unwrap_or(false))
+                ),
+                Value::Array(_)
+                    if key == "clip.vision.image_mean" || key == "clip.vision.image_std" =>
+                {
+                    eprintln!("{key} = {value:?}")
+                }
+                Value::Array(items) => eprintln!("{key} = [{} items]", items.len()),
+                Value::String(text) => eprintln!("{key} = {text}"),
+                other => eprintln!("{key} = {other:?}"),
+            }
+        }
+        match read_vocab_header(text_gguf) {
+            Ok(header) => {
+                eprintln!("text width = {}", header.width);
+                match check_mmproj(mmproj, header.width) {
+                    Ok(()) => eprintln!("width and deepstack check: ok"),
+                    Err(err) => eprintln!("width and deepstack check: failed: {err:#}"),
+                }
+            }
+            Err(err) => eprintln!("text GGUF absent: {err:#}"),
+        }
+    }
+
+    /// Reads the header of every pinned, unconnected vision file in the test models
+    /// directory and prints what the task that connects each family needs to know.
+    #[test]
+    #[ignore]
+    fn unconnected_vision_headers_match_their_pins() {
+        use clap::ValueEnum;
+        let dir = crate::models::test_models_dir();
+        let mut missing = Vec::new();
+        for id in crate::models::ModelId::value_variants() {
+            let Some(file) = id.unconnected_mmproj() else {
+                continue;
+            };
+            let path = dir.join(file.name);
+            let problem = match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() == file.size => {
+                    eprintln!("== {id}: {}", file.name);
+                    print_header(&path, &dir.join(id.file().name));
+                    continue;
+                }
+                Ok(meta) => format!("{} bytes", meta.len()),
+                Err(err) => err.to_string(),
+            };
+            missing.push(format!(
+                "{}: {problem}, expected {} bytes",
+                file.name, file.size
+            ));
+        }
+        assert!(missing.is_empty(), "vision files not ready: {missing:#?}");
+    }
 }

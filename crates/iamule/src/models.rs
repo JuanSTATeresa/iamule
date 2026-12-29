@@ -190,6 +190,14 @@ pub const SAGE_EVOLVE_35B: ModelFile = ModelFile {
     sha256: "b416482542d4f8c6477869e5b9ed2c0647874826a33494481f81ff7cbaf0c974",
 };
 
+/// Vision projector for Sage-Evolve-35B (MIT, bartowski's f16 mmproj). Not connected yet.
+pub const SAGE_EVOLVE_35B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Sage-Evolve-35B-f16.gguf",
+    url: "https://huggingface.co/bartowski/Sage-Evolve-35B-GGUF/resolve/main/mmproj-Sage-Evolve-35B-f16.gguf",
+    size: 899_283_264,
+    sha256: "b1156c57d1ed2c9b5a9ac0e1fb61e67d7cf4e526b22bc6169bf575db0fd84303",
+};
+
 /// Sage-Evolve-35B's own `tokenizer.json` (other bytes than Qwen3.5's).
 pub const SAGE_EVOLVE_35B_TOKENIZER: ModelFile = ModelFile {
     name: "Sage-Evolve-35B-tokenizer.json",
@@ -432,6 +440,14 @@ pub const INKLING2_MINI: ModelFile = ModelFile {
     sha256: "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
 };
 
+/// Vision projector for Inkling-2-Mini (Apache-2.0, unsloth's F16 mmproj). Not connected yet.
+pub const INKLING2_MINI_MMPROJ: ModelFile = ModelFile {
+    name: "Inkling-2-Mini-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 639_348_160,
+    sha256: "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+};
+
 pub const INKLING2_TOKENIZER: ModelFile = ModelFile {
     name: "Inkling-2-Mini-tokenizer.json",
     url: "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/tokenizer.json",
@@ -474,6 +490,14 @@ pub const GEMMA4_26B_A4B: ModelFile = ModelFile {
     sha256: "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
 };
 
+/// Vision projector for Gemma 4 26B A4B (Apache-2.0 under the Gemma 4 terms, unsloth's F16 mmproj). Not connected yet.
+pub const GEMMA4_26B_A4B_MMPROJ: ModelFile = ModelFile {
+    name: "gemma-4-26B-A4B-it-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 1_193_058_784,
+    sha256: "418a6d8723067cd712235facbbc5cba6c8fbbd413fc1292d2aace5a027d5a42f",
+};
+
 /// NVIDIA Nemotron 3.5 Bolt E4B (openmdw-1.1): `gemma4` with per-layer
 /// embeddings and keys shared by its last 18 layers. unsloth's UD-Q4_K_XL.
 pub const NEMOTRON_BOLT_E4B: ModelFile = ModelFile {
@@ -481,6 +505,14 @@ pub const NEMOTRON_BOLT_E4B: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
     size: 5_060_482_240,
     sha256: "84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6",
+};
+
+/// Vision projector for Nemotron 3.5 Bolt E4B (OpenMDW-1.1, unsloth's F16 mmproj). Not connected yet.
+pub const NEMOTRON_BOLT_E4B_MMPROJ: ModelFile = ModelFile {
+    name: "NVIDIA-Nemotron-3.5-Bolt-E4B-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 990_373_568,
+    sha256: "6bc77b7ac2b62cf61bc86757605e45e39f6345373f0a6b76cc5b1ed97f2e233e",
 };
 
 /// NVIDIA Nemotron 3.5 Bolt E2B (openmdw-1.1): the smaller one, with the last
@@ -610,6 +642,14 @@ pub const MUSE_GLIMMER_15_30B: ModelFile = ModelFile {
     url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
     size: 15_686_273_440,
     sha256: "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+};
+
+/// Vision projector for Muse Glimmer 1.5 30B (Apache-2.0, the authors' INT4 mmproj). Not connected yet.
+pub const MUSE_GLIMMER_15_30B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+    size: 1_664_293_760,
+    sha256: "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
 };
 
 /// Qwen3.5-122B-A10B: 48 layers (36 linear, 12 full attention), 256 experts (8 used,
@@ -772,6 +812,14 @@ pub const QWEN4_35B_A3B_3: ModelFile = ModelFile {
     sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
 };
 
+/// Vision projector for Qwen4-35B-A3B (Apache-2.0, ggml-org's Q8_0 mmproj). Not connected yet.
+pub const QWEN4_35B_A3B_MMPROJ: ModelFile = ModelFile {
+    name: "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+    url: "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+    size: 614_194_208,
+    sha256: "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491",
+};
+
 /// The tokenizer of Qwen4-35B-A3B: the `tokenizer-compat` build, readable by the
 /// `tokenizers` crate.
 pub const QWEN4_TOKENIZER: ModelFile = ModelFile {
@@ -825,6 +873,14 @@ pub const GLM53_FLASH_6: ModelFile = ModelFile {
     url: "https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/resolve/main/UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00006-of-00006.gguf",
     size: 2_784_497_888,
     sha256: "c6ba510fafc1e12cc0addbc361a329c0c592ab96980098e7e25e107d8faa983e",
+};
+
+/// Vision projector for GLM-5.3-Flash (MIT, unsloth's F16 mmproj). Not connected yet.
+pub const GLM53_FLASH_MMPROJ: ModelFile = ModelFile {
+    name: "GLM-5.3-Flash-mmproj-F16.gguf",
+    url: "https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/resolve/main/mmproj-F16.gguf",
+    size: 1_128_047_296,
+    sha256: "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947",
 };
 
 pub const GLM53_FLASH_TOKENIZER: ModelFile = ModelFile {
@@ -1402,6 +1458,22 @@ impl ModelId {
             ModelId::Qwen36_35bA3b => Some(QWEN36_35B_A3B_MMPROJ),
             ModelId::Qwen38_27b => Some(QWEN38_27B_MMPROJ),
             ModelId::SenseNovaLoop9b => Some(SENSENOVA_LOOP_9B_MMPROJ),
+            _ => None,
+        }
+    }
+
+    /// The vision projector published for this model while its image path is not
+    /// connected: pinned, but not part of `mmproj()`, `media()` or the catalogue files.
+    #[allow(dead_code)] // Wired by the task that connects these families.
+    pub fn unconnected_mmproj(self) -> Option<ModelFile<'static>> {
+        match self {
+            ModelId::Gemma4_26bA4b => Some(GEMMA4_26B_A4B_MMPROJ),
+            ModelId::MuseGlimmer15_30b => Some(MUSE_GLIMMER_15_30B_MMPROJ),
+            ModelId::Glm53Flash => Some(GLM53_FLASH_MMPROJ),
+            ModelId::Qwen4_35bA3b => Some(QWEN4_35B_A3B_MMPROJ),
+            ModelId::Inkling2Mini => Some(INKLING2_MINI_MMPROJ),
+            ModelId::NemotronBoltE4b => Some(NEMOTRON_BOLT_E4B_MMPROJ),
+            ModelId::SageEvolve35b => Some(SAGE_EVOLVE_35B_MMPROJ),
             _ => None,
         }
     }
@@ -2360,6 +2432,53 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 10);
+    }
+
+    /// Hugging Face API verification on 2026-12-28 confirmed the URL, byte size, LFS
+    /// SHA-256 and license of every pin (docs/2026-12-28-issue-253-ficheros-vision.md);
+    /// this test guards the local invariants and that none of them is connected.
+    #[test]
+    fn unconnected_vision_files_are_pinned() {
+        use clap::ValueEnum;
+        let catalogue = catalogue_file_names();
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ModelId::value_variants() {
+            let Some(file) = id.unconnected_mmproj() else {
+                continue;
+            };
+            assert!(id.mmproj().is_none(), "{id} is already connected");
+            assert!(!id.media().image, "{id} must not announce images yet");
+            assert!(
+                crate::manifest::is_sha256_hex(file.sha256),
+                "{}: {}",
+                file.name,
+                file.sha256
+            );
+            assert!(file.size > 100_000_000, "{}: {}", file.name, file.size);
+            assert!(
+                file.url.starts_with("https://huggingface.co/"),
+                "{}: {}",
+                file.name,
+                file.url
+            );
+            assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
+            assert!(
+                !catalogue.contains(file.name),
+                "unconnected mmproj is already a catalogue file: {}",
+                file.name
+            );
+            assert!(
+                seen.insert(file.name),
+                "duplicate mmproj name: {}",
+                file.name
+            );
+        }
+        assert_eq!(seen.len(), 7);
+        assert_eq!(
+            ModelId::Qwen4_35bA3b.unconnected_mmproj(),
+            Some(QWEN4_35B_A3B_MMPROJ)
+        );
+        assert_eq!(ModelId::NemotronBoltE2b.unconnected_mmproj(), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// The largest file that is read.
 const MAX_BYTES: usize = 100 << 20;
 /// The longest audio that is read.
-const MAX_SECONDS: u64 = 3600;
+pub const MAX_SECONDS: u64 = 3600;
 /// Zero crossings of the resampling filter on each side of its centre.
 const CROSSINGS: f64 = 16.0;
 
@@ -29,23 +29,58 @@ pub fn read_audio(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>> {
         "the audio file is larger than {} MiB",
         MAX_BYTES >> 20
     );
-    // The decoders read untrusted files: a panic in one is a bad file, not a crash.
-    catch_unwind(AssertUnwindSafe(|| decode(bytes, extension)))
+    guarded(|| {
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+        let sound = decode(stream, extension, &|| true)?.context("the file has no audio track")?;
+        ensure!(!sound.cut, "the audio is longer than {MAX_SECONDS} seconds");
+        Ok(sound.pcm)
+    })
+}
+
+/// The sound of a media file; `cut` when it was longer than the limit.
+pub struct Sound {
+    pub pcm: Vec<f32>,
+    pub cut: bool,
+}
+
+/// The audio track of `stream` as mono 16 kHz samples, at most `MAX_SECONDS` of it;
+/// `None` when the file has no audio track. `keep_going` stops the work by returning false.
+pub fn read_soundtrack(
+    stream: MediaSourceStream,
+    extension: Option<&str>,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<Option<Sound>> {
+    guarded(|| decode(stream, extension, keep_going))
+}
+
+/// The decoders read untrusted files: a panic in one is a bad file, not a crash.
+fn guarded<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(read))
         .map_err(|_| anyhow!("the audio file could not be decoded"))?
 }
 
-fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>> {
-    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+/// Opens the container of `stream`; `extension` is only a hint.
+pub fn probe<'a>(
+    stream: MediaSourceStream<'a>,
+    extension: Option<&str>,
+) -> symphonia::core::errors::Result<Box<dyn FormatReader + 'a>> {
     let mut hint = Hint::new();
     if let Some(extension) = extension {
         hint.with_extension(extension);
     }
-    let mut format = symphonia::default::get_probe()
-        .probe(&hint, stream, Default::default(), Default::default())
-        .context("unknown audio format")?;
-    let track = format
-        .default_track(TrackType::Audio)
-        .context("the file has no audio track")?;
+    symphonia::default::get_probe().probe(&hint, stream, Default::default(), Default::default())
+}
+
+/// Audio over `MAX_SECONDS` is left out, and `Sound::cut` says so.
+fn decode(
+    stream: MediaSourceStream,
+    extension: Option<&str>,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<Option<Sound>> {
+    let mut format = probe(stream, extension).context("unknown audio format")?;
+    let Some(track) = format.default_track(TrackType::Audio) else {
+        return Ok(None);
+    };
     let id = track.id;
     let params = track
         .codec_params
@@ -64,7 +99,10 @@ fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>> {
         let mut decoder = OpusDecoder::new(SAMPLE_RATE, channels)?;
         // The longest Opus packet lasts 120 ms.
         let mut pcm = vec![0.0; 1920 * channels];
-        while let Some(packet) = next_packet(format.as_mut(), id) {
+        while !mixer.cut
+            && let Some(packet) = next_packet(format.as_mut(), id)
+        {
+            ensure!(keep_going(), "stopped");
             if let Ok(frames) = decoder.decode_float(&packet.data, &mut pcm, false) {
                 mixer.push(&pcm[..frames * channels], SAMPLE_RATE, channels)?;
             }
@@ -74,7 +112,10 @@ fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>> {
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .context("unsupported audio codec")?;
         let mut pcm = Vec::new();
-        while let Some(packet) = next_packet(format.as_mut(), id) {
+        while !mixer.cut
+            && let Some(packet) = next_packet(format.as_mut(), id)
+        {
+            ensure!(keep_going(), "stopped");
             let buffer = match decoder.decode(&packet) {
                 Ok(buffer) => buffer,
                 Err(Error::DecodeError(_) | Error::IoError(_)) => continue,
@@ -86,12 +127,14 @@ fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Vec<f32>> {
             mixer.push(&pcm, rate, channels)?;
         }
     }
-    mixer.finish()
+    let cut = mixer.cut;
+    let pcm = mixer.finish()?;
+    Ok(Some(Sound { pcm, cut }))
 }
 
-/// The next packet of the audio track; `None` at the end, or where the file stops
+/// The next packet of a track; `None` at the end, or where the file stops
 /// making sense.
-fn next_packet(
+pub fn next_packet(
     format: &mut dyn FormatReader,
     track: u32,
 ) -> Option<symphonia::core::packet::Packet> {
@@ -111,10 +154,12 @@ struct Mixer {
     frames: u64,
     mono: Vec<f32>,
     out: Vec<f32>,
+    /// Something over the limit was dropped.
+    cut: bool,
 }
 
 impl Mixer {
-    fn push(&mut self, interleaved: &[f32], rate: u32, channels: usize) -> Result<()> {
+    fn push(&mut self, mut interleaved: &[f32], rate: u32, channels: usize) -> Result<()> {
         if interleaved.is_empty() {
             return Ok(());
         }
@@ -130,11 +175,17 @@ impl Mixer {
         if resampler.rate != u64::from(rate) {
             bail!("the sample rate changes in the middle of the file");
         }
+        let limit = MAX_SECONDS * u64::from(rate);
+        let room = limit - self.frames;
+        if room == 0 {
+            self.cut = true;
+            return Ok(());
+        }
+        if (interleaved.len() / channels) as u64 > room {
+            interleaved = &interleaved[..room as usize * channels];
+            self.cut = true;
+        }
         self.frames += (interleaved.len() / channels) as u64;
-        ensure!(
-            self.frames <= MAX_SECONDS * u64::from(rate),
-            "the audio is longer than {MAX_SECONDS} seconds"
-        );
         self.mono.clear();
         // A float file may hold infinities or NaN, which would spoil a whole window.
         let finite = |s: &f32| if s.is_finite() { *s } else { 0.0 };
@@ -352,6 +403,38 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("longer"), "{err}");
         file[40..44].copy_from_slice(&16_000u32.to_le_bytes());
         assert_eq!(read_audio(file, None).unwrap().len(), 16_000);
+    }
+
+    #[test]
+    fn a_soundtrack_longer_than_the_limit_is_cut() {
+        let file = wav(8_000, 1, &vec![0.0; 8_000 * (MAX_SECONDS as usize + 1)]);
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let sound = read_soundtrack(stream, Some("wav"), &|| true)
+            .unwrap()
+            .unwrap();
+        assert!(sound.cut);
+        assert_eq!(sound.pcm.len(), 16_000 * MAX_SECONDS as usize);
+    }
+
+    #[test]
+    fn a_soundtrack_can_be_stopped() {
+        let file = wav(16_000, 1, &[0.0; 16_000]);
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        let err = read_soundtrack(stream, Some("wav"), &|| false)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("stopped"), "{err}");
+    }
+
+    #[test]
+    fn a_file_without_audio_has_no_soundtrack() {
+        let file = include_bytes!("../tests/data/video/silent.mp4").to_vec();
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+        assert!(
+            read_soundtrack(stream, Some("mp4"), &|| true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

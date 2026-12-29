@@ -22,6 +22,8 @@ iamule-control = { path = "../iamule-control" }
 iamule-model = { path = "../iamule-model" }
 libloading = "0.9.1"
 opus-decoder = "0.1.1"
+# H.264 frames of a video; Cisco's decoder built from source (BSD-2-Clause).
+openh264 = "0.9.10"
 iamule-net = { path = "../iamule-net" }
 iamule-plan = { path = "../iamule-plan" }
 iamule-update = { path = "../iamule-update" }

@@ -74,6 +74,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/llama.rs`: optional llama.cpp backend for a whole model in one process.
   - `crates/iamule/src/audio.rs`: decodes audio files to mono 16 kHz samples (not wired yet).
   - `crates/iamule/src/transcribe.rs`: speech to text with Whisper small on the CPU (not wired yet).
+  - `crates/iamule/src/video.rs`: frames spread over a video with their timestamps, plus its sound (not wired yet).
   - `crates/iamule/src/backends.rs`: ggml backends loaded dynamically by `iamule`.
   - `crates/iamule/src/variant.rs`: chooses CPU or CUDA 12 build and relays to it.
   - `crates/iamule/src/variant/windows.rs`: Windows GPU/driver detection (DXGI) and CUDA relay.

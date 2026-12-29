@@ -12,6 +12,7 @@ of each tag are its section below.
 ### Added
 
 - Models: Sage-Evolve-35B (InternLM, MIT; Qwen3.5-35B-A3B's architecture) is available with `--model-id sage-evolve-35b` (#260).
+- Internal, not wired yet: reading a video as frames with their timestamps plus its sound (#252).
 
 ### Fixed
 

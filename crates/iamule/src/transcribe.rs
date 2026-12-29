@@ -383,7 +383,7 @@ fn looping(tokens: &[u32]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audio::read_audio;
     use crate::models::{ModelFile, download, test_models_dir};
@@ -489,7 +489,7 @@ mod tests {
     }
 
     /// Downloads `file` into the test models directory unless it is already there.
-    fn fetch(file: &ModelFile) -> std::path::PathBuf {
+    pub(crate) fn fetch(file: &ModelFile) -> std::path::PathBuf {
         let dir = test_models_dir();
         let path = dir.join(file.name);
         if !is_exact(&path, file) {
@@ -499,25 +499,26 @@ mod tests {
     }
 
     /// Downloads what is missing into the test models directory and loads the model.
-    fn whisper_small() -> Transcriber {
+    pub(crate) fn whisper_small() -> Transcriber {
         for file in &WHISPER_SMALL {
             fetch(file);
         }
         Transcriber::open(&test_models_dir()).unwrap()
     }
 
+    /// "Vivir, conjugación en presente de indicativo", CC BY 3.0, Wikimedia Commons.
+    pub(crate) const VIVIR: ModelFile = ModelFile {
+        name: "whisper-test-vivir.ogg",
+        url: "https://upload.wikimedia.org/wikipedia/commons/9/92/Vivir_Conjugaci%C3%B3n_en_presente_de_indicativo.ogg",
+        size: 105_058,
+        sha256: "5803eafdd58066b83fd0ce901890599635dc0b1d811adcea4c5eccd87eedb161",
+    };
+
     #[test]
     #[ignore = "needs Whisper small (~1 GB) and a Wikimedia recording"]
     fn transcribes_spanish() {
-        // "Vivir, conjugación en presente de indicativo", CC BY 3.0, Wikimedia Commons.
-        let recording = ModelFile {
-            name: "whisper-test-vivir.ogg",
-            url: "https://upload.wikimedia.org/wikipedia/commons/9/92/Vivir_Conjugaci%C3%B3n_en_presente_de_indicativo.ogg",
-            size: 105_058,
-            sha256: "5803eafdd58066b83fd0ce901890599635dc0b1d811adcea4c5eccd87eedb161",
-        };
         let mut transcriber = whisper_small();
-        let bytes = std::fs::read(fetch(&recording)).unwrap();
+        let bytes = std::fs::read(fetch(&VIVIR)).unwrap();
         let pcm = read_audio(bytes, Some("ogg")).unwrap();
         let started = std::time::Instant::now();
         let transcript = transcriber.run(&pcm, &|_| true).unwrap();

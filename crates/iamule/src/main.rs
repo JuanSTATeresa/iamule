@@ -69,6 +69,8 @@ mod update;
     not(feature = "cuda")
 ))]
 mod variant;
+#[allow(dead_code)] // Wired by the video task.
+mod video;
 #[allow(dead_code)] // Wired by the image task.
 mod vision;
 mod whole;
